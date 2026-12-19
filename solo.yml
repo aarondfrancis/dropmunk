@@ -1,0 +1,23 @@
+name: "OS Drop"
+icon: assets/icon.png
+processes:
+  Build & run app:
+    command: bash scripts/build-app.sh && open "build/OS Drop.app"
+    working_dir: .
+    auto_start: false
+  Build universal DMG:
+    command: bash scripts/build-app.sh --universal && bash scripts/package-dmg.sh
+    working_dir: .
+    auto_start: false
+  Install app to /Applications:
+    command: LAUNCH=1 sh scripts/install-app.sh
+    working_dir: .
+    auto_start: false
+  Tests:
+    command: bash scripts/verify.sh
+    working_dir: .
+    auto_start: false
+  Local test receiver:
+    command: DROP_SECRET=dev-secret node scripts/test-receiver.mjs
+    working_dir: .
+    auto_start: false
