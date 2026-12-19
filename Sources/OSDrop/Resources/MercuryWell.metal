@@ -131,6 +131,64 @@ fragment float4 mercury_fragment(
     float waveR = mix(wellR * 0.35, 0.95, 1.0 - u.pulse);
     float wave = exp(-pow((r - waveR) / 0.065, 2.0)) * u.pulse * edgeGuard;
 
+    // When screen capture isn't available (e.g., before Screen Recording is granted),
+    // render a true transparent liquid-glass concave well instead of an opaque cutout.
+    if (u.hasTexture <= 0.5) {
+        float2 normWarped = normalize(warpedD + float2(0.0001));
+        float topLeftWall = max(0.0, dot(normWarped, normalize(float2(-0.65, 0.76))));
+        float bottomRightWall = max(0.0, dot(normWarped, normalize(float2(0.65, -0.76))));
+
+        float basinDepth = smoothstep(1.0, 0.08, rn) * insideWell;
+        float lipRing = exp(-pow((r - wellR * 0.94) / 0.042, 2.0));
+        float rimSharp = exp(-pow((r - wellR * 0.96) / (0.017 + 0.009 * collapse), 2.0));
+        float outerHairline = exp(-pow((r - wellR * 1.015) / 0.018, 2.0));
+        float innerCatch = pow(bottomRightWall, 4.4) * rimSharp;
+
+        float glassDarkAlpha =
+            basinDepth * (0.14 + 0.12 * u.hover) +
+            insideWell * 0.05 +
+            topLeftWall * lipRing * (0.28 + 0.14 * collapse) +
+            outerHairline * (0.16 + 0.12 * collapse);
+
+        float coreR = mix(0.06, 0.62, collapse);
+        float coreMask = smoothstep(coreR + 0.18, max(coreR - 0.10, 0.01), rn) * insideWell * pow(collapse, 1.15);
+
+        float shimmer = 0.78 + 0.22 * cos(ang * 2.0 - u.phase * 0.95);
+        float3 silverTint = mix(float3(0.86, 0.91, 0.99), float3(0.50, 0.95, 0.78), wave * 0.88);
+        silverTint = mix(silverTint, float3(1.0, 0.44, 0.42), u.error * 0.9);
+
+        float rimGlowAlpha = rimSharp * (0.26 + 0.18 * u.hover + 0.36 * collapse) * shimmer;
+        float catchAlpha = innerCatch * (0.58 + 0.24 * collapse);
+
+        float baseAlpha = clamp(max(glassDarkAlpha, coreMask * 0.95), 0.0, 0.96);
+        float3 premul = mix(float3(0.045, 0.052, 0.072), float3(0.011, 0.013, 0.019), coreMask) * baseAlpha;
+
+        float hiAlpha = clamp(rimGlowAlpha + catchAlpha, 0.0, 0.92);
+        float3 hiCol = min(
+            (silverTint * rimGlowAlpha + float3(0.96, 0.98, 1.0) * catchAlpha) / max(hiAlpha, 0.0001),
+            float3(1.0)
+        );
+        premul = hiCol * hiAlpha + premul * (1.0 - hiAlpha);
+        float outAlpha = hiAlpha + baseAlpha * (1.0 - hiAlpha);
+
+        if (u.upload > 0.01) {
+            float ca = clockAngle01(warpedD);
+            float pMask = smoothstep(u.progress + 0.012, u.progress - 0.012, ca);
+            float pRing = exp(-pow((r - (wellR + 0.025)) / 0.014, 2.0));
+            float pAlpha = pRing * (0.25 + 0.75 * pMask) * u.upload;
+            float3 pCol = float3(0.76, 0.88, 1.0);
+            premul = pCol * pAlpha + premul * (1.0 - pAlpha);
+            outAlpha = pAlpha + outAlpha * (1.0 - pAlpha);
+        }
+
+        float waveAlpha = wave * 0.65;
+        premul = float3(0.50, 0.95, 0.78) * waveAlpha + premul * (1.0 - waveAlpha);
+        outAlpha = waveAlpha + outAlpha * (1.0 - waveAlpha);
+
+        outAlpha = clamp(outAlpha * edgeGuard, 0.0, 1.0);
+        return float4(premul * edgeGuard, outAlpha);
+    }
+
     float2 tang = float2(-dir.y, dir.x);
     float2 refractOff =
         dir * (insideWell * (concaveSlope - sinkPull) - outerDip + sin((r - waveR) * 30.0) * 0.035 * wave)

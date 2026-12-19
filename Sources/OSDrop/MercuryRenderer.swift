@@ -154,7 +154,16 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         }
     }
 
-    func applyBackdropFrame(_ frame: BackdropFrame) {
+    func applyBackdropFrame(_ frame: BackdropFrame?) {
+        guard let frame else {
+            backdropTexture = nil
+            prevBackdropTexture = nil
+            captureRect = nil
+            prevCaptureRect = nil
+            backdropBlend = 1.0
+            updateFrameRateMode()
+            return
+        }
         if let existing = backdropTexture {
             prevBackdropTexture = existing
             prevCaptureRect = captureRect

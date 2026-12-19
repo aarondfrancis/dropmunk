@@ -16,8 +16,8 @@ public enum BackdropSourceStatus: Equatable {
         case .snapshotBehindWindow: return "Live Snapshot"
         case .snapshotWallpaperOnly: return "Wallpaper Snapshot"
         case .directWallpaperFallback: return "Direct Wallpaper"
-        case .permissionNeeded: return "Permission Needed"
-        case .unavailable: return "Fallback Gradient"
+        case .permissionNeeded: return "Transparent Glass"
+        case .unavailable: return "Transparent Glass"
         }
     }
 }
@@ -55,7 +55,7 @@ final class BackdropCaptureService: ObservableObject {
     private var cachedDirectDisplayID: CGDirectDisplayID?
     private var cachedDirectBitmap: RenderedBitmap?
 
-    var onBackdropUpdated: ((BackdropFrame) -> Void)?
+    var onBackdropUpdated: ((BackdropFrame?) -> Void)?
 
     init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         self.device = device
@@ -126,14 +126,11 @@ final class BackdropCaptureService: ObservableObject {
             return
         }
 
-        // If preflight reports denied and we aren't explicitly probing, stay on direct wallpaper without prompting
+        // If preflight reports denied and we aren't explicitly probing, stay in clean transparent glass mode
+        // rather than pasting an opaque wallpaper cutout over windows.
         if !hasPermission && !probePermission {
-            await applyDirectWallpaper(
-                for: screen,
-                windowFrame: windowFrame,
-                displayID: displayID,
-                newStatus: .permissionNeeded
-            )
+            status = .permissionNeeded
+            onBackdropUpdated?(nil)
             return
         }
 
@@ -182,14 +179,10 @@ final class BackdropCaptureService: ObservableObject {
             return
         }
 
-        // Graceful fallback to direct wallpaper image if snapshot failed or permission was denied
+        // Graceful fallback to transparent glass if snapshot failed or permission was denied
         refreshPermissionState()
-        await applyDirectWallpaper(
-            for: screen,
-            windowFrame: windowFrame,
-            displayID: displayID,
-            newStatus: hasPermission ? .directWallpaperFallback : .permissionNeeded
-        )
+        status = hasPermission ? .unavailable : .permissionNeeded
+        onBackdropUpdated?(nil)
     }
 
     private func applyDirectWallpaper(
