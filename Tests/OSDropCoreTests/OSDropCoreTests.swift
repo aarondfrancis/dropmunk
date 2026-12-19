@@ -282,7 +282,7 @@ final class OSDropCoreTests: XCTestCase {
 
     func testFindAppBundleAncestorFromExecutable() {
         let bundled = URL(fileURLWithPath: "/Applications/OS Drop.app/Contents/MacOS/OSDrop")
-        XCTAssertEqual(AppUpdater.findAppBundleAncestor(of: bundled), URL(fileURLWithPath: "/Applications/OS Drop.app"))
+        XCTAssertEqual(AppUpdater.findAppBundleAncestor(of: bundled)?.path, "/Applications/OS Drop.app")
 
         let dev = URL(fileURLWithPath: "/Users/dev/os-drop/.build/debug/OSDrop")
         XCTAssertNil(AppUpdater.findAppBundleAncestor(of: dev))
