@@ -1,0 +1,243 @@
+import AppKit
+import SwiftUI
+import OSDropCore
+
+@MainActor
+final class DropPanel: NSPanel {
+    let mercuryView: MercuryWellView
+
+    init(frame: CGRect) {
+        self.mercuryView = MercuryWellView(frame: CGRect(origin: .zero, size: frame.size))
+        super.init(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        isMovable = false
+        isFloatingPanel = true
+        hidesOnDeactivate = false
+        ignoresMouseEvents = false
+        acceptsMouseMovedEvents = true
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+
+        mercuryView.autoresizingMask = [.width, .height]
+        contentView = mercuryView
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    func applyWindowLayer(_ mode: WindowLayerMode, draggingElevated: Bool = false) {
+        switch mode {
+        case .floating:
+            level = .floating
+        case .desktop:
+            level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+        case .autoFloat:
+            if draggingElevated {
+                level = .floating
+            } else {
+                level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+            }
+        }
+    }
+}
+
+// MARK: - Floating Popover Anchor Panel
+
+/// Invisible, click-through floating anchor mirroring `DropPanel.frame` while the
+/// Settings popover is open so the popover always appears in front of regular app
+/// windows even when the Mercury Well sits at desktop level.
+@MainActor
+final class PopoverAnchorPanel: NSPanel {
+    static let popoverLevel = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
+
+    init() {
+        super.init(
+            contentRect: CGRect(x: 0, y: 0, width: 88, height: 88),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        isMovable = false
+        isFloatingPanel = true
+        hidesOnDeactivate = false
+        ignoresMouseEvents = true
+        level = Self.popoverLevel
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+
+        let anchorView = NSView(frame: CGRect(x: 0, y: 0, width: 88, height: 88))
+        anchorView.autoresizingMask = [.width, .height]
+        contentView = anchorView
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+// MARK: - Unobtrusive Floating Whisper Pill HUD
+
+enum WhisperTone {
+    case neutral
+    case drag
+    case uploading
+    case success
+    case error
+
+    var dotColor: Color {
+        switch self {
+        case .neutral: return Color(red: 0.52, green: 0.70, blue: 1.0)
+        case .drag: return .white
+        case .uploading: return Color(red: 0.58, green: 0.78, blue: 1.0)
+        case .success: return Color(red: 0.32, green: 0.82, blue: 0.60)
+        case .error: return Color(red: 0.94, green: 0.43, blue: 0.43)
+        }
+    }
+}
+
+@MainActor
+final class WhisperHUDState: ObservableObject {
+    @Published var text: String = ""
+    @Published var meta: String = ""
+    @Published var tone: WhisperTone = .neutral
+}
+
+private struct WhisperPillView: View {
+    @ObservedObject var state: WhisperHUDState
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(state.tone.dotColor)
+                .frame(width: 6, height: 6)
+                .shadow(color: state.tone.dotColor.opacity(0.65), radius: 3)
+
+            Text(state.text)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.95))
+                .lineLimit(1)
+
+            if !state.meta.isEmpty {
+                Text(state.meta)
+                    .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.58))
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(
+            Capsule()
+                .fill(Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.84))
+                .overlay(
+                    Capsule()
+                        .strokeBorder(.white.opacity(0.14), lineWidth: 1)
+                )
+        )
+        .shadow(color: .black.opacity(0.28), radius: 8, x: 0, y: 2)
+        .fixedSize()
+        .padding(24)
+    }
+}
+
+@MainActor
+final class WhisperHUDPanel: NSPanel {
+    private static let shadowInset: CGFloat = 24
+    private let state = WhisperHUDState()
+    private let hosting: NSHostingView<WhisperPillView>
+    private var hideWorkItem: DispatchWorkItem?
+
+    init() {
+        self.hosting = NSHostingView(rootView: WhisperPillView(state: state))
+        super.init(
+            contentRect: CGRect(x: 0, y: 0, width: 240, height: 76),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        ignoresMouseEvents = true
+        hidesOnDeactivate = false
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.layer?.isOpaque = false
+        contentView = hosting
+        alphaValue = 0
+    }
+
+    func show(
+        text: String,
+        meta: String = "",
+        tone: WhisperTone = .neutral,
+        anchoredTo panelFrame: CGRect,
+        corner: DropCorner,
+        autoHideAfter delay: TimeInterval? = nil
+    ) {
+        hideWorkItem?.cancel()
+        state.text = text
+        state.meta = meta
+        state.tone = tone
+
+        hosting.layoutSubtreeIfNeeded()
+        let size = hosting.fittingSize
+        let pad = Self.shadowInset
+        let gap: CGFloat = 4
+
+        let x: CGFloat = corner.isRight
+            ? (panelFrame.maxX - (size.width - pad) - 6)
+            : (panelFrame.minX - pad + 6)
+        let y: CGFloat = corner.isTop
+            ? (panelFrame.minY - (size.height - pad) - gap)
+            : (panelFrame.maxY - pad + gap)
+
+        setFrame(CGRect(origin: CGPoint(x: round(x), y: round(y)), size: size), display: true)
+        if !isVisible {
+            orderFrontRegardless()
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            animator().alphaValue = 1.0
+        }
+
+        if let delay {
+            let work = DispatchWorkItem { [weak self] in
+                self?.hide()
+            }
+            hideWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    func hide(immediate: Bool = false) {
+        hideWorkItem?.cancel()
+        if immediate {
+            alphaValue = 0
+            orderOut(nil)
+            return
+        }
+        guard alphaValue > 0.01 else { return }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.22
+            animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                if self?.alphaValue == 0 {
+                    self?.orderOut(nil)
+                }
+            }
+        })
+    }
+}

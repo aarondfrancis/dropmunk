@@ -1,0 +1,310 @@
+import XCTest
+import CoreGraphics
+@testable import OSDropCore
+
+final class OSDropCoreTests: XCTestCase {
+    func testEndpointValidation() {
+        XCTAssertNotNil(WebhookSigner.validateEndpoint("https://os.home.example.com/api/drops"))
+        XCTAssertNotNil(WebhookSigner.validateEndpoint("http://127.0.0.1:8787/drops"))
+        XCTAssertNotNil(WebhookSigner.validateEndpoint("http://localhost:8080/api/drops"))
+        XCTAssertNotNil(WebhookSigner.validateEndpoint("http://os.home.internal/api/drops"))
+        XCTAssertNotNil(WebhookSigner.validateEndpoint("http://mac-mini.local:9000/drops"))
+
+        XCTAssertNil(WebhookSigner.validateEndpoint(""))
+        XCTAssertNil(WebhookSigner.validateEndpoint("http://example.com/drops"))
+        XCTAssertNil(WebhookSigner.validateEndpoint("ftp://localhost/drops"))
+        XCTAssertNil(WebhookSigner.validateEndpoint("not a url"))
+    }
+
+    func testWebhookSignatureMatchesStandardWebhooksSpec() {
+        let body = Data("hello laravel os".utf8)
+        let secret = "whsec_test_secret_123"
+        let id = "00000000-0000-4000-8000-000000000001"
+        let ts: Int64 = 1766170000
+
+        let meta = WebhookSigner.sign(data: body, secret: secret, webhookID: id, timestamp: ts)
+        XCTAssertEqual(meta.webhookID, id)
+        XCTAssertEqual(meta.timestamp, "1766170000")
+        XCTAssertEqual(meta.byteCount, Int64(body.count))
+        XCTAssertEqual(meta.signature, "v1,e160b533abf1cf3e48dca5e576f88c7f4628428f5f975b1618d1b44e82e3d9a6")
+
+        XCTAssertTrue(WebhookSigner.verify(
+            data: body,
+            secret: secret,
+            webhookID: id,
+            timestamp: meta.timestamp,
+            signatureHeader: meta.signature!
+        ))
+        XCTAssertFalse(WebhookSigner.verify(
+            data: Data("tampered".utf8),
+            secret: secret,
+            webhookID: id,
+            timestamp: meta.timestamp,
+            signatureHeader: meta.signature!
+        ))
+        XCTAssertFalse(WebhookSigner.verify(
+            data: body,
+            secret: "wrong_secret",
+            webhookID: id,
+            timestamp: meta.timestamp,
+            signatureHeader: meta.signature!
+        ))
+    }
+
+    func testStreamingFileSignatureMatchesInMemorySignature() throws {
+        // Multi-chunk (> 256 KB) payload to exercise chunked streaming loop
+        var bytes = [UInt8](repeating: 0, count: 600_000)
+        for i in 0..<bytes.count {
+            bytes[i] = UInt8((i * 31 + 17) & 0xFF)
+        }
+        let data = Data(bytes)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("osdrop-test-\(UUID().uuidString).bin")
+        try data.write(to: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let id = "11111111-2222-4333-8444-555555555555"
+        let ts: Int64 = 1766171234
+        let secret = "my-signing-key-with-spaces "
+
+        let inMem = WebhookSigner.sign(data: data, secret: secret, webhookID: id, timestamp: ts)
+        let streamed = try WebhookSigner.signFile(at: tmp, secret: secret, webhookID: id, timestamp: ts)
+
+        XCTAssertEqual(streamed, inMem)
+    }
+
+    func testEmptySecretOmitsSignatureHeader() {
+        let meta = WebhookSigner.sign(data: Data("abc".utf8), secret: "")
+        XCTAssertNil(meta.signature)
+        XCTAssertEqual(meta.sha256Hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+
+    func testBuildUploadRequestSetsExpectedHeaders() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("receipt 2026.pdf")
+        try Data("%PDF-1.4\n".utf8).write(to: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let endpoint = URL(string: "http://127.0.0.1:8787/drops")!
+        let (req, meta) = try DropUploader.buildUploadRequest(
+            endpoint: endpoint,
+            fileURL: tmp,
+            displayFilename: "receipt 2026.pdf",
+            secret: "topsecret",
+            route: .receipts
+        )
+
+        XCTAssertEqual(req.httpMethod, "POST")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Content-Type"), "application/pdf")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "X-Drop-Filename"), "receipt%202026.pdf")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "X-Drop-Size"), "9")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "X-Drop-SHA256"), meta.sha256Hex)
+        XCTAssertEqual(req.value(forHTTPHeaderField: "X-Drop-Route"), "receipts")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Webhook-Id"), meta.webhookID)
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Webhook-Timestamp"), meta.timestamp)
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Webhook-Signature"), meta.signature)
+    }
+
+    func testNormalizedDisplayRectMath() {
+        // Screen 1512x982 with 37pt top menubar; 156x156 window at top-right with 24pt inset
+        let screenFrame = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let visibleFrame = CGRect(x: 0, y: 0, width: 1512, height: 945)
+        let winFrame = DropCorner.topRight.windowFrame(size: 156, inset: 24, in: visibleFrame)
+
+        XCTAssertEqual(winFrame.origin.x, 1332)
+        XCTAssertEqual(winFrame.origin.y, 765)
+
+        let norm = DropCorner.normalizedDisplayRect(windowFrame: winFrame, screenFrame: screenFrame)
+        XCTAssertEqual(norm.x, Float(1332.0 / 1512.0), accuracy: 0.0001)
+        // Top of window is 37 + 24 = 61pt from top of screen
+        XCTAssertEqual(norm.y, Float(61.0 / 982.0), accuracy: 0.0001)
+        XCTAssertEqual(norm.z, Float(156.0 / 1512.0), accuracy: 0.0001)
+        XCTAssertEqual(norm.w, Float(156.0 / 982.0), accuracy: 0.0001)
+
+        // Secondary display with negative X origin
+        let secondScreen = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+        let blWin = DropCorner.bottomLeft.windowFrame(size: 140, inset: 20, in: secondScreen)
+        let norm2 = DropCorner.normalizedDisplayRect(windowFrame: blWin, screenFrame: secondScreen)
+        XCTAssertEqual(norm2.x, Float(20.0 / 1920.0), accuracy: 0.0001)
+        XCTAssertEqual(norm2.y, Float((1080.0 - 160.0) / 1080.0), accuracy: 0.0001)
+
+        // Cropped sourceRect mapping (e.g. 56pt overscan around 156x156 window -> 268x268 capture)
+        let cropRect = CGRect(x: 1332 - 56, y: 61 - 56, width: 156 + 112, height: 156 + 112)
+        let normCropped = DropCorner.normalizedRect(windowFrame: winFrame, screenFrame: screenFrame, inCaptureRect: cropRect)
+        XCTAssertEqual(normCropped.x, Float(56.0 / 268.0), accuracy: 0.0001)
+        XCTAssertEqual(normCropped.y, Float(56.0 / 268.0), accuracy: 0.0001)
+        XCTAssertEqual(normCropped.z, Float(156.0 / 268.0), accuracy: 0.0001)
+        XCTAssertEqual(normCropped.w, Float(156.0 / 268.0), accuracy: 0.0001)
+    }
+
+    func testNearestCornerDetection() {
+        let bounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        XCTAssertEqual(DropCorner.nearest(to: CGPoint(x: 100, y: 700), in: bounds), .topLeft)
+        XCTAssertEqual(DropCorner.nearest(to: CGPoint(x: 900, y: 700), in: bounds), .topRight)
+        XCTAssertEqual(DropCorner.nearest(to: CGPoint(x: 100, y: 100), in: bounds), .bottomLeft)
+        XCTAssertEqual(DropCorner.nearest(to: CGPoint(x: 900, y: 100), in: bounds), .bottomRight)
+    }
+
+    func testPreferencesPersistsSecretToStore() throws {
+        let suiteName = "com.laravelos.osdrop.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = InMemorySecretStore()
+        let prefs = DropPreferences(defaults: defaults, keychain: store)
+        prefs.endpointURL = "https://os.home.internal/api/drops"
+        prefs.signingKey = "secret_abc_123"
+        prefs.corner = .bottomRight
+
+        XCTAssertEqual(try store.readSecret(account: "webhook-signing-key"), "secret_abc_123")
+
+        let reloaded = DropPreferences(defaults: defaults, keychain: store)
+        XCTAssertEqual(reloaded.endpointURL, "https://os.home.internal/api/drops")
+        XCTAssertEqual(reloaded.signingKey, "secret_abc_123")
+        XCTAssertEqual(reloaded.corner, .bottomRight)
+    }
+
+    func testPKCEPairMatchesRFC7636S256() {
+        let pair = PKCEPair.generate()
+        XCTAssertEqual(pair.verifier.count, 43)
+        XCTAssertEqual(pair.challenge, PKCEPair.sha256Base64URL(pair.verifier))
+        XCTAssertFalse(pair.challenge.contains("+"))
+        XCTAssertFalse(pair.challenge.contains("/"))
+        XCTAssertFalse(pair.challenge.contains("="))
+        // Official RFC 7636 Appendix B test vector
+        XCTAssertEqual(
+            PKCEPair.sha256Base64URL("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        )
+    }
+
+    func testNormalizeBaseURL() {
+        XCTAssertEqual(OAuthClient.normalizeBaseURL("os.example.com/")?.absoluteString, "https://os.example.com")
+        XCTAssertEqual(OAuthClient.normalizeBaseURL("localhost:8000")?.absoluteString, "http://localhost:8000")
+        XCTAssertEqual(OAuthClient.normalizeBaseURL("127.0.0.1:8000/")?.absoluteString, "http://127.0.0.1:8000")
+        XCTAssertNil(OAuthClient.normalizeBaseURL("http://public.example.com"))
+    }
+
+    func testBearerUploadRequestSetsAuthorizationWithoutHMACHeaders() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("note.txt")
+        try Data("hello inbox".utf8).write(to: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let endpoint = URL(string: "https://os.home.example.com/api/drops")!
+        let (req, _) = try DropUploader.buildUploadRequest(
+            endpoint: endpoint,
+            fileURL: tmp,
+            displayFilename: "note.txt",
+            auth: .bearer("osapp_deadbeef"),
+            routeHeader: "inbox"
+        )
+
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer osapp_deadbeef")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "X-Drop-Route"), "inbox")
+        XCTAssertNil(req.value(forHTTPHeaderField: "Webhook-Signature"))
+    }
+
+    func testOAuthSessionPersistsTokenToKeychainStore() throws {
+        let suiteName = "com.laravelos.osdrop.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = InMemorySecretStore()
+        let prefs = DropPreferences(defaults: defaults, keychain: store)
+        prefs.applyOAuthSignIn(OAuthSignInResult(
+            baseURL: "https://os.example.com",
+            accessToken: "osapp_token_xyz",
+            revocationEndpoint: "https://os.example.com/oauth/revoke",
+            account: OSAccountSnapshot(
+                userName: "Aaron",
+                userEmail: "aaron@example.com",
+                workspaceName: "Home OS",
+                dropsEndpoint: "https://os.example.com/api/drops",
+                destinations: [DropDestination(id: "inbox", label: "Inbox", isDefault: true)]
+            )
+        ))
+
+        XCTAssertTrue(prefs.isConfigured)
+        XCTAssertEqual(try store.readSecret(account: "oauth-access-token"), "osapp_token_xyz")
+
+        let reloaded = DropPreferences(defaults: defaults, keychain: store)
+        XCTAssertTrue(reloaded.isSignedInToOS)
+        XCTAssertEqual(reloaded.accountEmail, "aaron@example.com")
+        XCTAssertEqual(reloaded.activeEndpointURL, "https://os.example.com/api/drops")
+
+        reloaded.clearOAuthSession()
+        XCTAssertFalse(reloaded.isSignedInToOS)
+        XCTAssertNil(try store.readSecret(account: "oauth-access-token"))
+    }
+
+    func testUpdateManifestValidationAcceptsValidAndRejectsInsecureOrBadSHA() throws {
+        let valid = UpdateManifest(
+            version: "0.2.0",
+            pubDate: "2026-12-19T00:00:00Z",
+            notes: "Bug fixes",
+            url: "https://github.com/aarondfrancis/os-drop/releases/download/v0.2.0/OSDrop_0.2.0_universal.app.tar.gz",
+            sha256: "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+            dmgUrl: "https://github.com/aarondfrancis/os-drop/releases/download/v0.2.0/OSDrop_0.2.0_universal.dmg"
+        )
+        let parsed = try AppUpdater.validateManifest(valid, allowLocalhostHTTP: false)
+        XCTAssertEqual(parsed.version, SemVer(major: 0, minor: 2, patch: 0))
+        XCTAssertEqual(parsed.sha256, valid.sha256.lowercased())
+
+        var httpManifest = valid
+        httpManifest.url = "http://example.com/OSDrop.app.tar.gz"
+        XCTAssertThrowsError(try AppUpdater.validateManifest(httpManifest, allowLocalhostHTTP: false))
+
+        var localhostManifest = valid
+        localhostManifest.url = "http://127.0.0.1:8080/OSDrop.app.tar.gz"
+        localhostManifest.dmgUrl = "http://localhost:8080/OSDrop.dmg"
+        XCTAssertThrowsError(try AppUpdater.validateManifest(localhostManifest, allowLocalhostHTTP: false))
+        XCTAssertNoThrow(try AppUpdater.validateManifest(localhostManifest, allowLocalhostHTTP: true))
+
+        var badSHA = valid
+        badSHA.sha256 = "not-a-sha"
+        XCTAssertThrowsError(try AppUpdater.validateManifest(badSHA, allowLocalhostHTTP: false))
+
+        var badVer = valid
+        badVer.version = "v0.2.0"
+        XCTAssertThrowsError(try AppUpdater.validateManifest(badVer, allowLocalhostHTTP: false))
+    }
+
+    func testSemVerParsingAndPrecedenceComparison() throws {
+        XCTAssertTrue(try AppUpdater.isNewer(current: "0.1.0", candidate: SemVer(major: 0, minor: 2, patch: 0)))
+        XCTAssertFalse(try AppUpdater.isNewer(current: "0.2.0", candidate: SemVer(major: 0, minor: 2, patch: 0)))
+        XCTAssertFalse(try AppUpdater.isNewer(current: "0.3.0", candidate: SemVer(major: 0, minor: 2, patch: 0)))
+
+        let beta1 = try SemVer.parse("1.0.0-beta.1")
+        let beta2 = try SemVer.parse("1.0.0-beta.2")
+        let release = try SemVer.parse("1.0.0")
+        XCTAssertTrue(beta1 < beta2)
+        XCTAssertTrue(beta2 < release)
+        XCTAssertEqual(try SemVer.parse("1.2.3+build.42"), try SemVer.parse("1.2.3+build.99"))
+    }
+
+    func testFindAppBundleAncestorFromExecutable() {
+        let bundled = URL(fileURLWithPath: "/Applications/OS Drop.app/Contents/MacOS/OSDrop")
+        XCTAssertEqual(AppUpdater.findAppBundleAncestor(of: bundled), URL(fileURLWithPath: "/Applications/OS Drop.app"))
+
+        let dev = URL(fileURLWithPath: "/Users/dev/os-drop/.build/debug/OSDrop")
+        XCTAssertNil(AppUpdater.findAppBundleAncestor(of: dev))
+    }
+
+    func testParseTeamIdentifierFromCodesignOutput() {
+        let signed = "Executable=/Applications/OS Drop.app/Contents/MacOS/OSDrop\nTeamIdentifier=ABC123XYZ0\n"
+        XCTAssertEqual(AppUpdater.parseTeamIdentifier(from: signed), "ABC123XYZ0")
+
+        let adhoc = "Signature=adhoc\nTeamIdentifier=not set\n"
+        XCTAssertNil(AppUpdater.parseTeamIdentifier(from: adhoc))
+    }
+
+    func testManifestURLResolutionRespectsEnvOverride() {
+        let defaultRes = AppUpdater.resolveManifestURL(env: [:])
+        XCTAssertEqual(defaultRes.url, AppUpdater.defaultManifestURL)
+        XCTAssertFalse(defaultRes.allowLocalhostHTTP)
+
+        let overrideRes = AppUpdater.resolveManifestURL(env: [
+            AppUpdater.updateURLEnvKey: "http://127.0.0.1:9000/latest.json"
+        ])
+        XCTAssertEqual(overrideRes.url, "http://127.0.0.1:9000/latest.json")
+        XCTAssertTrue(overrideRes.allowLocalhostHTTP)
+    }
+}
