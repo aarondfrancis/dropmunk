@@ -151,6 +151,7 @@ final class OSDropCoreTests: XCTestCase {
         let store = InMemorySecretStore()
         let prefs = DropPreferences(defaults: defaults, keychain: store)
         XCTAssertFalse(prefs.showMenuBarIcon)
+        XCTAssertEqual(prefs.windowLayer, .autoFloat)
         prefs.endpointURL = "https://os.home.internal/api/drops"
         prefs.signingKey = "secret_abc_123"
         prefs.corner = .bottomRight

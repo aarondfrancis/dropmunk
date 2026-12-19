@@ -369,7 +369,7 @@ public final class DropPreferences: ObservableObject {
             ? defaults.double(forKey: Keys.ambientSpeed)
             : 1.0
 
-        self.windowLayer = WindowLayerMode(rawValue: defaults.string(forKey: Keys.windowLayer) ?? "") ?? .floating
+        self.windowLayer = WindowLayerMode(rawValue: defaults.string(forKey: Keys.windowLayer) ?? "") ?? .autoFloat
         self.backdropMode = BackdropMode(rawValue: defaults.string(forKey: Keys.backdropMode) ?? "") ?? .snapshotAll
         self.showMenuBarIcon = defaults.bool(forKey: Keys.showMenuBarIcon)
 

@@ -104,30 +104,25 @@ enum WhisperTone {
     }
 }
 
-@MainActor
-final class WhisperHUDState: ObservableObject {
-    @Published var text: String = ""
-    @Published var meta: String = ""
-    @Published var tone: WhisperTone = .neutral
-}
-
 private struct WhisperPillView: View {
-    @ObservedObject var state: WhisperHUDState
+    let text: String
+    let meta: String
+    let tone: WhisperTone
 
     var body: some View {
         HStack(spacing: 7) {
             Circle()
-                .fill(state.tone.dotColor)
+                .fill(tone.dotColor)
                 .frame(width: 6, height: 6)
-                .shadow(color: state.tone.dotColor.opacity(0.65), radius: 3)
+                .shadow(color: tone.dotColor.opacity(0.65), radius: 3)
 
-            Text(state.text)
+            Text(text)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.white.opacity(0.95))
                 .lineLimit(1)
 
-            if !state.meta.isEmpty {
-                Text(state.meta)
+            if !meta.isEmpty {
+                Text(meta)
                     .font(.system(size: 10.5, weight: .regular, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.58))
                     .lineLimit(1)
@@ -152,12 +147,11 @@ private struct WhisperPillView: View {
 @MainActor
 final class WhisperHUDPanel: NSPanel {
     private static let shadowInset: CGFloat = 24
-    private let state = WhisperHUDState()
     private let hosting: NSHostingView<WhisperPillView>
     private var hideWorkItem: DispatchWorkItem?
 
     init() {
-        self.hosting = NSHostingView(rootView: WhisperPillView(state: state))
+        self.hosting = NSHostingView(rootView: WhisperPillView(text: "", meta: "", tone: .neutral))
         super.init(
             contentRect: CGRect(x: 0, y: 0, width: 240, height: 76),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -187,21 +181,36 @@ final class WhisperHUDPanel: NSPanel {
         autoHideAfter delay: TimeInterval? = nil
     ) {
         hideWorkItem?.cancel()
-        state.text = text
-        state.meta = meta
-        state.tone = tone
-
+        hosting.rootView = WhisperPillView(text: text, meta: meta, tone: tone)
+        hosting.invalidateIntrinsicContentSize()
         hosting.layoutSubtreeIfNeeded()
+
         let size = hosting.fittingSize
+        hosting.setFrameSize(size)
         let pad = Self.shadowInset
         let gap: CGFloat = 4
 
-        let x: CGFloat = corner.isRight
+        var x: CGFloat = corner.isRight
             ? (panelFrame.maxX - (size.width - pad) - 6)
             : (panelFrame.minX - pad + 6)
-        let y: CGFloat = corner.isTop
+        var y: CGFloat = corner.isTop
             ? (panelFrame.minY - (size.height - pad) - gap)
             : (panelFrame.maxY - pad + gap)
+
+        // Clamp the visible pill (inset by `pad` on each side) inside the active display's visible frame.
+        if let vis = (NSScreen.screens.first(where: { $0.frame.intersects(panelFrame) }) ?? NSScreen.main)?.visibleFrame {
+            let margin: CGFloat = 12
+            let minX = vis.minX + margin - pad
+            let maxX = vis.maxX - margin - (size.width - pad)
+            if minX <= maxX {
+                x = min(maxX, max(minX, x))
+            }
+            let minY = vis.minY + margin - pad
+            let maxY = vis.maxY - margin - (size.height - pad)
+            if minY <= maxY {
+                y = min(maxY, max(minY, y))
+            }
+        }
 
         setFrame(CGRect(origin: CGPoint(x: round(x), y: round(y)), size: size), display: true)
         if !isVisible {
