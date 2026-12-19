@@ -395,7 +395,7 @@ public struct LoopbackCallback: Sendable {
 }
 
 public final class LoopbackCallbackServer: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.laravelos.osdrop.oauth-loopback")
+    private let queue = DispatchQueue(label: "com.aarondfrancis.osdrop.oauth-loopback")
     private var listener: NWListener?
     private var startContinuation: CheckedContinuation<UInt16, Error>?
     private var callbackContinuation: CheckedContinuation<LoopbackCallback, Error>?

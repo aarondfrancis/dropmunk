@@ -293,7 +293,7 @@ public actor AppUpdater {
     public static let defaultManifestURL =
         "https://github.com/aarondfrancis/os-drop/releases/latest/download/latest.json"
     public static let updateURLEnvKey = "OS_DROP_UPDATE_URL"
-    public static let expectedBundleID = "com.laravelos.osdrop"
+    public static let expectedBundleID = "com.aarondfrancis.osdrop"
     public static let maxArchiveBytes: Int64 = 512 * 1024 * 1024
     public static let initialCheckDelaySeconds: TimeInterval = 15
     public static let checkIntervalSeconds: TimeInterval = 4 * 60 * 60

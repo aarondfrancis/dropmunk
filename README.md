@@ -16,7 +16,7 @@ OS Drop checks GitHub Releases (`latest.json`) automatically in the background, 
 - **Zero Persistent Recording Indicator**: Uses macOS 14's one-shot `SCScreenshotManager.captureImage` cropped tightly around Mercury Well at full 2× Retina sharpness (never a continuous `SCStream`), rasterized off the main thread into a reusable 2-slot Metal texture pool, with an instant zero-permission `NSWorkspace.desktopImageURL` fallback.
 - **Laravel OS OAuth 2.1 + PKCE Sign-In**: Enter your Laravel OS URL and click **Sign in with Laravel OS** — uses RFC 7591 Dynamic Client Registration + RFC 8252 loopback callback (`127.0.0.1`), discovers drop destinations from `/api/me`, stores the revocable Bearer token in **macOS Keychain**, and streams dropped files directly into your **Inbox** (with custom HMAC-SHA256 webhook mode also available under *Use custom webhook*).
 - **Native macOS UX**: Borderless non-activating `NSPanel`, drag-to-reposition with corner snap (hold `⌥` for free placement), **Floating / Auto-Float / Desktop** window layers, floating Settings popover, menu bar eclipse icon, and Launch at Login (`SMAppService`).
-- **Signed Auto-Updater**: Checks `latest.json` on GitHub Releases, verifies SHA-256 checksum, macOS code signature (`codesign --verify --deep --strict`), bundle identifier (`com.laravelos.osdrop`), and Apple Developer Team ID before atomically swapping the `.app` bundle and relaunching.
+- **Signed Auto-Updater**: Checks `latest.json` on GitHub Releases, verifies SHA-256 checksum, macOS code signature (`codesign --verify --deep --strict`), bundle identifier (`com.aarondfrancis.osdrop`), and Apple Developer Team ID before atomically swapping the `.app` bundle and relaunching.
 
 ## Building from Source
 

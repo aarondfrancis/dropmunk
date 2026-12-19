@@ -144,7 +144,7 @@ final class OSDropCoreTests: XCTestCase {
     }
 
     func testPreferencesPersistsSecretToStore() throws {
-        let suiteName = "com.laravelos.osdrop.tests.\(UUID().uuidString)"
+        let suiteName = "com.aarondfrancis.osdrop.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -203,7 +203,7 @@ final class OSDropCoreTests: XCTestCase {
     }
 
     func testOAuthSessionPersistsTokenToKeychainStore() throws {
-        let suiteName = "com.laravelos.osdrop.tests.\(UUID().uuidString)"
+        let suiteName = "com.aarondfrancis.osdrop.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 

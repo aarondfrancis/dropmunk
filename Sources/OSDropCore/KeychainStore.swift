@@ -21,7 +21,7 @@ public enum KeychainError: LocalizedError {
 public final class KeychainSecretStore: SecretStore {
     private let service: String
 
-    public init(service: String = "com.laravelos.osdrop") {
+    public init(service: String = "com.aarondfrancis.osdrop") {
         self.service = service
     }
 

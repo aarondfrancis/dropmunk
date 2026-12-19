@@ -18,7 +18,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 APP="OS Drop.app"
-BUNDLE_ID="com.laravelos.osdrop"
+BUNDLE_ID="com.aarondfrancis.osdrop"
 DEST_DIR="${INSTALL_DIR:-/Applications}"
 
 if [ ! -w "$DEST_DIR" ]; then
