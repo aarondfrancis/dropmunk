@@ -8,14 +8,14 @@ Renders **Mercury Well** — a concave refractive liquid dimple that bends the d
 
 Download the latest universal macOS DMG (`OSDrop_<version>_universal.dmg`) from [GitHub Releases](https://github.com/aarondfrancis/os-drop/releases/latest), open it, and drag **OS Drop** into **Applications**. Releases are Developer ID signed and notarized for Apple Silicon and Intel Macs (macOS 14+).
 
-OS Drop checks GitHub Releases (`latest.json`) automatically in the background, or you can check anytime from the menu bar icon (**Right-click ▸ Check for Updates…**) or **Settings ▸ Appearance ▸ Updates**.
+OS Drop checks GitHub Releases (`latest.json`) automatically in the background, or you can check anytime by right-clicking Mercury Well → **Appearance ▸ Updates**.
 
 ## Features
 
 - **Mercury Well Metal Shader**: Concave meniscus refraction, inverted inner-wall silver catchlight, smooth 140ms backdrop crossfade, magnetic cursor tracking, dark mercury collapse on drag, orbital upload progress ring, and completion ripple.
 - **Zero Persistent Recording Indicator**: Uses macOS 14's one-shot `SCScreenshotManager.captureImage` cropped tightly around Mercury Well at full 2× Retina sharpness (never a continuous `SCStream`), rasterized off the main thread into a reusable 2-slot Metal texture pool, with an instant zero-permission `NSWorkspace.desktopImageURL` fallback.
 - **Laravel OS OAuth 2.1 + PKCE Sign-In**: Enter your Laravel OS URL and click **Sign in with Laravel OS** — uses RFC 7591 Dynamic Client Registration + RFC 8252 loopback callback (`127.0.0.1`), discovers drop destinations from `/api/me`, stores the revocable Bearer token in **macOS Keychain**, and streams dropped files directly into your **Inbox** (with custom HMAC-SHA256 webhook mode also available under *Use custom webhook*).
-- **Native macOS UX**: Borderless non-activating `NSPanel`, drag-to-reposition with corner snap (hold `⌥` for free placement), **Floating / Auto-Float / Desktop** window layers, floating Settings popover, menu bar eclipse icon, and Launch at Login (`SMAppService`).
+- **Native macOS UX**: Zero Dock icon and zero menu bar icon by default (just the gravity well; optional menu bar icon toggle in **Appearance**), borderless non-activating `NSPanel`, drag-to-reposition with corner snap (hold `⌥` for free placement), **Floating / Auto-Float / Desktop** window layers, floating Settings popover, and Launch at Login (`SMAppService`).
 - **Signed Auto-Updater**: Checks `latest.json` on GitHub Releases, verifies SHA-256 checksum, macOS code signature (`codesign --verify --deep --strict`), bundle identifier (`com.aarondfrancis.osdrop`), and Apple Developer Team ID before atomically swapping the `.app` bundle and relaunching.
 
 ## Building from Source

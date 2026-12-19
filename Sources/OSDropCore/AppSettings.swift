@@ -287,6 +287,9 @@ public final class DropPreferences: ObservableObject {
     @Published public var backdropMode: BackdropMode {
         didSet { defaults.set(backdropMode.rawValue, forKey: Keys.backdropMode) }
     }
+    @Published public var showMenuBarIcon: Bool {
+        didSet { defaults.set(showMenuBarIcon, forKey: Keys.showMenuBarIcon) }
+    }
     @Published public var recentDrops: [DropRecord] {
         didSet { persistRecentDrops() }
     }
@@ -314,6 +317,7 @@ public final class DropPreferences: ObservableObject {
         static let ambientSpeed = "osdrop.ambientSpeed"
         static let windowLayer = "osdrop.windowLayer"
         static let backdropMode = "osdrop.backdropMode"
+        static let showMenuBarIcon = "osdrop.showMenuBarIcon"
         static let recentDrops = "osdrop.recentDrops"
     }
 
@@ -367,6 +371,7 @@ public final class DropPreferences: ObservableObject {
 
         self.windowLayer = WindowLayerMode(rawValue: defaults.string(forKey: Keys.windowLayer) ?? "") ?? .floating
         self.backdropMode = BackdropMode(rawValue: defaults.string(forKey: Keys.backdropMode) ?? "") ?? .snapshotAll
+        self.showMenuBarIcon = defaults.bool(forKey: Keys.showMenuBarIcon)
 
         if let data = defaults.data(forKey: Keys.recentDrops),
            let decoded = try? JSONDecoder().decode([DropRecord].self, from: data) {

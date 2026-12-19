@@ -16,7 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     private var dropPanel: DropPanel!
     private var popoverAnchorPanel: PopoverAnchorPanel!
     private var whisperHUD: WhisperHUDPanel!
-    private var statusItem: NSStatusItem!
+    private var statusItem: NSStatusItem?
     private var popover: NSPopover!
 
     private var dragMonitor: Any?
@@ -39,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         setupDropPanel()
         setupWhisperHUD()
         setupPopover()
-        setupMenuBar()
+        syncMenuBarItem()
         setupBackdropCallbacks()
         setupWorkspaceObservers()
         setupGlobalDragWatcher()
@@ -85,6 +85,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             self.dropPanel.applyWindowLayer(self.preferences.windowLayer, draggingElevated: self.isElevatedForGlobalDrag)
             self.refreshBackdrop(debounceMs: 120)
         }
+        settingsController.onMenuBarVisibilityChanged = { [weak self] in
+            self?.syncMenuBarItem()
+        }
         settingsController.onRefreshBackdrop = { [weak self] in
             self?.refreshBackdrop(debounceMs: 0, probePermission: true)
         }
@@ -106,15 +109,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         popover.contentViewController = NSHostingController(rootView: SettingsPopoverView(controller: settingsController))
     }
 
-    private func setupMenuBar() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = statusItem.button {
-            button.image = makeStatusBarIcon()
-            button.image?.isTemplate = true
-            button.toolTip = "OS Drop — Mercury Well"
-            button.action = #selector(handleStatusBarClick(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            button.target = self
+    private func syncMenuBarItem() {
+        if preferences.showMenuBarIcon {
+            guard statusItem == nil else { return }
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            if let button = item.button {
+                button.image = makeStatusBarIcon()
+                button.image?.isTemplate = true
+                button.toolTip = "OS Drop — Mercury Well"
+                button.action = #selector(handleStatusBarClick(_:))
+                button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+                button.target = self
+            }
+            statusItem = item
+        } else if let existing = statusItem {
+            if popover.isShown && !popoverAnchorPanel.isVisible {
+                popover.performClose(nil)
+            }
+            NSStatusBar.system.removeStatusItem(existing)
+            statusItem = nil
         }
     }
 
@@ -165,23 +178,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
             menu.addItem(.separator())
             menu.addItem(withTitle: "Quit OS Drop", action: #selector(menuQuit), keyEquivalent: "q")
-            statusItem.menu = menu
-            statusItem.button?.performClick(nil)
-            statusItem.menu = nil
+            statusItem?.menu = menu
+            statusItem?.button?.performClick(nil)
+            statusItem?.menu = nil
         } else {
             togglePopover(from: sender, preferredEdge: .minY)
         }
     }
 
     @objc private func menuOpenSettings() {
-        if let button = statusItem.button {
+        if let button = statusItem?.button {
             showPopover(from: button, preferredEdge: .minY)
         }
     }
 
     @objc private func menuCheckForUpdates() {
         settingsController.selectedTab = .appearance
-        if let button = statusItem.button {
+        if let button = statusItem?.button {
             showPopover(from: button, preferredEdge: .minY)
         }
         if settingsController.updateInfo?.available != true {

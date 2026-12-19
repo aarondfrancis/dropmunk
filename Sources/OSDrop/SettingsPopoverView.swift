@@ -32,6 +32,7 @@ final class SettingsController: ObservableObject {
     var onLayoutChanged: (() -> Void)?
     var onBackdropModeChanged: (() -> Void)?
     var onWindowLayerChanged: (() -> Void)?
+    var onMenuBarVisibilityChanged: (() -> Void)?
     var onRefreshBackdrop: (() -> Void)?
     var onRetryDrop: ((DropRecord) -> Void)?
     var onQuit: (() -> Void)?
@@ -937,13 +938,23 @@ struct SettingsPopoverView: View {
                 }
             }
 
-            Toggle("Launch at Login", isOn: Binding(
-                get: { controller.launchAtLogin },
-                set: { controller.setLaunchAtLogin($0) }
-            ))
-            .font(.system(size: 11.5))
-            .toggleStyle(.switch)
-            .controlSize(.small)
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Show Menu Bar Icon", isOn: $prefs.showMenuBarIcon)
+                    .font(.system(size: 11.5))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .onChange(of: prefs.showMenuBarIcon) { _, _ in
+                        controller.onMenuBarVisibilityChanged?()
+                    }
+
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { controller.launchAtLogin },
+                    set: { controller.setLaunchAtLogin($0) }
+                ))
+                .font(.system(size: 11.5))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
 
             Divider().opacity(0.14)
 
