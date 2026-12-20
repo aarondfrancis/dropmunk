@@ -46,6 +46,8 @@ final class SettingsController: ObservableObject {
     @Published var testingHandshake: Bool = false
     @Published var signingIn: Bool = false
     @Published var signInError: String?
+    @Published private(set) var sessionIssue: SessionIssue?
+    @Published var retryConfirmation: LegacyRetryConfirmation?
     @Published var launchAtLogin: Bool = false
     @Published var launchAtLoginNotice: String?
     @Published var updateInfo: UpdateInfo?
@@ -72,9 +74,16 @@ final class SettingsController: ObservableObject {
     var onWindowLayerChanged: (() -> Void)?
     var onMenuBarVisibilityChanged: (() -> Void)?
     var onRefreshBackdrop: (() -> Void)?
-    var onRetryDrop: ((DropRecord) -> Void)?
+    var onRetryDrop: ((DropRecord, LegacyRetryConfirmation?) -> Void)?
     var hasActiveUploads: (() -> Bool)?
+    var currentUpload: (() -> Task<Void, Never>?)?
     var onQuit: (() -> Void)?
+
+    enum SessionIssue: String {
+        case expired = "Your session expired or was revoked."
+        case profile = "OS Drop needs permission to read your profile."
+        case inbox = "The server denied access to your Inbox."
+    }
 
     enum Tab: String, CaseIterable, Identifiable {
         case destination = "Destination"
@@ -209,11 +218,9 @@ final class SettingsController: ObservableObject {
                 _ = try await updater.downloadAndInstall(
                     expectedVersion: targetVersion,
                     launch: { try await UpdateRelaunch().launch($0) }
-                ) { [weak self] progress in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.installingVersion == targetVersion else { return }
-                        self.updateProgress.value = progress
-                    }
+                ) { @MainActor [weak self] progress in
+                    guard let self, self.installingVersion == targetVersion else { return }
+                    self.updateProgress.value = progress
                 }
                 self?.installTask = nil
                 self?.installingUpdate = false
@@ -243,7 +250,12 @@ final class SettingsController: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
-    func startOAuthSignIn() {
+    func startOAuthSignIn(
+        openBrowser: @escaping @Sendable (URL) async -> Bool = { url in
+            await MainActor.run { NSWorkspace.shared.open(url) }
+        }
+    ) {
+        guard preferences.authMode == .laravelOS, !signingIn else { return }
         let rawURL = preferences.osBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawURL.isEmpty else {
             signInError = "Enter your Laravel OS server URL first."
@@ -262,12 +274,9 @@ final class SettingsController: ObservableObject {
             do {
                 let result = try await self.oauthClient.signIn(
                     rawBaseURL: rawURL,
-                    clientName: clientName
-                ) { authURL in
-                    await MainActor.run {
-                        NSWorkspace.shared.open(authURL)
-                    }
-                }
+                    clientName: clientName,
+                    openBrowser: openBrowser
+                )
                 let revokeAbandoned = {
                     let client = self.oauthClient
                     let baseURL = OAuthClient.normalizeBaseURL(result.baseURL)
@@ -285,13 +294,30 @@ final class SettingsController: ObservableObject {
                     revokeAbandoned()
                     return
                 }
+                let previousToken = self.preferences.oauthAccessToken
+                let previousEndpoint = self.preferences.oauthRevocationEndpoint
+                let previousClient = self.preferences.oauthClientID
                 guard self.preferences.applyOAuthSignIn(result) else {
                     self.signingIn = false
                     self.signInError = self.preferences.lastKeychainError ?? "Could not save session token to Keychain."
                     revokeAbandoned()
                     return
                 }
+                // Retire the previous token only after the replacement is safely stored.
+                if !previousToken.isEmpty, previousToken != result.accessToken {
+                    let upload = self.currentUpload?()
+                    Task { [oauthClient] in
+                        // The server can recheck authorization when committing an in-flight file.
+                        await upload?.value
+                        await oauthClient.revoke(
+                            revocationEndpoint: previousEndpoint, token: previousToken,
+                            baseURL: OAuthClient.normalizeBaseURL(rawURL),
+                            clientID: previousClient.isEmpty ? nil : previousClient
+                        )
+                    }
+                }
                 self.signingIn = false
+                self.sessionIssue = nil
                 self.signInError = nil
                 self.handshakeStatus = HandshakeResult(
                     ok: true,
@@ -326,6 +352,7 @@ final class SettingsController: ObservableObject {
         let baseURL = OAuthClient.normalizeBaseURL(preferences.osBaseURL)
         invalidateAccountOperations()
         let gen = accountGeneration
+        sessionIssue = nil
         let clearedLocally = preferences.clearOAuthSession()
         if !clearedLocally {
             signInError = "Signed out locally. Keychain could not remove the saved token. " + (preferences.lastKeychainError ?? "")
@@ -343,6 +370,28 @@ final class SettingsController: ObservableObject {
                 self.signInError = "Signed out locally, but Laravel OS could not confirm remote token revocation."
             }
         }
+    }
+
+    func requestRetry(_ record: DropRecord, confirming confirmation: LegacyRetryConfirmation? = nil) {
+        if record.authMode == .laravelOS, preferences.authMode == .laravelOS,
+           signingIn || sessionIssue != nil || !preferences.isSignedInToOS {
+            selectedTab = .destination
+        } else if confirmation == nil, let pending = preferences.legacyRetryConfirmation(for: record) {
+            retryConfirmation = pending
+        } else {
+            onRetryDrop?(record, confirmation)
+        }
+    }
+
+    func reportRejectedUpload(_ error: DropUploadError, job: QueuedDropJob) {
+        guard job.authMode == .laravelOS, preferences.canStart(job) else { return }
+        switch error {
+        case .unauthorized(isOAuth: true): sessionIssue = .expired
+        case .insufficientScope: sessionIssue = .inbox
+        default: return
+        }
+        signInError = nil
+        handshakeStatus = nil
     }
 
     func runHandshake() {
@@ -371,42 +420,41 @@ final class SettingsController: ObservableObject {
                 let res = await self.uploader.testHandshake(endpointRaw: endpoint, auth: .bearer(token))
                 guard !Task.isCancelled, gen == self.accountGeneration else { return }
 
-                var finalResult = res
-                if res.ok {
-                    let meURL = baseURL.appendingPathComponent("api/me").absoluteString
-                    do {
-                        let snap = try await self.oauthClient.fetchAccount(
-                            meEndpoint: meURL,
-                            token: token,
-                            baseURL: baseURL
-                        )
-                        guard !Task.isCancelled, gen == self.accountGeneration else { return }
-                        self.preferences.applyAccountSnapshot(snap)
-                    } catch OAuthClientError.unauthorized {
-                        guard gen == self.accountGeneration else { return }
-                        self.signInError = "Token was revoked on Laravel OS — sign in again."
-                        finalResult = HandshakeResult(ok: false, statusCode: 401, latencyMs: res.latencyMs, message: "Unauthorized (401)")
-                    } catch OAuthClientError.missingProfilePermission {
-                        guard gen == self.accountGeneration else { return }
-                        self.signInError = "Account profile permission was removed on Laravel OS — sign in again."
-                        finalResult = HandshakeResult(ok: false, statusCode: 403, latencyMs: res.latencyMs, message: "Profile permission missing")
-                    } catch OAuthClientError.missingDropPermission {
-                        guard gen == self.accountGeneration else { return }
-                        self.signInError = "Inbox drop permission was removed on Laravel OS — sign in again."
-                        finalResult = HandshakeResult(ok: false, statusCode: 403, latencyMs: res.latencyMs, message: "Inbox permission missing")
-                    } catch {
-                        guard gen == self.accountGeneration else { return }
-                        self.signInError = "Could not verify account profile on Laravel OS."
-                        finalResult = HandshakeResult(ok: false, statusCode: 0, latencyMs: res.latencyMs, message: "Profile check failed")
-                    }
-                } else if res.statusCode == 401 {
-                    self.signInError = "Token was revoked on Laravel OS — sign in again."
-                } else if res.statusCode == 403 {
-                    self.signInError = "Inbox drop permission was removed on Laravel OS — sign in again."
+                defer {
+                    if gen == self.accountGeneration { self.testingHandshake = false }
                 }
-                guard !Task.isCancelled, gen == self.accountGeneration else { return }
-                self.testingHandshake = false
-                self.handshakeStatus = finalResult
+                guard res.ok else {
+                    switch res.statusCode {
+                    case 401: self.sessionIssue = .expired
+                    case 403: self.sessionIssue = .inbox
+                    default:
+                        if self.sessionIssue != nil {
+                            self.signInError = "Could not verify your connection. Please try again."
+                        } else {
+                            self.handshakeStatus = res
+                        }
+                    }
+                    return
+                }
+                do {
+                    let snap = try await self.oauthClient.fetchAccount(
+                        meEndpoint: baseURL.appendingPathComponent("api/me").absoluteString,
+                        token: token,
+                        baseURL: baseURL
+                    )
+                    guard !Task.isCancelled, gen == self.accountGeneration else { return }
+                    self.preferences.applyAccountSnapshot(snap)
+                    self.sessionIssue = nil
+                    self.handshakeStatus = res
+                } catch {
+                    guard !Task.isCancelled, gen == self.accountGeneration else { return }
+                    switch error {
+                    case OAuthClientError.unauthorized: self.sessionIssue = .expired
+                    case OAuthClientError.missingProfilePermission: self.sessionIssue = .profile
+                    case OAuthClientError.missingDropPermission: self.sessionIssue = .inbox
+                    default: self.signInError = "Could not verify your Laravel OS profile."
+                    }
+                }
             }
         case .customWebhook:
             let endpoint = preferences.endpointURL
@@ -504,6 +552,16 @@ struct SettingsPopoverView: View {
                     destinationPane
                 case .recent:
                     recentDropsPane
+                        .alert(item: $controller.retryConfirmation) { confirmation in
+                            Alert(
+                                title: Text("Send “\(confirmation.record.filename)” to the Inbox?"),
+                                message: Text("OS Drop didn’t save the original account for this file. Confirm the destination before sending.\n\n\(confirmation.email)\n\(confirmation.workspace) · \(confirmation.server)"),
+                                primaryButton: .default(Text("Send to Inbox")) {
+                                    controller.requestRetry(confirmation.record, confirming: confirmation)
+                                },
+                                secondaryButton: .cancel()
+                            )
+                        }
                 case .appearance:
                     appearancePane
                 case .updates:
@@ -522,7 +580,8 @@ struct SettingsPopoverView: View {
     // MARK: - Header & Segmented Tabs
 
     private var header: some View {
-        HStack(spacing: 8) {
+        let needsSignIn = prefs.authMode == .laravelOS && controller.sessionIssue != nil
+        return HStack(spacing: 8) {
             ZStack {
                 Circle()
                     .strokeBorder(Color.white.opacity(0.55), lineWidth: 1.5)
@@ -540,9 +599,9 @@ struct SettingsPopoverView: View {
 
             HStack(spacing: 6) {
                 Circle()
-                    .fill(prefs.isConfigured ? Color.green : Color.white.opacity(0.28))
+                    .fill(needsSignIn ? PopoverTheme.guideAmber : (prefs.isConfigured ? Color.green : Color.white.opacity(0.28)))
                     .frame(width: 6, height: 6)
-                Text(prefs.isConfigured ? prefs.endpointHostLabel : "Not connected")
+                Text(needsSignIn ? "Sign-in required" : (prefs.isConfigured ? prefs.endpointHostLabel : "Not connected"))
                     .font(.system(size: 11, weight: .regular))
                     .foregroundStyle(PopoverTheme.textSecondary)
                     .lineLimit(1)
@@ -659,60 +718,11 @@ struct SettingsPopoverView: View {
                     }
                 }
 
-                if controller.signingIn {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Approve in your browser…")
-                            .font(.system(size: 12))
-                            .foregroundStyle(PopoverTheme.textSecondary)
-                        Spacer()
-                        Button("Cancel") {
-                            controller.cancelOAuthSignIn()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(PopoverTheme.linkBlue)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 32)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(PopoverTheme.cardFill)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .strokeBorder(PopoverTheme.cardBorder, lineWidth: 0.5)
-                            )
-                    )
-                    .padding(.top, 14)
-                } else {
-                    Button {
-                        controller.startOAuthSignIn()
-                    } label: {
-                        Text("Sign In…")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 24)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(PopoverTheme.accentBlue)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .fill(
-                                                LinearGradient(
-                                                    colors: [.white.opacity(0.12), .clear],
-                                                    startPoint: .top,
-                                                    endPoint: .bottom
-                                                )
-                                            )
-                                    )
-                            )
-                            .shadow(color: .black.opacity(0.30), radius: 1, x: 0, y: 0.5)
-                    }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .padding(.top, 14)
+                Group {
+                    if controller.signingIn { approvalRow }
+                    else { signInButton("Sign In…") }
                 }
+                .padding(.top, 14)
 
                 if let err = controller.signInError ?? prefs.lastKeychainError {
                     Text(err)
@@ -738,13 +748,68 @@ struct SettingsPopoverView: View {
         }
     }
 
+    private var approvalRow: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Approve in your browser…")
+                .font(.system(size: 12))
+                .foregroundStyle(PopoverTheme.textSecondary)
+            Spacer()
+            Button("Cancel") {
+                controller.cancelOAuthSignIn()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(PopoverTheme.linkBlue)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(PopoverTheme.cardFill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(PopoverTheme.cardBorder, lineWidth: 0.5)
+                )
+        )
+    }
+
+    private func signInButton(_ title: String) -> some View {
+        Button {
+            controller.startOAuthSignIn()
+        } label: {
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(PopoverTheme.accentBlue)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.12), .clear],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                        )
+                )
+                .shadow(color: .black.opacity(0.30), radius: 1, x: 0, y: 0.5)
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+    }
+
     private var connectedLaravelOSView: some View {
         VStack(alignment: .leading, spacing: 12) {
             MacGroupedCard {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .center, spacing: 8) {
                         Circle()
-                            .fill(Color.green)
+                            .fill(controller.sessionIssue == nil ? Color.green : PopoverTheme.guideAmber)
                             .frame(width: 7, height: 7)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(prefs.workspaceName.isEmpty ? "Laravel OS" : prefs.workspaceName)
@@ -808,47 +873,35 @@ struct SettingsPopoverView: View {
                 }
             }
 
-            if let err = controller.signInError ?? prefs.lastKeychainError {
-                Text(err)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            HStack {
-                Button {
-                    controller.runHandshake()
-                } label: {
-                    HStack(spacing: 6) {
-                        if controller.testingHandshake {
-                            ProgressView().controlSize(.small)
-                        }
-                        Text(controller.testingHandshake ? "Checking…" : "Test Connection")
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(PopoverTheme.textPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 24)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(Color.white.opacity(0.12))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
-                            )
-                    )
+            if controller.signingIn {
+                approvalRow
+            } else {
+                if let err = controller.signInError ?? prefs.lastKeychainError {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let issue = controller.sessionIssue {
+                    Text(issue.rawValue)
+                        .font(.system(size: 12))
+                        .foregroundStyle(PopoverTheme.guideAmber)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .disabled(controller.testingHandshake)
 
-                Spacer()
-
-                if let res = controller.handshakeStatus {
-                    Text(res.message)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(res.ok ? Color.green : Color.red)
-                        .lineLimit(1)
+                HStack(spacing: 10) {
+                    if controller.sessionIssue != nil {
+                        signInButton("Sign In Again…")
+                    }
+                    testConnectionButton
+                    if controller.sessionIssue == nil {
+                        Spacer()
+                        if let res = controller.handshakeStatus {
+                            Text(res.message)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(res.ok ? Color.green : Color.red)
+                                .lineLimit(1)
+                        }
+                    }
                 }
             }
 
@@ -865,6 +918,34 @@ struct SettingsPopoverView: View {
             }
             .padding(.top, 4)
         }
+    }
+
+    private var testConnectionButton: some View {
+        Button {
+            controller.runHandshake()
+        } label: {
+            HStack(spacing: 6) {
+                if controller.testingHandshake {
+                    ProgressView().controlSize(.small)
+                }
+                Text(controller.testingHandshake ? "Checking…" : "Test Connection")
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(PopoverTheme.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.white.opacity(0.12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .disabled(controller.testingHandshake)
     }
 
     private var customWebhookPane: some View {
@@ -1150,7 +1231,7 @@ struct SettingsPopoverView: View {
             if drop.status == .failed {
                 if drop.sourcePath != nil {
                     Button("Retry") {
-                        controller.onRetryDrop?(drop)
+                        controller.requestRetry(drop)
                     }
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
@@ -2430,9 +2511,16 @@ private struct MarkdownReleaseNotesView: View, Equatable {
 @MainActor
 final class UpdateProgressModel: ObservableObject {
     @Published var value: UpdateDownloadProgress?
+
+    var displayPercent: Int? {
+        guard let value else { return nil }
+        if value.percent >= 100 { return 100 }
+        guard let total = value.total, total > 0 else { return nil }
+        return Int(min(99, max(0, value.percent.rounded())))
+    }
 }
 
-private struct UpdateProgressView: View {
+struct UpdateProgressView: View {
     @ObservedObject var model: UpdateProgressModel
     let version: String
 
@@ -2449,15 +2537,39 @@ private struct UpdateProgressView: View {
                         .foregroundStyle(PopoverTheme.textSecondary)
                 }
             }
-            ProgressView(value: model.value?.total == nil ? nil : (model.value?.percent ?? 0) / 100)
-                .controlSize(.small)
+            if let percent = model.displayPercent {
+                ProgressView(value: Double(percent), total: 100)
+                    .progressViewStyle(UpdateBarStyle())
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .controlSize(.small)
+            }
         }
     }
 
     private var status: String {
-        guard let value = model.value else { return "Preparing update…" }
-        if value.percent >= 100 { return "Installing v\(version)…" }
-        let suffix = value.total == nil ? "" : " \(Int(value.percent.rounded()))%"
-        return "Downloading v\(version)…\(suffix)"
+        guard model.value != nil else { return "Preparing update…" }
+        guard let percent = model.displayPercent else { return "Downloading v\(version)…" }
+        if percent == 100 { return "Installing v\(version)…" }
+        return "Downloading v\(version)… \(percent)%"
+    }
+}
+
+// Fast downloads can finish before the native progress indicator catches up.
+// Draw the current fraction immediately, including the final frame at install.
+private struct UpdateBarStyle: ProgressViewStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        GeometryReader { geometry in
+            Capsule()
+                .fill(Color.white.opacity(0.14))
+                .overlay(alignment: .leading) {
+                    Capsule()
+                        .fill(PopoverTheme.accentBlue)
+                        .frame(width: geometry.size.width * (configuration.fractionCompleted ?? 0))
+                }
+        }
+        .frame(height: 4)
+        .transaction { $0.animation = nil }
     }
 }

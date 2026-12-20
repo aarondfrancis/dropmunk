@@ -34,7 +34,7 @@ public struct DropRecord: Identifiable, Codable, Equatable, Sendable {
     public let endpointURL: String?
     public let routeHeader: String?
     public let authMode: AuthMode?
-    public let account: DropAccount?
+    public internal(set) var account: DropAccount?
 
     public init(
         id: UUID = UUID(),
@@ -69,6 +69,17 @@ public struct DropRecord: Identifiable, Codable, Equatable, Sendable {
     public var formattedSize: String {
         byteSize < 0 ? "—" : ByteCountFormatter.string(fromByteCount: byteSize, countStyle: .file)
     }
+}
+
+/// Older Inbox records kept the endpoint but not the recipient. Bind the
+/// user's confirmation to both the exact record and the account shown.
+public struct LegacyRetryConfirmation: Identifiable, Equatable, Sendable {
+    public var id: UUID { record.id }
+    public let record: DropRecord
+    public let email: String
+    public let workspace: String
+    public let server: String
+    let account: DropAccount
 }
 
 /// Immutable snapshot of an accepted drop's source and destination captured at drop time

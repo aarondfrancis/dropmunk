@@ -156,12 +156,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             self?.refreshBackdrop(debounceMs: 0, probePermission: true)
             self?.updateOverlapWatcherState()
         }
-        settingsController.onRetryDrop = { [weak self] record in
-            self?.retryDrop(record)
+        settingsController.onRetryDrop = { [weak self] record, confirmation in
+            guard let self else { return }
+            _ = self.enqueue { [try self.preferences.acceptRetry(record, confirming: confirmation)] }
         }
         settingsController.hasActiveUploads = { [weak self] in
             self?.hasActiveUploads ?? false
         }
+        settingsController.currentUpload = { [weak self] in self?.activeUploadTask }
         settingsController.onQuit = {
             NSApp.terminate(nil)
         }
@@ -711,10 +713,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         return enqueue { try preferences.acceptDrops(items) }
     }
 
-    private func retryDrop(_ record: DropRecord) {
-        _ = enqueue { [try preferences.acceptRetry(record)] }
-    }
-
     private func enqueue(_ accept: () throws -> [QueuedDropJob]) -> Bool {
         do {
             guard !settingsController.installingUpdate else {
@@ -816,6 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                     let msg = uploadError.localizedDescription
                     lastError = msg
                     self.markDropFailed(jobID: job.id, detail: msg)
+                    self.settingsController.reportRejectedUpload(uploadError, job: job)
                     switch uploadError {
                     case .unauthorized, .insufficientScope, .httpFailure(403, _):
                         if !haltedAuthFailures.contains(where: { $0.endpoint == job.endpointURL && $0.auth == job.auth }) {

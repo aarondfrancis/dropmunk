@@ -483,7 +483,7 @@ public actor AppUpdater {
     public func downloadAndInstall(
         expectedVersion: String? = nil,
         launch: @escaping @Sendable (URL) async throws -> Void,
-        onProgress: (@Sendable (UpdateDownloadProgress) -> Void)? = nil
+        onProgress: (@Sendable (UpdateDownloadProgress) async -> Void)? = nil
     ) async throws -> URL {
         try Task.checkCancellation()
         guard !installing else {
@@ -601,7 +601,7 @@ public actor AppUpdater {
         urlString: String,
         destination: URL,
         expectedSHA256: String,
-        onProgress: (@Sendable (UpdateDownloadProgress) -> Void)?
+        onProgress: (@Sendable (UpdateDownloadProgress) async -> Void)?
     ) async throws {
         guard let url = URL(string: urlString) else {
             throw AppUpdaterError.insecureURL(urlString)
@@ -666,7 +666,7 @@ public actor AppUpdater {
                     || (total == nil && now - lastReportedTime >= 0.15) {
                     lastReportedPercent = intPct
                     lastReportedTime = now
-                    onProgress?(UpdateDownloadProgress(downloaded: downloaded, total: total, percent: pct))
+                    await onProgress?(UpdateDownloadProgress(downloaded: downloaded, total: total, percent: pct))
                 }
             }
         }
@@ -685,7 +685,7 @@ public actor AppUpdater {
         guard actual == expectedSHA256 else {
             throw AppUpdaterError.checksumMismatch
         }
-        onProgress?(UpdateDownloadProgress(downloaded: downloaded, total: total ?? downloaded, percent: 100.0))
+        await onProgress?(UpdateDownloadProgress(downloaded: downloaded, total: total ?? downloaded, percent: 100.0))
     }
 
     // MARK: - Local Bundle Verification & Atomic Swap

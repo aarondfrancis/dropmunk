@@ -584,13 +584,32 @@ public final class DropPreferences: ObservableObject {
         return (job, nil)
     }
 
-    public func acceptRetry(_ record: DropRecord) throws -> QueuedDropJob {
+    public func legacyRetryConfirmation(for record: DropRecord) -> LegacyRetryConfirmation? {
+        guard record.status == .failed, record.account == nil, record.authMode == .laravelOS,
+              record.routeHeader == nil || record.routeHeader == "inbox",
+              record.endpointURL == activeEndpointURL, authMode == .laravelOS, isConfigured,
+              let account = currentAccount, !accountEmail.isEmpty,
+              let path = record.sourcePath, FileManager.default.fileExists(atPath: path) else { return nil }
+        return LegacyRetryConfirmation(
+            record: record, email: accountEmail, workspace: workspaceName, server: osBaseURL, account: account
+        )
+    }
+
+    public func acceptRetry(
+        _ record: DropRecord, confirming confirmation: LegacyRetryConfirmation? = nil
+    ) throws -> QueuedDropJob {
         guard let index = recentDrops.firstIndex(where: { $0.id == record.id && $0.status == .failed }) else {
             throw DropUploadError.transportFailure("This drop is no longer available to retry.")
         }
-        let (job, message) = makeRetryJob(for: recentDrops[index])
-        guard let job else { throw DropUploadError.transportFailure(message ?? "Cannot retry drop.") }
         var records = recentDrops
+        if let confirmation {
+            guard confirmation == legacyRetryConfirmation(for: records[index]) else {
+                throw DropUploadError.transportFailure("The drop or account changed. Review the destination and retry.")
+            }
+            records[index].account = confirmation.account
+        }
+        let (job, message) = makeRetryJob(for: records[index])
+        guard let job else { throw DropUploadError.transportFailure(message ?? "Cannot retry drop.") }
         records[index].status = .uploading
         records[index].statusDetail = nil
         try saveHistory(records)

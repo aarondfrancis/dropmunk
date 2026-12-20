@@ -22,6 +22,8 @@ OS Drop checks GitHub Releases (`latest.json`) automatically in the background, 
 
 Open **Drops** after a failed transfer or restart. Check whether the receiver already got an interrupted upload before clicking **Retry**. OS Drop never resends interrupted work automatically. A retry uses the original route and requires the original destination and account. To send somewhere else, drop the item again.
 
+Some older Inbox drops saved the server endpoint without the account. If the endpoint still matches, **Retry** asks you to confirm the signed-in account before sending. Check the email, workspace, and server, then choose **Send to Inbox**. OS Drop remembers that account for future retries of that file.
+
 Keep the original file or folder in place until the upload finishes. OS Drop makes a temporary copy or ZIP when it prepares the transfer. Image-only drops are saved in `~/Library/Application Support/com.aarondfrancis.osdrop/Pending Images/` until delivery or **Clear History**. The history retains the last 40 deliveries and all unresolved drops. Clearing history keeps active uploads and removes saved copies of failed images.
 
 The app uses the Mac's login keychain for both the token and the optional webhook signing key. Existing items keep their access controls. If the saved key is unreadable, webhook uploads pause until the key is available again.

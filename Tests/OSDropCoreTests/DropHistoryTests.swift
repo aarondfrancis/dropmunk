@@ -119,6 +119,71 @@ final class DropHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyInboxRetryBindsOnlyTheConfirmedDropAndSurvivesRestart() throws {
+        let (dir, defaults, _) = try fixture()
+        let file = dir.appendingPathComponent("capture.png")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data([1]).write(to: file)
+        let endpoint = "https://os.example.com/api/drops"
+        func failedDrop(route: String? = "inbox") -> DropRecord {
+            DropRecord(
+                filename: file.lastPathComponent, byteSize: 1, fileExtension: "png", routeLabel: "Inbox",
+                status: .failed, statusDetail: "Session expired", sourcePath: file.path,
+                endpointURL: endpoint, routeHeader: route, authMode: .laravelOS
+            )
+        }
+        let original = [failedDrop(), failedDrop()]
+        defaults.set(try JSONEncoder().encode(original), forKey: "osdrop.recentDrops")
+        let secrets = InMemorySecretStore()
+        let prefs = DropPreferences(defaults: defaults, keychain: secrets, historyDirectory: dir)
+        func signIn(_ user: String, to url: String) {
+            XCTAssertTrue(prefs.applyOAuthSignIn(OAuthSignInResult(
+                baseURL: "https://os.example.com", accessToken: "fresh-token", clientID: "new-client",
+                revocationEndpoint: "https://os.example.com/oauth/revoke",
+                account: OSAccountSnapshot(
+                    userName: "Alex", userEmail: "alex@example.com", workspaceName: "Home",
+                    dropsEndpoint: url, userID: user
+                )
+            )))
+        }
+        let first = original[0]
+        signIn("1", to: endpoint)
+        XCTAssertThrowsError(try prefs.acceptRetry(first))
+        XCTAssertNil(prefs.legacyRetryConfirmation(for: failedDrop(route: "other")))
+        let confirmation = try XCTUnwrap(prefs.legacyRetryConfirmation(for: first))
+        XCTAssertEqual(confirmation.email, "alex@example.com")
+        XCTAssertEqual(confirmation.workspace, "Home")
+        XCTAssertEqual(confirmation.server, "https://os.example.com")
+        XCTAssertThrowsError(try prefs.acceptRetry(original[1], confirming: confirmation))
+        signIn("2", to: endpoint)
+        XCTAssertThrowsError(try prefs.acceptRetry(first, confirming: confirmation))
+        signIn("1", to: endpoint + "/other")
+        XCTAssertNil(prefs.legacyRetryConfirmation(for: first))
+        XCTAssertThrowsError(try prefs.acceptRetry(first, confirming: confirmation))
+        prefs.authMode = .customWebhook
+        prefs.endpointURL = endpoint
+        XCTAssertNil(prefs.legacyRetryConfirmation(for: first))
+        XCTAssertThrowsError(try prefs.acceptRetry(first, confirming: confirmation))
+        XCTAssertEqual(prefs.recentDrops, original)
+
+        signIn("1", to: endpoint)
+        let job = try prefs.acceptRetry(first, confirming: confirmation)
+        XCTAssertTrue(prefs.canStart(job))
+        XCTAssertEqual(job.auth, .bearer("fresh-token"))
+        XCTAssertEqual(job.id, first.id)
+        XCTAssertEqual(job.routeHeader, "inbox")
+        XCTAssertEqual(job.sourceURL, file)
+        XCTAssertEqual(prefs.recentDrops[1], original[1])
+        let restored = DropPreferences(defaults: defaults, keychain: secrets, historyDirectory: dir)
+        let bound = try XCTUnwrap(restored.recentDrops.first)
+        XCTAssertEqual(bound.account?.userID, "1")
+        XCTAssertNil(restored.legacyRetryConfirmation(for: bound))
+        XCTAssertEqual(try restored.acceptRetry(bound), job)
+        let journal = try String(contentsOf: dir.appendingPathComponent("drops.json"), encoding: .utf8)
+        XCTAssertFalse(journal.contains("fresh-token"))
+    }
+
+    @MainActor
     func testIDsDistinguishAccountsWithIdenticalProfileLabels() throws {
         let (_, _, prefs) = try fixture()
         func useProfile(_ user: String, _ workspace: String, _ name: String = "Friendly Name") {
