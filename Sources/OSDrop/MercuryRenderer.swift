@@ -200,6 +200,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
     func applyBackdropFrame(_ frame: BackdropFrame?) {
         guard let frame else {
+            let hadBackdrop = backdropTexture != nil
             backdropTexture = nil
             prevBackdropTexture = nil
             backdropDisplayID = nil
@@ -207,6 +208,12 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             prevCaptureRect = nil
             backdropBlend = 1.0
             updateFrameRateMode()
+            // MTKView needs its timer paused for draw() to present glass immediately.
+            if hadBackdrop && isPresented && !reduceMotion {
+                isPaused = true
+                draw()
+                isPaused = false
+            }
             return
         }
         let sameDisplay = (backdropDisplayID == frame.displayID)

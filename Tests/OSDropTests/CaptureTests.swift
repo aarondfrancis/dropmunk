@@ -14,19 +14,72 @@ private actor DeferredScreenshot: ScreenshotCapturing {
         if requests.count == 1 {
             return await withCheckedContinuation { pending = $0 }
         }
-        return CGContext(
+        return image()
+    }
+
+    private func image() -> CGImage? {
+        CGContext(
             data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 128,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         )?.makeImage()
     }
 
-    func completeFirstRequest() {
-        pending?.resume(returning: nil)
+    func completeFirstRequest(success: Bool = false) {
+        pending?.resume(returning: success ? image() : nil)
         pending = nil
     }
 }
 
 final class CaptureTests: XCTestCase {
+    @MainActor
+    func testSpaceChangeClearsBothTexturesAndDiscardsLateDesktopCapture() async throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let screen = NSScreen.screens.first else {
+            throw XCTSkip("Requires a display and a Metal device")
+        }
+        let rect = CGRect(x: 0, y: 0, width: 148, height: 148)
+        let well = MercuryWellView(frame: rect)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false)
+        let first = try XCTUnwrap(device.makeTexture(descriptor: desc))
+        let second = try XCTUnwrap(device.makeTexture(descriptor: desc))
+        for texture in [first, second] {
+            well.applyBackdropFrame(BackdropFrame(
+                texture: texture, captureRect: rect, displayID: screen.displayID, luma: 0.5, crossfade: true
+            ))
+        }
+        XCTAssertTrue(well.isTextureInUse(first))
+        XCTAssertTrue(well.isTextureInUse(second))
+
+        let source = DeferredScreenshot()
+        let service = BackdropCaptureService(device: device, screenshotSession: source, checkPermission: { true })
+        var frames: [BackdropFrame?] = []
+        service.onBackdropUpdated = { frame in
+            frames.append(frame)
+            well.applyBackdropFrame(frame)
+        }
+        let transition = SpaceTransition()
+        transition.onBegin = { service.clearForSpaceChange() }
+        transition.onSettle = { service.scheduleRefresh(for: screen, windowFrame: rect, mode: .snapshotAll) }
+        service.requestLiveUpdate(for: screen, windowFrame: rect, mode: .snapshotAll)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await source.requests.isEmpty, ContinuousClock.now < deadline { await Task.yield() }
+        transition.spaceChanged()
+        XCTAssertTrue(transition.isActive)
+        XCTAssertFalse(well.isTextureInUse(first))
+        XCTAssertFalse(well.isTextureInUse(second))
+        XCTAssertEqual(frames.count, 1)
+        XCTAssertNil(frames.first ?? nil)
+        await source.completeFirstRequest(success: true)
+        transition.spaceChanged()
+        while frames.count < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(transition.isActive)
+        XCTAssertEqual(frames.count, 2)
+        let fresh = try XCTUnwrap(frames.last ?? nil)
+        XCTAssertTrue(well.isTextureInUse(fresh.texture))
+        XCTAssertFalse(well.isTextureInUse(second))
+        let requests = await source.requests
+        XCTAssertEqual(requests.count, 2)
+    }
+
     @MainActor
     func testOlderFailedCaptureCannotClearNewerFrameAndMissingWallpaperClearsIt() async throws {
         guard let device = MTLCreateSystemDefaultDevice(), let screen = NSScreen.screens.first else {

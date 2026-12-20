@@ -416,6 +416,13 @@ final class BackdropCaptureService: ObservableObject {
         }
     }
 
+    func clearForSpaceChange() {
+        cancelPendingCaptures()
+        invalidateDirectWallpaperCache()
+        invalidateFilterCache()
+        onBackdropUpdated?(nil)
+    }
+
     func cancelPendingCaptures() {
         discreteTask?.cancel()
         discreteTask = nil

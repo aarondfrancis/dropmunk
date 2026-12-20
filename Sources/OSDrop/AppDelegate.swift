@@ -22,8 +22,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     private var popover: NSPopover!
 
     private var dragMonitor: Any?
-    private var dragEndMonitor: Any?
-    private var localDragEndMonitor: Any?
+    private var inputMonitor: Any?
+    private var localInputMonitor: Any?
+    private let spaceTransition = SpaceTransition()
     private let overlapWatcher = WindowOverlapWatcher()
     private var screensAsleep = false
     private var wellVisible = false
@@ -64,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         syncMenuBarItem()
         setupBackdropCallbacks()
         setupWorkspaceObservers()
-        setupGlobalDragWatcher()
+        setupInputMonitors()
         syncRendererSettings()
         updateVisibility()
         settingsController.startBackgroundUpdateChecks()
@@ -81,11 +82,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
+        spaceTransition.cancel()
         overlapWatcher.watch(nil)
         backdrop.cancelPendingCaptures()
         if let m = dragMonitor { NSEvent.removeMonitor(m) }
-        if let m = dragEndMonitor { NSEvent.removeMonitor(m) }
-        if let m = localDragEndMonitor { NSEvent.removeMonitor(m) }
+        if let m = inputMonitor { NSEvent.removeMonitor(m) }
+        if let m = localInputMonitor { NSEvent.removeMonitor(m) }
         activeUploadTask?.cancel()
         activeUploadTask = nil
         settingsController.stopBackgroundTasks()
@@ -363,6 +365,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     // MARK: - Backdrop Refresh & Workspace Observers
 
     private func setupBackdropCallbacks() {
+        spaceTransition.onBegin = { [weak self] in
+            self?.backdrop.clearForSpaceChange()
+        }
+        spaceTransition.onSettle = { [weak self] in
+            guard let self else { return }
+            self.refreshBackdrop(debounceMs: 0, fullScreen: self.isDraggingWell)
+        }
         overlapWatcher.onChange = { [weak self] in
             guard let self, self.canTrackOverlap else { return }
             if self.isGlobalWindowDragActive || self.isSystemFileDragActive { self.needsPostDragRefresh = true }
@@ -384,7 +393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     private func setupWorkspaceObservers() {
         let wsnc = NSWorkspace.shared.notificationCenter
-        wsnc.addObserver(self, selector: #selector(handleBackdropTrigger), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        wsnc.addObserver(self, selector: #selector(handleSpaceChange), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(handleSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(handleSleep), name: NSWorkspace.willSleepNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(handleWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
@@ -410,6 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     @objc private func handleSleep() {
         screensAsleep = true
+        spaceTransition.cancel()
         isGlobalWindowDragActive = false
         needsPostDragRefresh = false
         resetGlobalDragElevationIfNeeded()
@@ -435,6 +445,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             refreshingBackdrop = false
             backdrop.cancelPendingCaptures()
         }
+    }
+
+    @objc private func handleSpaceChange() {
+        spaceTransition.spaceChanged()
     }
 
     @objc private func handleBackdropTrigger() {
@@ -468,7 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         targetScreen: NSScreen? = nil,
         targetFrame: CGRect? = nil
     ) {
-        guard wellVisible else { return }
+        guard wellVisible, !spaceTransition.isActive else { return }
         if isSystemFileDragActive && preferences.backdropMode == .snapshotAll && backdrop.hasPermission && !probePermission {
             needsPostDragRefresh = true
             return
@@ -495,21 +509,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         }
     }
 
-    // MARK: - Global Window-Move Backdrop Sync & Auto-Float File Drag Watcher
+    // MARK: - Space Gestures, Window Movement & Auto-Float File Drags
 
-    private func setupGlobalDragWatcher() {
+    private func setupInputMonitors() {
         dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDragged) { [weak self] _ in
             MainActor.assumeIsolated { self?.globalDragMoved() }
         }
         // Global monitors skip events delivered to this app. Also clear a cancelled
         // session on the next press if its source swallowed the release.
-        let boundaries: NSEvent.EventTypeMask = [.leftMouseUp, .leftMouseDown]
-        dragEndMonitor = NSEvent.addGlobalMonitorForEvents(matching: boundaries) { [weak self] _ in
-            MainActor.assumeIsolated { self?.globalDragEnded() }
+        let events: NSEvent.EventTypeMask = [.leftMouseUp, .leftMouseDown, .gesture, .swipe]
+        inputMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
+            MainActor.assumeIsolated { self?.handleInput(event) }
         }
-        localDragEndMonitor = NSEvent.addLocalMonitorForEvents(matching: boundaries) { [weak self] event in
-            MainActor.assumeIsolated { self?.globalDragEnded() }
+        localInputMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+            MainActor.assumeIsolated { self?.handleInput(event) }
             return event
+        }
+    }
+
+    private func handleInput(_ event: NSEvent) {
+        if event.type == .leftMouseUp || event.type == .leftMouseDown {
+            globalDragEnded()
+        } else if wellVisible && (backdrop.hasPermission || preferences.backdropMode == .directWallpaper) {
+            spaceTransition.observe(event)
         }
     }
 
@@ -549,7 +571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     private var canTrackOverlap: Bool {
         wellVisible && preferences.backdropMode == .snapshotAll && backdrop.hasPermission
-            && !isDraggingWell && !refreshingBackdrop
+            && !isDraggingWell && !refreshingBackdrop && !spaceTransition.isActive
     }
 
     private func updateOverlapWatcherState() {
