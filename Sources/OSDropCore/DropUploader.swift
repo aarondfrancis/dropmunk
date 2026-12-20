@@ -47,6 +47,7 @@ public enum UploadAuth: Equatable, Sendable {
 public enum DropUploadError: LocalizedError, Sendable {
     case invalidEndpoint
     case unauthorized(isOAuth: Bool)
+    case insufficientScope
     case archiveFailed(String)
     case httpFailure(Int, String)
     case transportFailure(String)
@@ -60,6 +61,8 @@ public enum DropUploadError: LocalizedError, Sendable {
             return isOAuth
                 ? "Session expired or revoked — sign in again in Settings."
                 : "Rejected by webhook (HTTP 401) — verify your signing key."
+        case .insufficientScope:
+            return "Drop permission was removed — reconnect in Settings."
         case .archiveFailed(let name):
             return "Could not archive folder \"\(name)\"."
         case .httpFailure(let code, let detail):
@@ -122,23 +125,6 @@ public final class DropUploader: NSObject, @unchecked Sendable {
         return (request, meta)
     }
 
-    /// Backwards-compatible webhook HMAC upload request builder.
-    public static func buildUploadRequest(
-        endpoint: URL,
-        fileURL: URL,
-        displayFilename: String,
-        secret: String,
-        route: DropRoute
-    ) throws -> (URLRequest, SignedPayloadMetadata) {
-        try buildUploadRequest(
-            endpoint: endpoint,
-            fileURL: fileURL,
-            displayFilename: displayFilename,
-            auth: .hmacSecret(secret),
-            routeHeader: route.headerValue
-        )
-    }
-
     /// Streams an immutable snapshot of a file (or auto-zipped folder) with Bearer OAuth or HMAC authentication.
     public func uploadFile(
         at sourceURL: URL,
@@ -190,6 +176,13 @@ public final class DropUploader: NSObject, @unchecked Sendable {
         let snippet = String(data: data.prefix(240), encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
+        if http.statusCode == 403, case .bearer = auth {
+            let wwwAuth = http.value(forHTTPHeaderField: "WWW-Authenticate")?.lowercased() ?? ""
+            if wwwAuth.contains("insufficient_scope") || (snippet ?? "").contains("insufficient_scope") {
+                throw DropUploadError.insufficientScope
+            }
+        }
+
         guard (200...299).contains(http.statusCode) else {
             throw DropUploadError.httpFailure(http.statusCode, snippet ?? "")
         }
@@ -201,23 +194,6 @@ public final class DropUploader: NSObject, @unchecked Sendable {
             byteCount: meta.byteCount,
             displayFilename: staged.displayName,
             responseSnippet: snippet
-        )
-    }
-
-    /// Backwards-compatible HMAC upload helper.
-    public func uploadFile(
-        at sourceURL: URL,
-        endpointRaw: String,
-        secret: String,
-        route: DropRoute,
-        onProgress: @escaping @Sendable (Double) -> Void
-    ) async throws -> UploadResponse {
-        try await uploadFile(
-            at: sourceURL,
-            endpointRaw: endpointRaw,
-            auth: .hmacSecret(secret),
-            routeHeader: route.headerValue,
-            onProgress: onProgress
         )
     }
 
@@ -285,11 +261,6 @@ public final class DropUploader: NSObject, @unchecked Sendable {
                 message: error.localizedDescription
             )
         }
-    }
-
-    /// Backwards-compatible HMAC handshake helper.
-    public func testHandshake(endpointRaw: String, secret: String) async -> HandshakeResult {
-        await testHandshake(endpointRaw: endpointRaw, auth: .hmacSecret(secret))
     }
 
     private struct StagedPayload: Sendable {

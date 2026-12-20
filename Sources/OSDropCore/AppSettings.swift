@@ -75,11 +75,6 @@ public enum DropCorner: String, CaseIterable, Codable, Identifiable, Sendable {
         let rh = Float(winTopLeft.height / target.height)
         return SIMD4<Float>(rx, ry, rw, rh)
     }
-
-    /// Backwards-compatible helper mapping `windowFrame` into the full display texture.
-    public static func normalizedDisplayRect(windowFrame: CGRect, screenFrame: CGRect) -> SIMD4<Float> {
-        normalizedRect(windowFrame: windowFrame, screenFrame: screenFrame, inCaptureRect: nil)
-    }
 }
 
 public enum WindowLayerMode: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -274,8 +269,8 @@ public final class DropPreferences: ObservableObject {
     @Published public var oauthRevocationEndpoint: String {
         didSet { defaults.set(oauthRevocationEndpoint, forKey: Keys.oauthRevocationEndpoint) }
     }
-    @Published public var oauthUserinfoEndpoint: String {
-        didSet { defaults.set(oauthUserinfoEndpoint, forKey: Keys.oauthUserinfoEndpoint) }
+    @Published public var oauthClientID: String {
+        didSet { defaults.set(oauthClientID, forKey: Keys.oauthClientID) }
     }
     @Published public var accountEmail: String {
         didSet { defaults.set(accountEmail, forKey: Keys.accountEmail) }
@@ -288,16 +283,6 @@ public final class DropPreferences: ObservableObject {
     }
     @Published public var discoveredDropsEndpoint: String {
         didSet { defaults.set(discoveredDropsEndpoint, forKey: Keys.discoveredDropsEndpoint) }
-    }
-    @Published public var discoveredDestinations: [DropDestination] {
-        didSet {
-            if let encoded = try? JSONEncoder().encode(discoveredDestinations) {
-                defaults.set(encoded, forKey: Keys.discoveredDestinations)
-            }
-        }
-    }
-    @Published public var selectedDestinationID: String {
-        didSet { defaults.set(selectedDestinationID, forKey: Keys.selectedDestinationID) }
     }
 
     @Published public var endpointURL: String {
@@ -363,13 +348,11 @@ public final class DropPreferences: ObservableObject {
         static let osBaseURL = "osdrop.osBaseURL"
         static let oauthTokenAccount = "oauth-access-token"
         static let oauthRevocationEndpoint = "osdrop.oauthRevocationEndpoint"
-        static let oauthUserinfoEndpoint = "osdrop.oauthUserinfoEndpoint"
+        static let oauthClientID = "osdrop.oauthClientID"
         static let accountEmail = "osdrop.accountEmail"
         static let accountName = "osdrop.accountName"
         static let workspaceName = "osdrop.workspaceName"
         static let discoveredDropsEndpoint = "osdrop.discoveredDropsEndpoint"
-        static let discoveredDestinations = "osdrop.discoveredDestinations"
-        static let selectedDestinationID = "osdrop.selectedDestinationID"
         static let endpointURL = "osdrop.endpointURL"
         static let signingKeyAccount = "webhook-signing-key"
         static let route = "osdrop.route"
@@ -401,19 +384,11 @@ public final class DropPreferences: ObservableObject {
             initialKeychainError = error.localizedDescription
         }
         self.oauthRevocationEndpoint = defaults.string(forKey: Keys.oauthRevocationEndpoint) ?? ""
-        self.oauthUserinfoEndpoint = defaults.string(forKey: Keys.oauthUserinfoEndpoint) ?? ""
+        self.oauthClientID = defaults.string(forKey: Keys.oauthClientID) ?? ""
         self.accountEmail = defaults.string(forKey: Keys.accountEmail) ?? ""
         self.accountName = defaults.string(forKey: Keys.accountName) ?? ""
         self.workspaceName = defaults.string(forKey: Keys.workspaceName) ?? ""
         self.discoveredDropsEndpoint = defaults.string(forKey: Keys.discoveredDropsEndpoint) ?? ""
-        if let data = defaults.data(forKey: Keys.discoveredDestinations),
-           let decoded = try? JSONDecoder().decode([DropDestination].self, from: data),
-           !decoded.isEmpty {
-            self.discoveredDestinations = decoded
-        } else {
-            self.discoveredDestinations = [DropDestination(id: "inbox", label: "Inbox", isDefault: true)]
-        }
-        self.selectedDestinationID = defaults.string(forKey: Keys.selectedDestinationID) ?? "inbox"
 
         self.endpointURL = defaults.string(forKey: Keys.endpointURL) ?? ""
         do {
@@ -488,7 +463,7 @@ public final class DropPreferences: ObservableObject {
     public var activeDestinationLabel: String {
         switch authMode {
         case .laravelOS:
-            return discoveredDestinations.first(where: { $0.id == selectedDestinationID })?.label ?? "Inbox"
+            return "Inbox"
         case .customWebhook:
             return route.label
         }
@@ -527,7 +502,7 @@ public final class DropPreferences: ObservableObject {
         authMode = .laravelOS
         osBaseURL = result.baseURL
         oauthRevocationEndpoint = result.revocationEndpoint
-        oauthUserinfoEndpoint = result.userinfoEndpoint
+        oauthClientID = result.clientID
         applyAccountSnapshot(result.account)
         return true
     }
@@ -548,12 +523,6 @@ public final class DropPreferences: ObservableObject {
         accountEmail = snapshot.userEmail
         workspaceName = snapshot.workspaceName
         discoveredDropsEndpoint = snapshot.dropsEndpoint
-        discoveredDestinations = snapshot.destinations
-        if !snapshot.destinations.contains(where: { $0.id == selectedDestinationID }) {
-            selectedDestinationID = snapshot.destinations.first(where: { $0.isDefault == true })?.id
-                ?? snapshot.destinations.first?.id
-                ?? "inbox"
-        }
     }
 
     @discardableResult
@@ -563,13 +532,11 @@ public final class DropPreferences: ObservableObject {
         oauthAccessToken = ""
         suppressSecretPersistence = false
         oauthRevocationEndpoint = ""
-        oauthUserinfoEndpoint = ""
+        oauthClientID = ""
         accountEmail = ""
         accountName = ""
         workspaceName = ""
         discoveredDropsEndpoint = ""
-        discoveredDestinations = [DropDestination(id: "inbox", label: "Inbox", isDefault: true)]
-        selectedDestinationID = "inbox"
         return deleted
     }
 
@@ -586,7 +553,7 @@ public final class DropPreferences: ObservableObject {
         switch authMode {
         case .laravelOS:
             auth = .bearer(oauthAccessToken)
-            routeHeader = selectedDestinationID
+            routeHeader = nil
         case .customWebhook:
             auth = .hmacSecret(signingKey)
             routeHeader = route.headerValue
@@ -628,7 +595,7 @@ public final class DropPreferences: ObservableObject {
         switch authMode {
         case .laravelOS:
             auth = .bearer(oauthAccessToken)
-            routeHeader = record.routeHeader ?? selectedDestinationID
+            routeHeader = nil
         case .customWebhook:
             auth = .hmacSecret(signingKey)
             routeHeader = record.routeHeader ?? route.headerValue

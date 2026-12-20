@@ -1,5 +1,6 @@
 import XCTest
 import CoreGraphics
+import Network
 @testable import OSDropCore
 
 final class OSDropCoreTests: XCTestCase {
@@ -91,8 +92,8 @@ final class OSDropCoreTests: XCTestCase {
             endpoint: endpoint,
             fileURL: tmp,
             displayFilename: "receipt 2026.pdf",
-            secret: "topsecret",
-            route: .receipts
+            auth: .hmacSecret("topsecret"),
+            routeHeader: DropRoute.receipts.headerValue
         )
 
         XCTAssertEqual(req.httpMethod, "POST")
@@ -115,7 +116,7 @@ final class OSDropCoreTests: XCTestCase {
         XCTAssertEqual(winFrame.origin.x, 1332)
         XCTAssertEqual(winFrame.origin.y, 765)
 
-        let norm = DropCorner.normalizedDisplayRect(windowFrame: winFrame, screenFrame: screenFrame)
+        let norm = DropCorner.normalizedRect(windowFrame: winFrame, screenFrame: screenFrame)
         XCTAssertEqual(norm.x, Float(1332.0 / 1512.0), accuracy: 0.0001)
         // Top of window is 37 + 24 = 61pt from top of screen
         XCTAssertEqual(norm.y, Float(61.0 / 982.0), accuracy: 0.0001)
@@ -125,7 +126,7 @@ final class OSDropCoreTests: XCTestCase {
         // Secondary display with negative X origin
         let secondScreen = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
         let blWin = DropCorner.bottomLeft.windowFrame(size: 140, inset: 20, in: secondScreen)
-        let norm2 = DropCorner.normalizedDisplayRect(windowFrame: blWin, screenFrame: secondScreen)
+        let norm2 = DropCorner.normalizedRect(windowFrame: blWin, screenFrame: secondScreen)
         XCTAssertEqual(norm2.x, Float(20.0 / 1920.0), accuracy: 0.0001)
         XCTAssertEqual(norm2.y, Float((1080.0 - 160.0) / 1080.0), accuracy: 0.0001)
 
@@ -209,11 +210,11 @@ final class OSDropCoreTests: XCTestCase {
             fileURL: tmp,
             displayFilename: "note.txt",
             auth: .bearer("osapp_deadbeef"),
-            routeHeader: "inbox"
+            routeHeader: nil
         )
 
         XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer osapp_deadbeef")
-        XCTAssertEqual(req.value(forHTTPHeaderField: "X-Drop-Route"), "inbox")
+        XCTAssertNil(req.value(forHTTPHeaderField: "X-Drop-Route"))
         XCTAssertNil(req.value(forHTTPHeaderField: "Webhook-Signature"))
     }
 
@@ -228,14 +229,13 @@ final class OSDropCoreTests: XCTestCase {
         XCTAssertTrue(prefs.applyOAuthSignIn(OAuthSignInResult(
             baseURL: "https://os.example.com",
             accessToken: "osapp_token_xyz",
+            clientID: "cli_persisted",
             revocationEndpoint: "https://os.example.com/oauth/revoke",
-            userinfoEndpoint: "https://os.example.com/api/v2/me",
             account: OSAccountSnapshot(
                 userName: "Aaron",
                 userEmail: "aaron@example.com",
                 workspaceName: "Home OS",
-                dropsEndpoint: "https://os.example.com/api/drops",
-                destinations: [DropDestination(id: "inbox", label: "Inbox", isDefault: true)]
+                dropsEndpoint: "https://os.example.com/api/drops"
             )
         )))
 
@@ -245,12 +245,17 @@ final class OSDropCoreTests: XCTestCase {
         let reloaded = DropPreferences(defaults: defaults, keychain: store)
         XCTAssertTrue(reloaded.isSignedInToOS)
         XCTAssertEqual(reloaded.accountEmail, "aaron@example.com")
-        XCTAssertEqual(reloaded.oauthUserinfoEndpoint, "https://os.example.com/api/v2/me")
+        XCTAssertEqual(reloaded.oauthClientID, "cli_persisted")
         XCTAssertEqual(reloaded.activeEndpointURL, "https://os.example.com/api/drops")
+        XCTAssertEqual(reloaded.activeDestinationLabel, "Inbox")
+
+        let job = try XCTUnwrap(reloaded.makeQueuedDropJob(for: URL(fileURLWithPath: "/tmp/example.txt")))
+        XCTAssertNil(job.routeHeader)
+        XCTAssertEqual(job.auth, .bearer("osapp_token_xyz"))
 
         XCTAssertTrue(reloaded.clearOAuthSession())
         XCTAssertFalse(reloaded.isSignedInToOS)
-        XCTAssertEqual(reloaded.oauthUserinfoEndpoint, "")
+        XCTAssertEqual(reloaded.oauthClientID, "")
         XCTAssertNil(try store.readSecret(account: "oauth-access-token"))
     }
 
@@ -358,8 +363,7 @@ final class OSDropCoreTests: XCTestCase {
                 userName: "Aaron",
                 userEmail: "aaron@example.com",
                 workspaceName: "Home OS",
-                dropsEndpoint: "https://os.example.com/api/drops",
-                destinations: [DropDestination(id: "inbox", label: "Inbox", isDefault: true)]
+                dropsEndpoint: "https://os.example.com/api/drops"
             )
         ))
         XCTAssertFalse(committed)
@@ -483,5 +487,612 @@ final class OSDropCoreTests: XCTestCase {
         let content = try String(contentsOf: oldApp.appendingPathComponent("Contents/version.txt"), encoding: .utf8)
         XCTAssertEqual(content, "v2")
         XCTAssertFalse(FileManager.default.fileExists(atPath: lockURL.path))
+    }
+
+    func testOAuthDiscoveryValidationEnforcesIssuerAndSameOrigin() throws {
+        let base = URL(string: "https://os.example.com")!
+        let valid = OAuthDiscoveryMetadata(
+            issuer: "https://OS.EXAMPLE.COM:443",
+            authorizationEndpoint: "https://os.example.com/oauth/authorize",
+            tokenEndpoint: "https://os.example.com/oauth/token",
+            registrationEndpoint: "https://os.example.com/oauth/register",
+            revocationEndpoint: "https://os.example.com/oauth/revoke"
+        )
+        XCTAssertNoThrow(try OAuthClient.validateDiscovery(valid, baseURL: base))
+
+        let badIssuer = OAuthDiscoveryMetadata(
+            issuer: "https://evil.example.com",
+            authorizationEndpoint: valid.authorizationEndpoint,
+            tokenEndpoint: valid.tokenEndpoint,
+            registrationEndpoint: valid.registrationEndpoint,
+            revocationEndpoint: valid.revocationEndpoint
+        )
+        XCTAssertThrowsError(try OAuthClient.validateDiscovery(badIssuer, baseURL: base))
+
+        let crossOriginToken = OAuthDiscoveryMetadata(
+            issuer: valid.issuer,
+            authorizationEndpoint: valid.authorizationEndpoint,
+            tokenEndpoint: "https://evil.example.com/oauth/token",
+            registrationEndpoint: valid.registrationEndpoint,
+            revocationEndpoint: valid.revocationEndpoint
+        )
+        XCTAssertThrowsError(try OAuthClient.validateDiscovery(crossOriginToken, baseURL: base))
+
+        let emptyOptional = OAuthDiscoveryMetadata(
+            issuer: valid.issuer,
+            authorizationEndpoint: valid.authorizationEndpoint,
+            tokenEndpoint: valid.tokenEndpoint,
+            registrationEndpoint: valid.registrationEndpoint,
+            revocationEndpoint: ""
+        )
+        XCTAssertThrowsError(try OAuthClient.validateDiscovery(emptyOptional, baseURL: base))
+
+        // normalizeBaseURL uses http:// strictly for loopback, normalizes case/ports/[::1], and rejects non-loopback HTTP & paths.
+        XCTAssertEqual(OAuthClient.normalizeBaseURL("localhost:8080")?.absoluteString, "http://localhost:8080")
+        XCTAssertEqual(OAuthClient.normalizeBaseURL("127.0.0.1:8080")?.absoluteString, "http://127.0.0.1:8080")
+        XCTAssertEqual(OAuthClient.normalizeBaseURL("[::1]:8080")?.absoluteString, "http://[::1]:8080")
+        XCTAssertEqual(OAuthClient.normalizeBaseURL("http://[::1]:80/")?.absoluteString, "http://[::1]")
+        XCTAssertEqual(OAuthClient.normalizeBaseURL("HTTPS://OS.Example.COM:443/")?.absoluteString, "https://os.example.com")
+        XCTAssertEqual(OAuthClient.normalizeBaseURL("myos.test")?.scheme, "https")
+        XCTAssertEqual(OAuthClient.normalizeBaseURL("myos.local")?.scheme, "https")
+        XCTAssertNil(OAuthClient.normalizeBaseURL("http://myos.local"))
+        XCTAssertNil(OAuthClient.normalizeBaseURL("http://myos.test"))
+        XCTAssertNil(OAuthClient.normalizeBaseURL("https://os.example.com/subpath"))
+
+        let encoded = String(data: OAuthClient.formEncodedBody([("token", "os_abc+1/2="), ("client_id", "cli_1")]), encoding: .utf8)
+        XCTAssertEqual(encoded, "token=os_abc%2B1%2F2%3D&client_id=cli_1")
+    }
+
+    func testFetchAccountPermissionsRevokeValidationAndRedirectRefusal() async throws {
+        final class StubURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let handler = Self.handler else { return }
+                do {
+                    let (resp, data) = try handler(request)
+                    if (300...399).contains(resp.statusCode),
+                       let loc = resp.value(forHTTPHeaderField: "Location"),
+                       let nextURL = URL(string: loc) {
+                        var redirected = URLRequest(url: nextURL)
+                        redirected.httpMethod = request.httpMethod
+                        client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: resp)
+                    } else {
+                        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                        client?.urlProtocol(self, didLoad: data)
+                        client?.urlProtocolDidFinishLoading(self)
+                    }
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubURLProtocol.self]
+        let client = OAuthClient(configuration: cfg)
+        let base = URL(string: "https://os.example.com")!
+
+        // 403 on /api/me distinguishes profile permission loss from Inbox permission loss.
+        StubURLProtocol.handler = { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 403, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"error":"insufficient_scope"}"#.utf8))
+        }
+        do {
+            _ = try await client.fetchAccount(meEndpoint: "https://os.example.com/api/me", token: "os_tok", baseURL: base)
+            XCTFail("Expected missingProfilePermission")
+        } catch OAuthClientError.missingProfilePermission {
+            // expected
+        }
+
+        // Missing drops in /api/me 200 must throw missingDropPermission instead of inventing Inbox.
+        StubURLProtocol.handler = { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            let body = Data(#"{"user":{"name":"Aaron","email":"a@example.com"},"workspace":{"name":"Home"}}"#.utf8)
+            return (resp, body)
+        }
+        do {
+            _ = try await client.fetchAccount(meEndpoint: "https://os.example.com/api/me", token: "os_tok", baseURL: base)
+            XCTFail("Expected missingDropPermission")
+        } catch OAuthClientError.missingDropPermission {
+            // expected
+        }
+
+        // Real loopback HTTP 302 redirect must NOT be followed by NoRedirectDelegate.
+        final class RedirectFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func mark() { lock.withLock { value = true } }
+            func get() -> Bool { lock.withLock { value } }
+        }
+        let targetHit = RedirectFlag()
+        let targetListener = try NWListener(using: .tcp, on: .any)
+        let targetQueue = DispatchQueue(label: "osdrop.test.redirect.target")
+        let targetPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let resumed = RedirectFlag()
+            targetListener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if !resumed.get(), let p = targetListener.port?.rawValue {
+                        resumed.mark()
+                        cont.resume(returning: p)
+                    }
+                case .failed(let err):
+                    if !resumed.get() {
+                        resumed.mark()
+                        cont.resume(throwing: err)
+                    }
+                default: break
+                }
+            }
+            targetListener.newConnectionHandler = { conn in
+                targetHit.mark()
+                conn.start(queue: targetQueue)
+                let reply = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".utf8)
+                conn.send(content: reply, completion: .contentProcessed { _ in conn.cancel() })
+            }
+            targetListener.start(queue: targetQueue)
+        }
+        defer { targetListener.cancel() }
+
+        let redirectListener = try NWListener(using: .tcp, on: .any)
+        let redirectQueue = DispatchQueue(label: "osdrop.test.redirect.src")
+        let redirectPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let resumed = RedirectFlag()
+            redirectListener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if !resumed.get(), let p = redirectListener.port?.rawValue {
+                        resumed.mark()
+                        cont.resume(returning: p)
+                    }
+                case .failed(let err):
+                    if !resumed.get() {
+                        resumed.mark()
+                        cont.resume(throwing: err)
+                    }
+                default: break
+                }
+            }
+            redirectListener.newConnectionHandler = { conn in
+                conn.start(queue: redirectQueue)
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
+                    let reply = Data("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(targetPort)/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                    conn.send(content: reply, completion: .contentProcessed { _ in conn.cancel() })
+                }
+            }
+            redirectListener.start(queue: redirectQueue)
+        }
+        defer { redirectListener.cancel() }
+
+        let realClient = OAuthClient()
+        let loopbackBase = URL(string: "http://127.0.0.1:\(redirectPort)")!
+        do {
+            _ = try await realClient.fetchAccount(
+                meEndpoint: "http://127.0.0.1:\(redirectPort)/api/me",
+                token: "os_secret",
+                baseURL: loopbackBase
+            )
+            XCTFail("Expected accountFetchFailed on 302 redirect")
+        } catch OAuthClientError.accountFetchFailed(let msg) {
+            XCTAssertTrue(msg.contains("302"), "Expected HTTP 302 refusal, got \(msg)")
+        }
+        XCTAssertFalse(targetHit.get(), "NoRedirectDelegate must refuse following redirects")
+
+        // Cross-origin or missing baseURL on revoke must return false (unconfirmed).
+        let unconfirmedCross = await client.revoke(revocationEndpoint: "https://evil.example.com/oauth/revoke", token: "os_secret", baseURL: base)
+        XCTAssertFalse(unconfirmedCross)
+        let unconfirmedNoBase = await client.revoke(revocationEndpoint: "https://os.example.com/oauth/revoke", token: "os_secret", baseURL: nil)
+        XCTAssertFalse(unconfirmedNoBase)
+
+        // Revoke sends form-encoded body with no Authorization header.
+        var sawAuthHeader: String? = "unset"
+        var sawContentType: String?
+        var sawBody: String?
+        StubURLProtocol.handler = { req in
+            sawAuthHeader = req.value(forHTTPHeaderField: "Authorization")
+            sawContentType = req.value(forHTTPHeaderField: "Content-Type")
+            if let stream = req.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buf = [UInt8](repeating: 0, count: 1024)
+                let n = stream.read(&buf, maxLength: buf.count)
+                sawBody = String(bytes: buf.prefix(max(0, n)), encoding: .utf8)
+            } else if let data = req.httpBody {
+                sawBody = String(data: data, encoding: .utf8)
+            }
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"ok":true}"#.utf8))
+        }
+        let ok = await client.revoke(revocationEndpoint: "https://os.example.com/oauth/revoke", token: "os_secret", baseURL: base, clientID: "cli_1")
+        XCTAssertTrue(ok)
+        XCTAssertNil(sawAuthHeader)
+        XCTAssertEqual(sawContentType, "application/x-www-form-urlencoded")
+        XCTAssertEqual(sawBody, "token=os_secret&client_id=cli_1")
+    }
+
+    func testSignInBestEffortRevokesTokenWhenProfileFetchFails() async throws {
+        final class FlowURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let handler = Self.handler else { return }
+                do {
+                    let (resp, data) = try handler(request)
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [FlowURLProtocol.self]
+        let client = OAuthClient(configuration: cfg)
+
+        final class CapturedString: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: String?
+            func set(_ v: String) { lock.withLock { value = v } }
+            func get() -> String? { lock.withLock { value } }
+        }
+        let revokedBody = CapturedString()
+
+        FlowURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            switch path {
+            case "/.well-known/oauth-authorization-server":
+                let body = Data(#"""
+                {
+                  "issuer": "https://os.example.com",
+                  "authorization_endpoint": "https://os.example.com/oauth/authorize",
+                  "token_endpoint": "https://os.example.com/oauth/token",
+                  "registration_endpoint": "https://os.example.com/oauth/register",
+                  "revocation_endpoint": "https://os.example.com/oauth/revoke"
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, body)
+            case "/oauth/register":
+                let body = Data(#"{"client_id":"cli_abort"}"#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, body)
+            case "/oauth/token":
+                let body = Data(#"{"access_token":"os_abandoned_tok","token_type":"Bearer","scope":"profile:read inbox:drop"}"#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, body)
+            case "/api/me":
+                return (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+            case "/oauth/revoke":
+                var bodyStr = ""
+                if let stream = req.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var buf = [UInt8](repeating: 0, count: 1024)
+                    let n = stream.read(&buf, maxLength: buf.count)
+                    bodyStr = String(bytes: buf.prefix(max(0, n)), encoding: .utf8) ?? ""
+                } else if let data = req.httpBody {
+                    bodyStr = String(data: data, encoding: .utf8) ?? ""
+                }
+                revokedBody.set(bodyStr)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"ok":true}"#.utf8))
+            default:
+                return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+
+        do {
+            _ = try await client.signIn(rawBaseURL: "https://os.example.com", clientName: "OS Drop Test") { authURL in
+                guard let comps = URLComponents(url: authURL, resolvingAgainstBaseURL: false),
+                      let redirectRaw = comps.queryItems?.first(where: { $0.name == "redirect_uri" })?.value,
+                      let state = comps.queryItems?.first(where: { $0.name == "state" })?.value,
+                      var strayComps = URLComponents(string: redirectRaw),
+                      var cbComps = URLComponents(string: redirectRaw) else {
+                    return false
+                }
+                // First send a forged/stray denial callback with wrong state -> listener returns 400 and keeps waiting!
+                strayComps.queryItems = [
+                    URLQueryItem(name: "error", value: "access_denied"),
+                    URLQueryItem(name: "state", value: "wrong-state"),
+                ]
+                cbComps.queryItems = [
+                    URLQueryItem(name: "code", value: "auth_code_123"),
+                    URLQueryItem(name: "state", value: state),
+                    URLQueryItem(name: "iss", value: "https://os.example.com"),
+                ]
+                guard let strayURL = strayComps.url, let cbURL = cbComps.url else { return false }
+                Task.detached {
+                    if let (_, resp) = try? await URLSession.shared.data(from: strayURL),
+                       let http = resp as? HTTPURLResponse {
+                        XCTAssertEqual(http.statusCode, 400)
+                    }
+                    _ = try? await URLSession.shared.data(from: cbURL)
+                }
+                return true
+            }
+            XCTFail("Expected signIn to fail when /api/me returns 500")
+        } catch OAuthClientError.accountFetchFailed(let msg) {
+            XCTAssertTrue(msg.contains("500"), "Expected HTTP 500 error, got \(msg)")
+        }
+
+        XCTAssertEqual(revokedBody.get(), "token=os_abandoned_tok&client_id=cli_abort")
+
+        // Partial-scope issuance (missing inbox:drop) triggers automatic revocation and throws missingDropPermission.
+        let partialRevokeBody = CapturedString()
+        FlowURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            switch path {
+            case "/.well-known/oauth-authorization-server":
+                let body = Data(#"{"issuer":"https://os.example.com","authorization_endpoint":"https://os.example.com/oauth/authorize","token_endpoint":"https://os.example.com/oauth/token","registration_endpoint":"https://os.example.com/oauth/register","revocation_endpoint":"https://os.example.com/oauth/revoke"}"#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, body)
+            case "/oauth/register":
+                return (HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"client_id":"cli_partial"}"#.utf8))
+            case "/oauth/token":
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"access_token":"os_partial_tok","token_type":"Bearer","scope":"profile:read"}"#.utf8))
+            case "/oauth/revoke":
+                var bodyStr = ""
+                if let stream = req.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var buf = [UInt8](repeating: 0, count: 1024)
+                    let n = stream.read(&buf, maxLength: buf.count)
+                    bodyStr = String(bytes: buf.prefix(max(0, n)), encoding: .utf8) ?? ""
+                } else if let data = req.httpBody {
+                    bodyStr = String(data: data, encoding: .utf8) ?? ""
+                }
+                partialRevokeBody.set(bodyStr)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"ok":true}"#.utf8))
+            default:
+                return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        do {
+            _ = try await client.signIn(rawBaseURL: "https://os.example.com", clientName: "OS Drop Partial") { authURL in
+                guard let comps = URLComponents(url: authURL, resolvingAgainstBaseURL: false),
+                      let redirectRaw = comps.queryItems?.first(where: { $0.name == "redirect_uri" })?.value,
+                      let state = comps.queryItems?.first(where: { $0.name == "state" })?.value,
+                      var cbComps = URLComponents(string: redirectRaw) else { return false }
+                cbComps.queryItems = [URLQueryItem(name: "code", value: "code_partial"), URLQueryItem(name: "state", value: state)]
+                guard let cbURL = cbComps.url else { return false }
+                Task.detached { _ = try? await URLSession.shared.data(from: cbURL) }
+                return true
+            }
+            XCTFail("Expected missingDropPermission")
+        } catch OAuthClientError.missingDropPermission {
+            // expected
+        }
+        XCTAssertEqual(partialRevokeBody.get(), "token=os_partial_tok&client_id=cli_partial")
+
+        // Genuinely cancelling signIn mid-/api/me STILL revokes the minted token exactly once.
+        final class AtomicCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            func get() -> Int { lock.withLock { value } }
+        }
+        let cancelledRevokeBody = CapturedString()
+        let cancelledRevokeCount = AtomicCounter()
+        let meReached = AsyncSignal()
+        let releaseMe = AsyncSignal()
+        FlowURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            switch path {
+            case "/.well-known/oauth-authorization-server":
+                let body = Data(#"{"issuer":"https://os.example.com","authorization_endpoint":"https://os.example.com/oauth/authorize","token_endpoint":"https://os.example.com/oauth/token","registration_endpoint":"https://os.example.com/oauth/register","revocation_endpoint":"https://os.example.com/oauth/revoke"}"#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, body)
+            case "/oauth/register":
+                return (HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"client_id":"cli_cancel"}"#.utf8))
+            case "/oauth/token":
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"access_token":"os_cancelled_tok","token_type":"Bearer","scope":"profile:read inbox:drop"}"#.utf8))
+            case "/api/me":
+                meReached.signal()
+                releaseMe.waitSync(timeout: 5)
+                let me = Data(#"{"user":{"name":"Aaron","email":"a@example.com"},"workspace":{"name":"Home"},"drops":{"endpoint":"https://os.example.com/api/drops"}}"#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, me)
+            case "/oauth/revoke":
+                cancelledRevokeCount.increment()
+                var bodyStr = ""
+                if let stream = req.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var buf = [UInt8](repeating: 0, count: 1024)
+                    let n = stream.read(&buf, maxLength: buf.count)
+                    bodyStr = String(bytes: buf.prefix(max(0, n)), encoding: .utf8) ?? ""
+                } else if let data = req.httpBody {
+                    bodyStr = String(data: data, encoding: .utf8) ?? ""
+                }
+                cancelledRevokeBody.set(bodyStr)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"ok":true}"#.utf8))
+            default:
+                return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        let cancelledTask = Task {
+            try await client.signIn(rawBaseURL: "https://os.example.com", clientName: "OS Drop Cancel") { authURL in
+                guard let comps = URLComponents(url: authURL, resolvingAgainstBaseURL: false),
+                      let redirectRaw = comps.queryItems?.first(where: { $0.name == "redirect_uri" })?.value,
+                      let state = comps.queryItems?.first(where: { $0.name == "state" })?.value,
+                      var cbComps = URLComponents(string: redirectRaw) else {
+                    return false
+                }
+                cbComps.queryItems = [
+                    URLQueryItem(name: "code", value: "auth_code_cancel"),
+                    URLQueryItem(name: "state", value: state),
+                ]
+                guard let cbURL = cbComps.url else { return false }
+                Task.detached { _ = try? await URLSession.shared.data(from: cbURL) }
+                return true
+            }
+        }
+        let waited = await meReached.waitAsync(timeout: 5)
+        XCTAssertTrue(waited)
+        cancelledTask.cancel()
+        releaseMe.signal()
+        do {
+            _ = try await cancelledTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertEqual(cancelledRevokeBody.get(), "token=os_cancelled_tok&client_id=cli_cancel")
+        XCTAssertEqual(cancelledRevokeCount.get(), 1)
+
+        // RFC 9207 §2.4: when discovery advertises authorization_response_iss_parameter_supported=true,
+        // missing iss on callback is rejected, and matching normalized iss succeeds.
+        FlowURLProtocol.handler = { req in
+            switch req.url?.path ?? "" {
+            case "/.well-known/oauth-authorization-server":
+                let body = Data(#"{"issuer":"https://os.example.com","authorization_endpoint":"https://os.example.com/oauth/authorize","token_endpoint":"https://os.example.com/oauth/token","registration_endpoint":"https://os.example.com/oauth/register","revocation_endpoint":"https://os.example.com/oauth/revoke","authorization_response_iss_parameter_supported":true}"#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, body)
+            case "/oauth/register":
+                return (HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"client_id":"cli_iss"}"#.utf8))
+            case "/oauth/token":
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"access_token":"os_iss_tok","token_type":"Bearer","scope":"profile:read inbox:drop"}"#.utf8))
+            case "/api/me":
+                let me = Data(#"{"user":{"name":"Aaron","email":"a@example.com"},"workspace":{"name":"Home"},"drops":{"endpoint":"https://os.example.com/api/drops"}}"#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, me)
+            default:
+                return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        do {
+            _ = try await client.signIn(rawBaseURL: "https://os.example.com", clientName: "OS Drop") { authURL in
+                guard let comps = URLComponents(url: authURL, resolvingAgainstBaseURL: false),
+                      let redirectRaw = comps.queryItems?.first(where: { $0.name == "redirect_uri" })?.value,
+                      let state = comps.queryItems?.first(where: { $0.name == "state" })?.value,
+                      var cbComps = URLComponents(string: redirectRaw) else {
+                    return false
+                }
+                cbComps.queryItems = [
+                    URLQueryItem(name: "code", value: "auth_code_no_iss"),
+                    URLQueryItem(name: "state", value: state),
+                ]
+                guard let cbURL = cbComps.url else { return false }
+                Task.detached { _ = try? await URLSession.shared.data(from: cbURL) }
+                return true
+            }
+            XCTFail("Expected missing iss rejection when server advertises iss support")
+        } catch let OAuthClientError.discoveryFailed(reason) {
+            XCTAssertEqual(reason, "Missing issuer in authorization callback")
+        }
+
+        let issResult = try await client.signIn(rawBaseURL: "https://os.example.com", clientName: "OS Drop") { authURL in
+            guard let comps = URLComponents(url: authURL, resolvingAgainstBaseURL: false),
+                  let redirectRaw = comps.queryItems?.first(where: { $0.name == "redirect_uri" })?.value,
+                  let state = comps.queryItems?.first(where: { $0.name == "state" })?.value,
+                  var cbComps = URLComponents(string: redirectRaw) else {
+                return false
+            }
+            cbComps.queryItems = [
+                URLQueryItem(name: "code", value: "auth_code_with_iss"),
+                URLQueryItem(name: "state", value: state),
+                URLQueryItem(name: "iss", value: "HTTPS://OS.EXAMPLE.COM:443"),
+            ]
+            guard let cbURL = cbComps.url else { return false }
+            Task.detached { _ = try? await URLSession.shared.data(from: cbURL) }
+            return true
+        }
+        XCTAssertEqual(issResult.accessToken, "os_iss_tok")
+    }
+
+    func testUpload403InsufficientScopeThrowsDedicatedError() async throws {
+        final class UploadStubProtocol: URLProtocol, @unchecked Sendable {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 403,
+                    httpVersion: nil,
+                    headerFields: [
+                        "Content-Type": "application/json",
+                        "WWW-Authenticate": #"Bearer realm="laravel-os", error="insufficient_scope", scope="inbox:drop""#,
+                    ]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(#"{"error":"insufficient_scope"}"#.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("osdrop-403-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("drop.txt")
+        try Data("hello".utf8).write(to: file)
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [UploadStubProtocol.self]
+        let uploader = DropUploader(configuration: cfg)
+
+        do {
+            _ = try await uploader.uploadFile(
+                at: file,
+                endpointRaw: "https://os.example.com/api/drops",
+                auth: .bearer("os_narrowed"),
+                routeHeader: nil,
+                onProgress: { _ in }
+            )
+            XCTFail("Expected DropUploadError.insufficientScope")
+        } catch DropUploadError.insufficientScope {
+            // expected
+        }
+    }
+}
+
+private final class AsyncSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private let sem = DispatchSemaphore(value: 0)
+    private var signaled = false
+    private var continuations: [CheckedContinuation<Bool, Never>] = []
+
+    func signal() {
+        lock.lock()
+        let wasSignaled = signaled
+        signaled = true
+        let pending = continuations
+        continuations.removeAll()
+        lock.unlock()
+        if !wasSignaled {
+            sem.signal()
+        }
+        for cont in pending {
+            cont.resume(returning: true)
+        }
+    }
+
+    func waitSync(timeout: TimeInterval) {
+        _ = sem.wait(timeout: .now() + timeout)
+    }
+
+    func waitAsync(timeout: TimeInterval) async -> Bool {
+        await withCheckedContinuation { cont in
+            lock.lock()
+            if signaled {
+                lock.unlock()
+                cont.resume(returning: true)
+                return
+            }
+            continuations.append(cont)
+            lock.unlock()
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                if self.signaled {
+                    self.lock.unlock()
+                    return
+                }
+                let pending = self.continuations
+                self.continuations.removeAll()
+                self.lock.unlock()
+                for c in pending {
+                    c.resume(returning: false)
+                }
+            }
+        }
     }
 }

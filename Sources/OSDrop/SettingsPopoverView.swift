@@ -252,10 +252,27 @@ final class SettingsController: ObservableObject {
                         NSWorkspace.shared.open(authURL)
                     }
                 }
-                guard !Task.isCancelled, gen == self.accountGeneration else { return }
+                let revokeAbandoned = {
+                    let client = self.oauthClient
+                    let baseURL = OAuthClient.normalizeBaseURL(result.baseURL)
+                    let clientID = result.clientID.isEmpty ? nil : result.clientID
+                    Task {
+                        _ = await client.revokeDetached(
+                            revocationEndpoint: result.revocationEndpoint,
+                            token: result.accessToken,
+                            baseURL: baseURL,
+                            clientID: clientID
+                        )
+                    }
+                }
+                if Task.isCancelled || gen != self.accountGeneration {
+                    revokeAbandoned()
+                    return
+                }
                 guard self.preferences.applyOAuthSignIn(result) else {
                     self.signingIn = false
                     self.signInError = self.preferences.lastKeychainError ?? "Could not save session token to Keychain."
+                    revokeAbandoned()
                     return
                 }
                 self.signingIn = false
@@ -264,7 +281,7 @@ final class SettingsController: ObservableObject {
                     ok: true,
                     statusCode: 200,
                     latencyMs: 0,
-                    message: result.profileVerified ? "Connected" : "Connected (default Inbox)"
+                    message: "Connected"
                 )
             } catch is CancellationError {
                 if gen == self.accountGeneration {
@@ -289,6 +306,8 @@ final class SettingsController: ObservableObject {
     func signOut() {
         let token = preferences.oauthAccessToken
         let revokeURL = preferences.oauthRevocationEndpoint
+        let clientID = preferences.oauthClientID.isEmpty ? nil : preferences.oauthClientID
+        let baseURL = OAuthClient.normalizeBaseURL(preferences.osBaseURL)
         invalidateAccountOperations()
         let gen = accountGeneration
         let clearedLocally = preferences.clearOAuthSession()
@@ -297,7 +316,12 @@ final class SettingsController: ObservableObject {
         }
         Task { [weak self] in
             guard let self else { return }
-            let revokedRemotely = await self.oauthClient.revoke(revocationEndpoint: revokeURL, token: token)
+            let revokedRemotely = await self.oauthClient.revoke(
+                revocationEndpoint: revokeURL,
+                token: token,
+                baseURL: baseURL,
+                clientID: clientID
+            )
             guard !revokedRemotely, gen == self.accountGeneration else { return }
             if self.signInError == nil {
                 self.signInError = "Signed out locally, but Laravel OS could not confirm remote token revocation."
@@ -321,42 +345,53 @@ final class SettingsController: ObservableObject {
             let endpoint = preferences.discoveredDropsEndpoint
             let token = preferences.oauthAccessToken
             let base = preferences.osBaseURL
-            let discoveredMe = preferences.oauthUserinfoEndpoint
             handshakeTask = Task { [weak self] in
                 guard let self else { return }
+                guard let baseURL = OAuthClient.normalizeBaseURL(base) else {
+                    self.testingHandshake = false
+                    self.signInError = OAuthClientError.invalidURL.localizedDescription
+                    self.handshakeStatus = HandshakeResult(ok: false, statusCode: 0, latencyMs: 0, message: "Invalid URL")
+                    return
+                }
                 let res = await self.uploader.testHandshake(endpointRaw: endpoint, auth: .bearer(token))
                 guard !Task.isCancelled, gen == self.accountGeneration else { return }
 
+                var finalResult = res
                 if res.ok {
-                    let meURL: String? = if !discoveredMe.isEmpty {
-                        discoveredMe
-                    } else if let baseURL = OAuthClient.normalizeBaseURL(base) {
-                        baseURL.appendingPathComponent("api/me").absoluteString
-                    } else {
-                        nil
-                    }
-                    if let meURL {
-                        do {
-                            let snap = try await self.oauthClient.fetchAccount(
-                                meEndpoint: meURL,
-                                token: token,
-                                fallbackDropsEndpoint: endpoint
-                            )
-                            guard !Task.isCancelled, gen == self.accountGeneration else { return }
-                            self.preferences.applyAccountSnapshot(snap)
-                        } catch OAuthClientError.unauthorized {
-                            guard gen == self.accountGeneration else { return }
-                            self.signInError = "Token was revoked on Laravel OS — sign in again."
-                        } catch {
-                            // Keep existing destinations if /api/me is temporarily unreachable.
-                        }
+                    let meURL = baseURL.appendingPathComponent("api/me").absoluteString
+                    do {
+                        let snap = try await self.oauthClient.fetchAccount(
+                            meEndpoint: meURL,
+                            token: token,
+                            baseURL: baseURL
+                        )
+                        guard !Task.isCancelled, gen == self.accountGeneration else { return }
+                        self.preferences.applyAccountSnapshot(snap)
+                    } catch OAuthClientError.unauthorized {
+                        guard gen == self.accountGeneration else { return }
+                        self.signInError = "Token was revoked on Laravel OS — sign in again."
+                        finalResult = HandshakeResult(ok: false, statusCode: 401, latencyMs: res.latencyMs, message: "Unauthorized (401)")
+                    } catch OAuthClientError.missingProfilePermission {
+                        guard gen == self.accountGeneration else { return }
+                        self.signInError = "Account profile permission was removed on Laravel OS — sign in again."
+                        finalResult = HandshakeResult(ok: false, statusCode: 403, latencyMs: res.latencyMs, message: "Profile permission missing")
+                    } catch OAuthClientError.missingDropPermission {
+                        guard gen == self.accountGeneration else { return }
+                        self.signInError = "Inbox drop permission was removed on Laravel OS — sign in again."
+                        finalResult = HandshakeResult(ok: false, statusCode: 403, latencyMs: res.latencyMs, message: "Inbox permission missing")
+                    } catch {
+                        guard gen == self.accountGeneration else { return }
+                        self.signInError = "Could not verify account profile on Laravel OS."
+                        finalResult = HandshakeResult(ok: false, statusCode: 0, latencyMs: res.latencyMs, message: "Profile check failed")
                     }
                 } else if res.statusCode == 401 {
                     self.signInError = "Token was revoked on Laravel OS — sign in again."
+                } else if res.statusCode == 403 {
+                    self.signInError = "Inbox drop permission was removed on Laravel OS — sign in again."
                 }
                 guard !Task.isCancelled, gen == self.accountGeneration else { return }
                 self.testingHandshake = false
-                self.handshakeStatus = res
+                self.handshakeStatus = finalResult
             }
         case .customWebhook:
             let endpoint = preferences.endpointURL
@@ -722,39 +757,23 @@ struct SettingsPopoverView: View {
                     }
                     .padding(.horizontal, 10)
                     .frame(height: 30)
-                }
-            }
+                    Rectangle()
+                        .fill(PopoverTheme.hairline)
+                        .frame(height: 0.5)
+                        .padding(.horizontal, 10)
 
-            MacGroupedCard {
-                HStack(spacing: 10) {
-                    Text("Destination")
-                        .font(.system(size: 13))
-                        .foregroundStyle(PopoverTheme.textRow)
-                        .frame(width: 86, alignment: .leading)
-
-                    if prefs.discoveredDestinations.count > 1 {
-                        MacSegmentedControl(
-                            items: prefs.discoveredDestinations,
-                            selection: Binding(
-                                get: {
-                                    prefs.discoveredDestinations.first(where: { $0.id == prefs.selectedDestinationID })
-                                        ?? prefs.discoveredDestinations[0]
-                                },
-                                set: { prefs.selectedDestinationID = $0.id }
-                            ),
-                            style: .control
-                        ) { dest in
-                            Text(dest.label)
-                        }
-                    } else {
+                    HStack {
+                        Text("Destination")
+                            .font(.system(size: 12))
+                            .foregroundStyle(PopoverTheme.textSecondary)
                         Spacer()
-                        Text(prefs.activeDestinationLabel)
+                        Text("Inbox")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(PopoverTheme.textPrimary)
                     }
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
             }
 
             if let err = controller.signInError ?? prefs.lastKeychainError {

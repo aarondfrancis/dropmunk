@@ -45,8 +45,7 @@ public struct OAuthDiscoveryMetadata: Codable, Equatable, Sendable {
     public let tokenEndpoint: String
     public let registrationEndpoint: String
     public let revocationEndpoint: String?
-    public let userinfoEndpoint: String?
-    public let dropsEndpoint: String?
+    public let authorizationResponseIssParameterSupported: Bool?
 
     enum CodingKeys: String, CodingKey {
         case issuer
@@ -54,27 +53,23 @@ public struct OAuthDiscoveryMetadata: Codable, Equatable, Sendable {
         case tokenEndpoint = "token_endpoint"
         case registrationEndpoint = "registration_endpoint"
         case revocationEndpoint = "revocation_endpoint"
-        case userinfoEndpoint = "userinfo_endpoint"
-        case dropsEndpoint = "drops_endpoint"
-    }
-}
-
-public struct DropDestination: Codable, Equatable, Identifiable, Sendable {
-    public let id: String
-    public let label: String
-    public let description: String?
-    public let isDefault: Bool?
-
-    enum CodingKeys: String, CodingKey {
-        case id, label, description
-        case isDefault = "default"
+        case authorizationResponseIssParameterSupported = "authorization_response_iss_parameter_supported"
     }
 
-    public init(id: String, label: String, description: String? = nil, isDefault: Bool? = nil) {
-        self.id = id
-        self.label = label
-        self.description = description
-        self.isDefault = isDefault
+    public init(
+        issuer: String,
+        authorizationEndpoint: String,
+        tokenEndpoint: String,
+        registrationEndpoint: String,
+        revocationEndpoint: String? = nil,
+        authorizationResponseIssParameterSupported: Bool? = nil
+    ) {
+        self.issuer = issuer
+        self.authorizationEndpoint = authorizationEndpoint
+        self.tokenEndpoint = tokenEndpoint
+        self.registrationEndpoint = registrationEndpoint
+        self.revocationEndpoint = revocationEndpoint
+        self.authorizationResponseIssParameterSupported = authorizationResponseIssParameterSupported
     }
 }
 
@@ -83,45 +78,39 @@ public struct OSAccountSnapshot: Equatable, Sendable {
     public let userEmail: String
     public let workspaceName: String
     public let dropsEndpoint: String
-    public let destinations: [DropDestination]
 
     public init(
         userName: String,
         userEmail: String,
         workspaceName: String,
-        dropsEndpoint: String,
-        destinations: [DropDestination]
+        dropsEndpoint: String
     ) {
         self.userName = userName
         self.userEmail = userEmail
         self.workspaceName = workspaceName
         self.dropsEndpoint = dropsEndpoint
-        self.destinations = destinations
     }
 }
 
 public struct OAuthSignInResult: Equatable, Sendable {
     public let baseURL: String
     public let accessToken: String
+    public let clientID: String
     public let revocationEndpoint: String
-    public let userinfoEndpoint: String
     public let account: OSAccountSnapshot
-    public let profileVerified: Bool
 
     public init(
         baseURL: String,
         accessToken: String,
+        clientID: String = "",
         revocationEndpoint: String,
-        userinfoEndpoint: String = "",
-        account: OSAccountSnapshot,
-        profileVerified: Bool = true
+        account: OSAccountSnapshot
     ) {
         self.baseURL = baseURL
         self.accessToken = accessToken
+        self.clientID = clientID
         self.revocationEndpoint = revocationEndpoint
-        self.userinfoEndpoint = userinfoEndpoint
         self.account = account
-        self.profileVerified = profileVerified
     }
 }
 
@@ -135,13 +124,16 @@ public enum OAuthClientError: LocalizedError, Sendable {
     case authorizationDenied(String)
     case stateMismatch
     case tokenExchangeFailed(String)
+    case accountFetchFailed(String)
+    case missingProfilePermission
+    case missingDropPermission
     case cancelled
     case unauthorized
 
     public var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "Enter a valid Laravel OS URL (https://… or http://localhost:…)."
+            return "Enter a valid Laravel OS root URL (https://… or http://localhost:…)."
         case .randomGenerationFailed(let status):
             return "Could not generate cryptographic PKCE verifier (OSStatus \(status))."
         case .browserLaunchFailed:
@@ -158,6 +150,12 @@ public enum OAuthClientError: LocalizedError, Sendable {
             return "OAuth state mismatch — please try signing in again."
         case .tokenExchangeFailed(let msg):
             return "Token exchange failed: \(msg)"
+        case .accountFetchFailed(let msg):
+            return "Could not load your Laravel OS account: \(msg)"
+        case .missingProfilePermission:
+            return "Account profile permission was not granted or was removed on Laravel OS."
+        case .missingDropPermission:
+            return "Inbox drop permission was not granted or was removed on Laravel OS."
         case .cancelled:
             return "Sign-in cancelled."
         case .unauthorized:
@@ -166,39 +164,126 @@ public enum OAuthClientError: LocalizedError, Sendable {
     }
 }
 
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // Never follow redirects when sending OAuth/Bearer credentials or discovering endpoints.
+        completionHandler(nil)
+    }
+}
+
 public final class OAuthClient: @unchecked Sendable {
     private let session: URLSession
+    private let redirectDelegate: NoRedirectDelegate
 
     public init(configuration: URLSessionConfiguration = .ephemeral) {
         configuration.timeoutIntervalForRequest = 20
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.session = URLSession(configuration: configuration)
+        let delegate = NoRedirectDelegate()
+        self.redirectDelegate = delegate
+        self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
 
-    /// Normalizes a user-typed Laravel OS URL (auto-adding https:// or http:// for loopback/local hosts).
+    private static func isLoopbackHost(_ rawHost: String) -> Bool {
+        let bare = rawHost.lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return bare == "localhost" || bare == "127.0.0.1" || bare == "::1"
+    }
+
+    public static func isSameOrigin(_ candidate: URL, as base: URL) -> Bool {
+        guard let cScheme = candidate.scheme?.lowercased(),
+              let bScheme = base.scheme?.lowercased(),
+              cScheme == bScheme,
+              let cHost = candidate.host?.lowercased(),
+              let bHost = base.host?.lowercased(),
+              cHost == bHost else {
+            return false
+        }
+        let defaultPort = cScheme == "https" ? 443 : 80
+        return (candidate.port ?? defaultPort) == (base.port ?? defaultPort)
+    }
+
+    public static func validateSameOriginEndpoint(_ raw: String, baseURL: URL) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(),
+              !host.isEmpty,
+              comps.user == nil,
+              comps.password == nil,
+              (scheme == "https" || (scheme == "http" && isLoopbackHost(host))),
+              let url = comps.url,
+              isSameOrigin(url, as: baseURL) else {
+            return nil
+        }
+        return url
+    }
+
+    public static func formEncodedBody(_ pairs: [(String, String)]) -> Data {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let encoded = pairs.map { key, value in
+            let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+            let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+        return Data(encoded.utf8)
+    }
+
+    /// Normalizes a user-typed Laravel OS root origin (HTTPS everywhere; HTTP strictly on loopback).
+    /// Lowercases scheme/host, strips default ports (:443/:80), and rejects path/query/fragment.
     public static func normalizeBaseURL(_ raw: String) -> URL? {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if !trimmed.contains("://") {
             let lower = trimmed.lowercased()
-            let isLocal = lower.hasPrefix("localhost")
-                || lower.hasPrefix("127.0.0.1")
-                || lower.hasPrefix("[::1]")
-                || lower.contains(".test")
-                || lower.contains(".local")
-                || lower.contains(".internal")
-            trimmed = (isLocal ? "http://" : "https://") + trimmed
+            let isLoopback = lower == "localhost"
+                || lower.hasPrefix("localhost:")
+                || lower.hasPrefix("localhost/")
+                || lower == "127.0.0.1"
+                || lower.hasPrefix("127.0.0.1:")
+                || lower.hasPrefix("127.0.0.1/")
+                || lower == "[::1]"
+                || lower.hasPrefix("[::1]:")
+                || lower.hasPrefix("[::1]/")
+            trimmed = (isLoopback ? "http://" : "https://") + trimmed
         }
         while trimmed.hasSuffix("/") {
             trimmed.removeLast()
         }
-        return WebhookSigner.validateEndpoint(trimmed)
+        guard var components = URLComponents(string: trimmed),
+              let rawScheme = components.scheme?.lowercased(),
+              let rawHost = components.host?.lowercased(),
+              !rawHost.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil,
+              components.path.isEmpty || components.path == "/" else {
+            return nil
+        }
+        guard rawScheme == "https" || (rawScheme == "http" && isLoopbackHost(rawHost)) else {
+            return nil
+        }
+        components.scheme = rawScheme
+        components.host = rawHost
+        components.path = ""
+        if (rawScheme == "https" && components.port == 443) || (rawScheme == "http" && components.port == 80) {
+            components.port = nil
+        }
+        return components.url
     }
 
     public func discover(baseURL: URL) async throws -> OAuthDiscoveryMetadata {
-        let metaURL = baseURL.appendingPathComponent(".well-known/os-oauth-authorization-server")
+        let metaURL = baseURL.appendingPathComponent(".well-known/oauth-authorization-server")
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await session.data(from: metaURL)
@@ -209,11 +294,44 @@ public final class OAuthClient: @unchecked Sendable {
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             throw OAuthClientError.discoveryFailed("HTTP \(code) at \(metaURL.path)")
         }
+        let metadata: OAuthDiscoveryMetadata
         do {
-            return try JSONDecoder().decode(OAuthDiscoveryMetadata.self, from: data)
+            metadata = try JSONDecoder().decode(OAuthDiscoveryMetadata.self, from: data)
         } catch {
             throw OAuthClientError.discoveryFailed("Unexpected metadata format")
         }
+        try Self.validateDiscovery(metadata, baseURL: baseURL)
+        return metadata
+    }
+
+    public static func validateDiscovery(_ metadata: OAuthDiscoveryMetadata, baseURL: URL) throws {
+        guard let expected = normalizeBaseURL(baseURL.absoluteString),
+              let actual = normalizeBaseURL(metadata.issuer),
+              actual.absoluteString == expected.absoluteString else {
+            throw OAuthClientError.discoveryFailed("Issuer mismatch (\(metadata.issuer))")
+        }
+        for (name, raw) in [
+            ("authorization_endpoint", metadata.authorizationEndpoint),
+            ("token_endpoint", metadata.tokenEndpoint),
+            ("registration_endpoint", metadata.registrationEndpoint),
+        ] {
+            guard validateSameOriginEndpoint(raw, baseURL: expected) != nil else {
+                throw OAuthClientError.discoveryFailed("Untrusted \(name)")
+            }
+        }
+        if let raw = metadata.revocationEndpoint {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, validateSameOriginEndpoint(trimmed, baseURL: expected) != nil else {
+                throw OAuthClientError.discoveryFailed("Untrusted revocation_endpoint")
+            }
+        }
+    }
+
+    private final class AtomicFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func set() { lock.withLock { value = true } }
+        func get() -> Bool { lock.withLock { value } }
     }
 
     /// Executes the full OAuth 2.1 + PKCE (S256) + Dynamic Client Registration + loopback browser handshake.
@@ -229,8 +347,9 @@ public final class OAuthClient: @unchecked Sendable {
         let metadata = try await discover(baseURL: baseURL)
         let pkce = try PKCEPair.generate()
 
-        // 1. Start ephemeral loopback callback listener on 127.0.0.1:<random-port>
-        let loopback = LoopbackCallbackServer()
+        // 1. Start ephemeral loopback callback listener on 127.0.0.1:<random-port>.
+        // Wrong-state requests receive 400 and do not abort the pending sign-in.
+        let loopback = LoopbackCallbackServer(expectedState: pkce.state)
         let port = try await loopback.start(timeoutSeconds: 10)
         defer { loopback.stop() }
         let redirectURI = "http://127.0.0.1:\(port)/callback"
@@ -238,6 +357,7 @@ public final class OAuthClient: @unchecked Sendable {
         // 2. Dynamic Client Registration (RFC 7591)
         let clientID = try await registerClient(
             endpoint: metadata.registrationEndpoint,
+            baseURL: baseURL,
             clientName: clientName,
             redirectURI: redirectURI
         )
@@ -263,65 +383,91 @@ public final class OAuthClient: @unchecked Sendable {
             throw OAuthClientError.browserLaunchFailed
         }
 
-        // 4. Wait for browser redirect back to loopback callback
+        // 4. Wait for browser redirect back to loopback callback; verify state & RFC 9207 iss even on denial.
         let callback = try await loopback.waitForCallback(timeoutSeconds: 180)
-        if let err = callback.error {
-            throw OAuthClientError.authorizationDenied(err)
-        }
         guard callback.state == pkce.state else {
             throw OAuthClientError.stateMismatch
+        }
+        if let callbackIss = callback.issuer, !callbackIss.isEmpty {
+            guard let normalizedIss = Self.normalizeBaseURL(callbackIss),
+                  normalizedIss.absoluteString == baseURL.absoluteString else {
+                throw OAuthClientError.discoveryFailed("Issuer mismatch in authorization callback")
+            }
+        } else if metadata.authorizationResponseIssParameterSupported == true {
+            throw OAuthClientError.discoveryFailed("Missing issuer in authorization callback")
+        }
+        if let err = callback.error {
+            throw OAuthClientError.authorizationDenied(err)
         }
         guard let code = callback.code, !code.isEmpty else {
             throw OAuthClientError.tokenExchangeFailed("Missing authorization code")
         }
 
-        // 5. Exchange authorization code + PKCE verifier for revocable Bearer token
-        let tokenResponse = try await exchangeToken(
-            endpoint: metadata.tokenEndpoint,
-            code: code,
-            clientID: clientID,
-            redirectURI: redirectURI,
-            verifier: pkce.verifier
-        )
-
-        // 6. Hydrate user profile & dynamically discovered drop destinations from /api/me
-        let meEndpoint = metadata.userinfoEndpoint ?? baseURL.appendingPathComponent("api/me").absoluteString
-        let fallbackDrops = metadata.dropsEndpoint ?? baseURL.appendingPathComponent("api/drops").absoluteString
-        let account: OSAccountSnapshot
-        let verified: Bool
-        do {
-            account = try await fetchAccount(
-                meEndpoint: meEndpoint,
-                token: tokenResponse.accessToken,
-                fallbackDropsEndpoint: fallbackDrops
-            )
-            verified = true
-        } catch OAuthClientError.unauthorized {
-            // Propagate 401/403 so a rejected session never reports success.
-            throw OAuthClientError.unauthorized
-        } catch {
-            account = OSAccountSnapshot(
-                userName: tokenResponse.user?.name ?? "",
-                userEmail: tokenResponse.user?.email ?? "",
-                workspaceName: baseURL.host ?? "Laravel OS",
-                dropsEndpoint: fallbackDrops,
-                destinations: [DropDestination(id: "inbox", label: "Inbox", isDefault: true)]
-            )
-            verified = false
+        // 5-6. Run exchange + scope validation + /api/me + guaranteed single best-effort revoke in one
+        // detached unit so parent cancellation or any post-exchange failure always revokes the minted token once.
+        let revocationEndpoint = metadata.revocationEndpoint ?? baseURL.appendingPathComponent("oauth/revoke").absoluteString
+        let meEndpoint = baseURL.appendingPathComponent("api/me").absoluteString
+        let parentCancelled = AtomicFlag()
+        if Task.isCancelled {
+            parentCancelled.set()
+            throw CancellationError()
         }
 
-        return OAuthSignInResult(
-            baseURL: baseURL.absoluteString,
-            accessToken: tokenResponse.accessToken,
-            revocationEndpoint: metadata.revocationEndpoint ?? baseURL.appendingPathComponent("oauth/revoke").absoluteString,
-            userinfoEndpoint: meEndpoint,
-            account: account,
-            profileVerified: verified
-        )
+        let exchangeTask = Task.detached(priority: .userInitiated) { [self] () throws -> OAuthSignInResult in
+            let tokenResponse = try await self.exchangeToken(
+                endpoint: metadata.tokenEndpoint,
+                baseURL: baseURL,
+                code: code,
+                clientID: clientID,
+                redirectURI: redirectURI,
+                verifier: pkce.verifier
+            )
+            do {
+                if parentCancelled.get() {
+                    throw CancellationError()
+                }
+                let granted = Set((tokenResponse.scope ?? "").split(whereSeparator: { $0.isWhitespace }).map(String.init))
+                if !granted.contains("profile:read") {
+                    throw OAuthClientError.missingProfilePermission
+                }
+                if !granted.contains("inbox:drop") {
+                    throw OAuthClientError.missingDropPermission
+                }
+                let account = try await self.fetchAccount(
+                    meEndpoint: meEndpoint,
+                    token: tokenResponse.accessToken,
+                    baseURL: baseURL
+                )
+                if parentCancelled.get() {
+                    throw CancellationError()
+                }
+                return OAuthSignInResult(
+                    baseURL: baseURL.absoluteString,
+                    accessToken: tokenResponse.accessToken,
+                    clientID: clientID,
+                    revocationEndpoint: revocationEndpoint,
+                    account: account
+                )
+            } catch {
+                _ = await self.revoke(
+                    revocationEndpoint: revocationEndpoint,
+                    token: tokenResponse.accessToken,
+                    baseURL: baseURL,
+                    clientID: clientID
+                )
+                throw error
+            }
+        }
+
+        return try await withTaskCancellationHandler {
+            try await exchangeTask.value
+        } onCancel: {
+            parentCancelled.set()
+        }
     }
 
-    public func fetchAccount(meEndpoint: String, token: String, fallbackDropsEndpoint: String) async throws -> OSAccountSnapshot {
-        guard let url = WebhookSigner.validateEndpoint(meEndpoint) else {
+    public func fetchAccount(meEndpoint: String, token: String, baseURL: URL) async throws -> OSAccountSnapshot {
+        guard let url = Self.validateSameOriginEndpoint(meEndpoint, baseURL: baseURL) else {
             throw OAuthClientError.invalidURL
         }
         var req = URLRequest(url: url)
@@ -331,13 +477,16 @@ public final class OAuthClient: @unchecked Sendable {
 
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
-            throw OAuthClientError.discoveryFailed("Invalid /api/me response")
+            throw OAuthClientError.accountFetchFailed("Invalid /api/me response")
         }
-        if http.statusCode == 401 || http.statusCode == 403 {
+        if http.statusCode == 401 {
             throw OAuthClientError.unauthorized
         }
+        if http.statusCode == 403 {
+            throw OAuthClientError.missingProfilePermission
+        }
         guard (200...299).contains(http.statusCode) else {
-            throw OAuthClientError.discoveryFailed("HTTP \(http.statusCode)")
+            throw OAuthClientError.accountFetchFailed("HTTP \(http.statusCode)")
         }
 
         struct MePayload: Decodable {
@@ -345,7 +494,6 @@ public final class OAuthClient: @unchecked Sendable {
             struct Workspace: Decodable { let name: String? }
             struct Drops: Decodable {
                 let endpoint: String?
-                let destinations: [DropDestination]?
             }
             let user: User?
             let workspace: Workspace?
@@ -353,29 +501,52 @@ public final class OAuthClient: @unchecked Sendable {
         }
 
         let decoded = try JSONDecoder().decode(MePayload.self, from: data)
-        let dests = decoded.drops?.destinations?.isEmpty == false
-            ? decoded.drops!.destinations!
-            : [DropDestination(id: "inbox", label: "Inbox", isDefault: true)]
+        guard let drops = decoded.drops,
+              let rawDropsEndpoint = drops.endpoint, !rawDropsEndpoint.isEmpty,
+              Self.validateSameOriginEndpoint(rawDropsEndpoint, baseURL: baseURL) != nil else {
+            throw OAuthClientError.missingDropPermission
+        }
         return OSAccountSnapshot(
             userName: decoded.user?.name ?? "",
             userEmail: decoded.user?.email ?? "",
             workspaceName: decoded.workspace?.name ?? (url.host ?? "Laravel OS"),
-            dropsEndpoint: decoded.drops?.endpoint ?? fallbackDropsEndpoint,
-            destinations: dests
+            dropsEndpoint: rawDropsEndpoint
         )
     }
 
-    /// Best-effort remote token revocation; returns `true` when the server confirmed revocation.
+    /// Runs best-effort revocation in an isolated uncancelled task so a cancelled
+    /// sign-in task cannot abort its own cleanup HTTP request.
     @discardableResult
-    public func revoke(revocationEndpoint: String, token: String) async -> Bool {
-        guard !token.isEmpty, let url = WebhookSigner.validateEndpoint(revocationEndpoint) else {
+    public func revokeDetached(revocationEndpoint: String, token: String, baseURL: URL?, clientID: String? = nil) async -> Bool {
+        await Task.detached(priority: .utility) { [self] in
+            await self.revoke(
+                revocationEndpoint: revocationEndpoint,
+                token: token,
+                baseURL: baseURL,
+                clientID: clientID
+            )
+        }.value
+    }
+
+    /// Best-effort RFC 7009 remote token revocation (form-encoded body, no Authorization header).
+    /// Requires a valid same-origin revocation endpoint; returns false if unconfirmed.
+    @discardableResult
+    public func revoke(revocationEndpoint: String, token: String, baseURL: URL?, clientID: String? = nil) async -> Bool {
+        guard !token.isEmpty else {
             return true
+        }
+        guard let baseURL,
+              let url = Self.validateSameOriginEndpoint(revocationEndpoint, baseURL: baseURL) else {
+            return false
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["token": token])
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var pairs = [("token", token)]
+        if let clientID, !clientID.isEmpty {
+            pairs.append(("client_id", clientID))
+        }
+        req.httpBody = Self.formEncodedBody(pairs)
         guard let (_, response) = try? await session.data(for: req),
               let http = response as? HTTPURLResponse else {
             return false
@@ -385,8 +556,8 @@ public final class OAuthClient: @unchecked Sendable {
 
     // MARK: - Private OAuth Steps
 
-    private func registerClient(endpoint: String, clientName: String, redirectURI: String) async throws -> String {
-        guard let url = WebhookSigner.validateEndpoint(endpoint) else {
+    private func registerClient(endpoint: String, baseURL: URL, clientName: String, redirectURI: String) async throws -> String {
+        guard let url = Self.validateSameOriginEndpoint(endpoint, baseURL: baseURL) else {
             throw OAuthClientError.registrationFailed("Invalid registration endpoint")
         }
         var req = URLRequest(url: url)
@@ -408,37 +579,37 @@ public final class OAuthClient: @unchecked Sendable {
     }
 
     private struct TokenExchangeResp: Decodable {
-        struct User: Decodable { let name: String?; let email: String? }
         let accessToken: String
         let tokenType: String?
-        let user: User?
+        let scope: String?
 
         enum CodingKeys: String, CodingKey {
             case accessToken = "access_token"
             case tokenType = "token_type"
-            case user
+            case scope
         }
     }
 
     private func exchangeToken(
         endpoint: String,
+        baseURL: URL,
         code: String,
         clientID: String,
         redirectURI: String,
         verifier: String
     ) async throws -> TokenExchangeResp {
-        guard let url = WebhookSigner.validateEndpoint(endpoint) else {
+        guard let url = Self.validateSameOriginEndpoint(endpoint, baseURL: baseURL) else {
             throw OAuthClientError.tokenExchangeFailed("Invalid token endpoint")
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "grant_type": "authorization_code",
-            "code": code,
-            "client_id": clientID,
-            "redirect_uri": redirectURI,
-            "code_verifier": verifier
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Self.formEncodedBody([
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", clientID),
+            ("redirect_uri", redirectURI),
+            ("code_verifier", verifier),
         ])
 
         let (data, response) = try await session.data(for: req)
@@ -447,7 +618,11 @@ public final class OAuthClient: @unchecked Sendable {
             let msg = String(data: data.prefix(180), encoding: .utf8) ?? "HTTP \(codeNum)"
             throw OAuthClientError.tokenExchangeFailed(msg)
         }
-        return try JSONDecoder().decode(TokenExchangeResp.self, from: data)
+        let decoded = try JSONDecoder().decode(TokenExchangeResp.self, from: data)
+        guard let tokenType = decoded.tokenType, tokenType.caseInsensitiveCompare("Bearer") == .orderedSame else {
+            throw OAuthClientError.tokenExchangeFailed("Unsupported token_type")
+        }
+        return decoded
     }
 }
 
@@ -457,17 +632,20 @@ public struct LoopbackCallback: Equatable, Sendable {
     public let code: String?
     public let state: String?
     public let error: String?
+    public let issuer: String?
 
-    public init(code: String?, state: String?, error: String?) {
+    public init(code: String?, state: String?, error: String?, issuer: String? = nil) {
         self.code = code
         self.state = state
         self.error = error
+        self.issuer = issuer
     }
 }
 
 public final class LoopbackCallbackServer: @unchecked Sendable {
     private static let maxRequestBytes = 8192
     private let queue = DispatchQueue(label: "com.aarondfrancis.osdrop.oauth-loopback")
+    private let expectedState: String?
 
     private var listener: NWListener?
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
@@ -481,11 +659,12 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
     private var callbackResult: Result<LoopbackCallback, Error>?
     private var callbackTimeoutWork: DispatchWorkItem?
 
-    public init() {}
+    public init(expectedState: String? = nil) {
+        self.expectedState = expectedState
+    }
 
     public func start(timeoutSeconds: UInt64 = 10) async throws -> UInt16 {
         let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
 
         let listener = try NWListener(using: params)
@@ -709,6 +888,18 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
         let code = items.first(where: { $0.name == "code" })?.value
         let state = items.first(where: { $0.name == "state" })?.value
         let err = items.first(where: { $0.name == "error" })?.value
+        let iss = items.first(where: { $0.name == "iss" })?.value
+
+        // Ignore forged or stray local requests whose state does not match; keep listening.
+        if let expectedState, state != expectedState {
+            sendResponseLocked(
+                conn,
+                status: "400 Bad Request",
+                title: "Invalid OAuth state",
+                body: "This callback did not match an active sign-in request."
+            )
+            return
+        }
 
         if let err {
             sendResponseLocked(
@@ -717,7 +908,7 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
                 title: "Sign-in cancelled",
                 body: "You can close this tab and return to OS Drop."
             )
-            resolveCallbackLocked(with: .success(LoopbackCallback(code: nil, state: state, error: err)))
+            resolveCallbackLocked(with: .success(LoopbackCallback(code: nil, state: state, error: err, issuer: iss)))
         } else {
             sendResponseLocked(
                 conn,
@@ -725,7 +916,7 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
                 title: "Authorization received",
                 body: "Return to OS Drop to finish connecting your Mac. You can close this tab."
             )
-            resolveCallbackLocked(with: .success(LoopbackCallback(code: code, state: state, error: nil)))
+            resolveCallbackLocked(with: .success(LoopbackCallback(code: code, state: state, error: nil, issuer: iss)))
         }
     }
 

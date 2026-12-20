@@ -862,7 +862,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             guard let self else { return }
             var succeeded = 0
             var lastError: String?
-            var haltedAuthFailure: (endpoint: String, auth: UploadAuth, message: String)?
+            var haltedAuthFailures: [(endpoint: String, auth: UploadAuth, message: String)] = []
 
             for (idx, job) in batch.enumerated() {
                 defer {
@@ -871,8 +871,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                     }
                 }
 
-                // If an earlier item in this batch got 401 on the same endpoint/credentials, pause remaining items.
-                if let halted = haltedAuthFailure, halted.endpoint == job.endpointURL, halted.auth == job.auth {
+                // If an earlier item in this batch got 401/403 on the same endpoint/credentials, pause remaining items.
+                if let halted = haltedAuthFailures.first(where: { $0.endpoint == job.endpointURL && $0.auth == job.auth }) {
                     self.markDropFailed(jobID: job.id, detail: halted.message)
                     continue
                 }
@@ -915,8 +915,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                     let msg = uploadError.localizedDescription
                     lastError = msg
                     self.markDropFailed(jobID: job.id, detail: msg)
-                    if case .unauthorized = uploadError {
-                        haltedAuthFailure = (job.endpointURL, job.auth, msg)
+                    switch uploadError {
+                    case .unauthorized, .insufficientScope:
+                        if !haltedAuthFailures.contains(where: { $0.endpoint == job.endpointURL && $0.auth == job.auth }) {
+                            haltedAuthFailures.append((job.endpointURL, job.auth, msg))
+                        }
+                    default:
+                        break
                     }
                 } catch {
                     let msg = error.localizedDescription
@@ -925,11 +930,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                 }
             }
 
-            // Pause any newly queued jobs that also share the rejected credentials.
-            if let halted = haltedAuthFailure {
+            // Pause any newly queued jobs that also share any rejected credentials.
+            if !haltedAuthFailures.isEmpty {
                 var remaining: [QueuedDropJob] = []
                 for queued in self.pendingDropQueue {
-                    if queued.endpointURL == halted.endpoint && queued.auth == halted.auth {
+                    if let halted = haltedAuthFailures.first(where: { $0.endpoint == queued.endpointURL && $0.auth == queued.auth }) {
                         self.markDropFailed(jobID: queued.id, detail: halted.message)
                         if let dir = queued.ownsTemporaryDirectory {
                             try? FileManager.default.removeItem(at: dir)
