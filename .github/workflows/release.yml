@@ -435,6 +435,20 @@ jobs:
               echo "::error::Fallback MercuryWell.metal shader missing from Resources in $label"
               exit 1
             fi
+            if [[ ! -f "$app/Contents/Resources/default.metallib" ]]; then
+              echo "::error::Precompiled default.metallib missing from Resources in $label"
+              exit 1
+            fi
+            node -e '
+              const fs = require("fs");
+              const buf = fs.readFileSync(process.argv[1]);
+              const magic = buf.subarray(0, 4).toString("ascii");
+              const osMajor = buf.readUInt16LE(12);
+              const osMinor = buf.readUInt16LE(14);
+              if (magic !== "MTLB") throw new Error(`Invalid metallib magic: ${magic}`);
+              if (osMajor > 14) throw new Error(`default.metallib targets macOS ${osMajor}.${osMinor} (> 14.0 LSMinimumSystemVersion)`);
+              console.log(`Verified default.metallib targets macOS ${osMajor}.${osMinor} (${process.argv[2]})`);
+            ' "$app/Contents/Resources/default.metallib" "$label"
 
             local archs
             archs="$(lipo -archs "$app/Contents/MacOS/OSDrop")"

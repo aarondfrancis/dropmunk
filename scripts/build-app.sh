@@ -57,12 +57,12 @@ if [[ -d "$SPM_BUNDLE" ]]; then
   cp -R "$SPM_BUNDLE" "$RES_DIR/"
 fi
 
-# Precompile MercuryWell.metal into default.metallib for instant GPU startup
+# Precompile MercuryWell.metal into default.metallib targeting LSMinimumSystemVersion (macOS 14.0)
 METAL_SRC="$ROOT/Sources/OSDrop/Resources/MercuryWell.metal"
 if xcrun -f metal >/dev/null 2>&1 && xcrun -f metallib >/dev/null 2>&1; then
-  echo "▸ Precompiling Metal shader library..."
+  echo "▸ Precompiling Metal shader library (macOS 14.0 target)..."
   AIR_FILE="$BUILD_DIR/MercuryWell.air"
-  xcrun -sdk macosx metal -O2 -c "$METAL_SRC" -o "$AIR_FILE"
+  xcrun -sdk macosx metal -mmacosx-version-min=14.0 -O2 -c "$METAL_SRC" -o "$AIR_FILE"
   xcrun -sdk macosx metallib "$AIR_FILE" -o "$RES_DIR/default.metallib"
   rm -f "$AIR_FILE"
 else

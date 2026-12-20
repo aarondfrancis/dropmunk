@@ -119,32 +119,10 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         setupMetalPipeline()
     }
 
-    private func setupMetalPipeline() {
-        guard let device = self.device else { return }
-        self.commandQueue = device.makeCommandQueue()
-
-        let library: MTLLibrary
-        if let defaultLib = try? device.makeDefaultLibrary(bundle: Bundle.main),
-           defaultLib.makeFunction(name: "mercury_vertex") != nil {
-            library = defaultLib
-        } else if let bundledShaderURL = Bundle.main.url(forResource: "MercuryWell", withExtension: "metal"),
-                  let src = try? String(contentsOf: bundledShaderURL, encoding: .utf8),
-                  let compiled = try? device.makeLibrary(source: src, options: nil) {
-            library = compiled
-        } else if Bundle.main.bundleURL.pathExtension != "app",
-                  let spmShaderURL = Bundle.module.url(forResource: "MercuryWell", withExtension: "metal"),
-                  let src = try? String(contentsOf: spmShaderURL, encoding: .utf8),
-                  let compiled = try? device.makeLibrary(source: src, options: nil) {
-            library = compiled
-        } else {
-            NSLog("OSDrop: Failed to load MercuryWell.metal shader library")
-            return
-        }
-
+    private func makePipelineState(device: MTLDevice, from library: MTLLibrary) -> MTLRenderPipelineState? {
         guard let vert = library.makeFunction(name: "mercury_vertex"),
               let frag = library.makeFunction(name: "mercury_fragment") else {
-            NSLog("OSDrop: Missing shader entry points")
-            return
+            return nil
         }
 
         let desc = MTLRenderPipelineDescriptor()
@@ -154,9 +132,45 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         desc.colorAttachments[0].isBlendingEnabled = false
 
         do {
-            pipelineState = try device.makeRenderPipelineState(descriptor: desc)
+            return try device.makeRenderPipelineState(descriptor: desc)
         } catch {
-            NSLog("OSDrop: Pipeline error: \(error)")
+            NSLog("OSDrop: Pipeline compilation failed for library: \(error)")
+            return nil
+        }
+    }
+
+    private func setupMetalPipeline() {
+        guard let device = self.device else { return }
+        self.commandQueue = device.makeCommandQueue()
+
+        // Try precompiled default.metallib first, then fall back to compiling bundled MercuryWell.metal
+        // at runtime (protects against host/SDK Metal version mismatches), then Bundle.module for `swift run`.
+        var builtPipeline: MTLRenderPipelineState?
+
+        if let defaultLib = try? device.makeDefaultLibrary(bundle: Bundle.main) {
+            builtPipeline = makePipelineState(device: device, from: defaultLib)
+        }
+
+        if builtPipeline == nil,
+           let bundledShaderURL = Bundle.main.url(forResource: "MercuryWell", withExtension: "metal"),
+           let src = try? String(contentsOf: bundledShaderURL, encoding: .utf8),
+           let compiled = try? device.makeLibrary(source: src, options: nil) {
+            builtPipeline = makePipelineState(device: device, from: compiled)
+        }
+
+        if builtPipeline == nil,
+           Bundle.main.bundleURL.pathExtension != "app",
+           let spmShaderURL = Bundle.module.url(forResource: "MercuryWell", withExtension: "metal"),
+           let src = try? String(contentsOf: spmShaderURL, encoding: .utf8),
+           let compiled = try? device.makeLibrary(source: src, options: nil) {
+            builtPipeline = makePipelineState(device: device, from: compiled)
+        }
+
+        if let builtPipeline {
+            pipelineState = builtPipeline
+        } else {
+            NSLog("OSDrop: Failed to create MercuryWell Metal render pipeline from all sources")
+            return
         }
 
         // 1x1 placeholder texture so texture slot 0 is always bound before first snapshot arrives
