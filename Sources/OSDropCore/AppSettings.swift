@@ -91,15 +91,15 @@ public enum WindowLayerMode: String, CaseIterable, Codable, Identifiable, Sendab
 
     public var title: String {
         switch self {
-        case .floating: return "Floating"
-        case .autoFloat: return "Auto-Float"
-        case .desktop: return "Desktop"
+        case .floating: return "Always"
+        case .autoFloat: return "When dragging"
+        case .desktop: return "Never"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .floating: return "Always stays above all other windows."
+        case .floating: return "Always floats above other windows."
         case .autoFloat: return "Rests on desktop; floats up when dragging files."
         case .desktop: return "Stays pinned to your desktop behind windows."
         }
@@ -115,7 +115,7 @@ public enum BackdropMode: String, CaseIterable, Codable, Identifiable, Sendable 
 
     public var title: String {
         switch self {
-        case .snapshotAll: return "Behind"
+        case .snapshotAll: return "Screen"
         case .snapshotWallpaper: return "Wallpaper"
         case .directWallpaper: return "File"
         }
@@ -123,8 +123,8 @@ public enum BackdropMode: String, CaseIterable, Codable, Identifiable, Sendable 
 
     public var subtitle: String {
         switch self {
-        case .snapshotAll: return "Bends windows and wallpaper behind the well."
-        case .snapshotWallpaper: return "Bends your desktop wallpaper only."
+        case .snapshotAll: return "Blends windows and wallpaper under the well."
+        case .snapshotWallpaper: return "Blends your desktop wallpaper only."
         case .directWallpaper: return "Reads wallpaper file directly (no permission)."
         }
     }

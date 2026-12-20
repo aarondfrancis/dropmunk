@@ -1110,10 +1110,10 @@ struct SettingsPopoverView: View {
 
                 MacGroupedCard {
                     VStack(spacing: 0) {
-                        // Backdrop row (+ help text & inline Screen Recording grant prompt when needed)
+                        // Blend row (+ help text & inline Screen Recording grant prompt when needed)
                         VStack(alignment: .leading, spacing: 0) {
                             HStack(spacing: 10) {
-                                Text("Backdrop")
+                                Text("Blend")
                                     .font(.system(size: 13))
                                     .foregroundStyle(PopoverTheme.textRow)
                                     .frame(width: 86, alignment: .leading)
@@ -1162,10 +1162,10 @@ struct SettingsPopoverView: View {
 
                         rowDivider
 
-                        // Layer row (+ help text)
+                        // Float row (+ help text)
                         VStack(alignment: .leading, spacing: 0) {
                             HStack(spacing: 10) {
-                                Text("Layer")
+                                Text("Float")
                                     .font(.system(size: 13))
                                     .foregroundStyle(PopoverTheme.textRow)
                                     .frame(width: 86, alignment: .leading)
@@ -1291,7 +1291,7 @@ struct SettingsPopoverView: View {
                         rowDivider
 
                         HStack {
-                            Text("Backdrop status")
+                            Text("Blend status")
                                 .font(.system(size: 13))
                                 .foregroundStyle(PopoverTheme.textRow)
                             Spacer()
@@ -1681,6 +1681,41 @@ private struct MacGroupedCard<Content: View>: View {
     }
 }
 
+private struct ProportionalSegmentedLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let height = proposal.height ?? 22
+        let idealTotal = subviews.reduce(CGFloat(0)) { $0 + $1.sizeThatFits(.unspecified).width }
+        let width = proposal.width ?? idealTotal
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let ideals = subviews.map { $0.sizeThatFits(.unspecified).width }
+        let totalIdeal = ideals.reduce(0, +)
+        let widths: [CGFloat]
+        if totalIdeal <= bounds.width {
+            let slackPerItem = (bounds.width - totalIdeal) / CGFloat(subviews.count)
+            widths = ideals.map { $0 + slackPerItem }
+        } else if totalIdeal > 0 {
+            let scale = bounds.width / totalIdeal
+            widths = ideals.map { $0 * scale }
+        } else {
+            widths = Array(repeating: bounds.width / CGFloat(subviews.count), count: subviews.count)
+        }
+
+        var x = bounds.minX
+        for (subview, w) in zip(subviews, widths) {
+            subview.place(
+                at: CGPoint(x: x, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: w, height: bounds.height)
+            )
+            x += w
+        }
+    }
+}
+
 private struct MacSegmentedControl<Item: Identifiable & Equatable, Label: View>: View {
     enum Style {
         case topBar
@@ -1698,46 +1733,60 @@ private struct MacSegmentedControl<Item: Identifiable & Equatable, Label: View>:
     let style: Style
     @ViewBuilder let label: (Item) -> Label
 
-    var body: some View {
+    @ViewBuilder
+    private var segmentsContent: some View {
         let selectedIndex = items.firstIndex(of: selection)
-        HStack(spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                let isSelected = item == selection
-                let showLeadingDivider = style.showDividers
-                    && idx > 0
-                    && selectedIndex != idx
-                    && selectedIndex != idx - 1
+        ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+            let isSelected = item == selection
+            let showLeadingDivider = style.showDividers
+                && idx > 0
+                && selectedIndex != idx
+                && selectedIndex != idx - 1
 
-                ZStack(alignment: .leading) {
-                    if showLeadingDivider {
-                        Rectangle()
-                            .fill(Color.white.opacity(0.15))
-                            .frame(width: 0.5)
-                            .padding(.vertical, 5)
-                    }
+            ZStack(alignment: .leading) {
+                if showLeadingDivider {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.15))
+                        .frame(width: 0.5)
+                        .padding(.vertical, 5)
+                }
 
-                    Button {
-                        selection = item
-                    } label: {
-                        label(item)
-                            .font(.system(size: style == .topBar ? 11.5 : 12, weight: isSelected ? .medium : .regular))
-                            .foregroundStyle(isSelected ? .white : style.inactiveText)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(isSelected ? style.activeFill : .clear)
-                                    .shadow(
-                                        color: isSelected ? .black.opacity(style == .topBar ? 0.25 : 0.35) : .clear,
-                                        radius: 1,
-                                        x: 0,
-                                        y: style == .topBar ? 1 : 0.5
-                                    )
-                            )
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
+                Button {
+                    selection = item
+                } label: {
+                    label(item)
+                        .font(.system(size: style == .topBar ? 11.5 : 11.5, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(isSelected ? .white : style.inactiveText)
+                        .lineLimit(1)
+                        .padding(.horizontal, style == .control ? 6 : 4)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(isSelected ? style.activeFill : .clear)
+                                .shadow(
+                                    color: isSelected ? .black.opacity(style == .topBar ? 0.25 : 0.35) : .clear,
+                                    radius: 1,
+                                    x: 0,
+                                    y: style == .topBar ? 1 : 0.5
+                                )
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+            }
+        }
+    }
+
+    var body: some View {
+        Group {
+            if style == .control {
+                ProportionalSegmentedLayout {
+                    segmentsContent
+                }
+            } else {
+                HStack(spacing: 0) {
+                    segmentsContent
                 }
             }
         }

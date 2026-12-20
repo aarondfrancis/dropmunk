@@ -208,7 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             } else {
                 menu.addItem(withTitle: "Check for Updates…", action: #selector(menuCheckForUpdates), keyEquivalent: "")
             }
-            menu.addItem(withTitle: "Refresh Backdrop", action: #selector(menuRefreshBackdrop), keyEquivalent: "r")
+            menu.addItem(withTitle: "Refresh Blend", action: #selector(menuRefreshBackdrop), keyEquivalent: "r")
             menu.addItem(.separator())
 
             let cornerMenu = NSMenu()
@@ -810,7 +810,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         activeUploadTask = Task { [weak self] in
             guard let self else { return }
             var succeeded = 0
-            var lastStatusCode = 200
             var lastError: String?
             var haltedAuthFailure: (endpoint: String, auth: UploadAuth, message: String)?
 
@@ -860,7 +859,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                     }
 
                     succeeded += 1
-                    lastStatusCode = resp.statusCode
                     self.markDropDelivered(jobID: job.id, response: resp)
                 } catch let uploadError as DropUploadError {
                     let msg = uploadError.localizedDescription
@@ -909,7 +907,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                 let label = totalCount == 1 ? "Sent to \(batchHostLabel)" : "Sent \(totalCount) files to \(batchHostLabel)"
                 self.whisperHUD.show(
                     text: label,
-                    meta: "\(lastStatusCode) OK",
+                    meta: "",
                     tone: .success,
                     anchoredTo: self.dropPanel.frame,
                     corner: self.preferences.corner,
@@ -950,7 +948,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         }
         record.byteSize = response.byteCount
         record.status = .delivered
-        record.statusDetail = "\(response.statusCode) OK"
+        record.statusDetail = nil
         preferences.addOrUpdateDrop(record)
     }
 
