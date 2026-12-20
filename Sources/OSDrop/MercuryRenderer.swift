@@ -60,6 +60,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var prevCaptureRect: CGRect?
     private var backdropBlend: Float = 1.0
     private var placeholderTexture: MTLTexture?
+    private let inFlightTracker = TextureInFlightTracker()
 
     // Target physics state
     var gravity: Float = 1.0
@@ -85,6 +86,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var simClock: Float = 0
     private var simPhase: Float = 0
     private var lastFrameTime: CFTimeInterval = CACurrentMediaTime()
+    private var lastLiveBackdropTime: CFTimeInterval = 0
 
     private var trackingArea: NSTrackingArea?
     private var dragStartScreenPoint: CGPoint?
@@ -188,6 +190,13 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         }
     }
 
+    func isTextureInUse(_ texture: MTLTexture) -> Bool {
+        if texture === backdropTexture || texture === prevBackdropTexture {
+            return true
+        }
+        return inFlightTracker.isInFlight(texture)
+    }
+
     func applyBackdropFrame(_ frame: BackdropFrame?) {
         guard let frame else {
             backdropTexture = nil
@@ -200,7 +209,10 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             return
         }
         let sameDisplay = (backdropDisplayID == frame.displayID)
-        if let existing = backdropTexture, sameDisplay {
+        let sameCaptureSize = captureRect.map {
+            abs($0.width - frame.captureRect.width) < 1 && abs($0.height - frame.captureRect.height) < 1
+        } ?? false
+        if let existing = backdropTexture, sameDisplay, sameCaptureSize, frame.crossfade {
             prevBackdropTexture = existing
             prevCaptureRect = captureRect
             backdropBlend = 0.0
@@ -208,7 +220,12 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             prevBackdropTexture = nil
             prevCaptureRect = nil
             backdropBlend = 1.0
-            sBgLuma = frame.luma
+            if backdropTexture == nil || !sameDisplay {
+                sBgLuma = frame.luma
+            }
+        }
+        if !frame.crossfade {
+            lastLiveBackdropTime = CACurrentMediaTime()
         }
         backdropTexture = frame.texture
         backdropDisplayID = frame.displayID
@@ -236,9 +253,10 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     private func updateFrameRateMode() {
+        let recentlyUpdatedLive = (CACurrentMediaTime() - lastLiveBackdropTime) < 0.35
         let isActive = targetHover > 0.01 || targetDrag > 0.01 || targetUpload > 0.01
             || pulseVal > 0.01 || errorVal > 0.01 || didDragWindow
-            || backdropBlend < 0.995
+            || backdropBlend < 0.995 || recentlyUpdatedLive
             || sHover > 0.02 || sDrag > 0.02 || sUpload > 0.02
         let desired = isActive ? 120 : 24
         if preferredFramesPerSecond != desired {
@@ -524,14 +542,29 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
         enc.setRenderPipelineState(pipelineState)
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<MercuryUniforms>.stride, index: 0)
+        var boundTextures: [MTLTexture] = []
         if let tex = backdropTexture ?? placeholderTexture {
             enc.setFragmentTexture(tex, index: 0)
+            if tex !== placeholderTexture {
+                boundTextures.append(tex)
+            }
         }
         if let prevTex = prevBackdropTexture ?? backdropTexture ?? placeholderTexture {
             enc.setFragmentTexture(prevTex, index: 1)
+            if prevTex !== placeholderTexture, prevTex !== backdropTexture {
+                boundTextures.append(prevTex)
+            }
         }
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         enc.endEncoding()
+
+        if !boundTextures.isEmpty {
+            let tracker = inFlightTracker
+            let ids = tracker.retain(boundTextures)
+            cmd.addCompletedHandler { _ in
+                tracker.release(ids)
+            }
+        }
 
         cmd.present(drawable)
         cmd.commit()

@@ -26,6 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     private var lastDragPasteboardCount: Int = NSPasteboard(name: .drag).changeCount
     private var isSystemFileDragActive = false
     private var lastWindowDragCaptureTime: CFTimeInterval = 0
+    private var didLiveDragOverlap = false
+    private var mouseUpSettleWorkItem: DispatchWorkItem?
     private var isElevatedForGlobalDrag = false
     private var isDraggingWell = false
     private var lastDragDisplayID: CGDirectDisplayID?
@@ -58,6 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     func applicationWillTerminate(_ notification: Notification) {
         overlapPollTimer?.invalidate()
         overlapPollTimer = nil
+        mouseUpSettleWorkItem?.cancel()
+        mouseUpSettleWorkItem = nil
         if let m = dragMonitor { NSEvent.removeMonitor(m) }
         if let m = dragEndMonitor { NSEvent.removeMonitor(m) }
         activeUploadTask?.cancel()
@@ -338,6 +342,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     // MARK: - Backdrop Refresh & Workspace Observers
 
     private func setupBackdropCallbacks() {
+        backdrop.isTextureBusy = { [weak self] tex in
+            self?.dropPanel.mercuryView.isTextureInUse(tex) ?? false
+        }
         backdrop.onBackdropUpdated = { [weak self] frame in
             guard let self else { return }
             self.dropPanel.mercuryView.applyBackdropFrame(frame)
@@ -369,22 +376,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     @objc private func handleBackdropTrigger() {
         backdrop.invalidateDirectWallpaperCache()
+        backdrop.invalidateFilterCache()
         refreshBackdrop(debounceMs: 180)
     }
 
     @objc private func handleAppActivated() {
+        backdrop.invalidateFilterCache()
         // Only recapture on app switch when capturing windows behind widget
         if preferences.backdropMode == .snapshotAll && backdrop.hasPermission && !isDraggingWell {
             let sig = computeOverlappingWindowsSignature()
             if sig != lastOverlapSignature {
                 lastOverlapSignature = sig
-                refreshBackdrop(debounceMs: 180)
+                refreshBackdrop(debounceMs: 120)
             }
         }
     }
 
     @objc private func handleScreenChange() {
         backdrop.invalidateDirectWallpaperCache()
+        backdrop.invalidateFilterCache()
         let target = relayoutPanel(animated: false)
         refreshBackdrop(debounceMs: 200, targetFrame: target)
     }
@@ -396,6 +406,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         targetScreen: NSScreen? = nil,
         targetFrame: CGRect? = nil
     ) {
+        mouseUpSettleWorkItem?.cancel()
+        mouseUpSettleWorkItem = nil
         backdrop.scheduleRefresh(
             for: targetScreen ?? activeScreen,
             windowFrame: targetFrame ?? dropPanel.frame,
@@ -437,18 +449,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                     return
                 }
 
-                // Only refresh during window moves when geometry overlapping OS Drop actually changed.
+                // Stream high-rate live backdrop frames while a window moves near/behind OS Drop.
                 if !self.isSystemFileDragActive
                     && !self.isDraggingWell
                     && self.preferences.backdropMode == .snapshotAll
                     && self.backdrop.hasPermission {
                     let now = CACurrentMediaTime()
-                    if now - self.lastWindowDragCaptureTime >= 0.22 {
+                    // Poll window list slower (20Hz) while no window is near the well; shift to ~80Hz once overlapping.
+                    let checkInterval: CFTimeInterval = self.lastOverlapSignature.isEmpty ? 0.05 : 0.012
+                    if now - self.lastWindowDragCaptureTime >= checkInterval {
+                        self.lastWindowDragCaptureTime = now
                         let sig = self.computeOverlappingWindowsSignature()
                         if sig != self.lastOverlapSignature {
                             self.lastOverlapSignature = sig
-                            self.lastWindowDragCaptureTime = now
-                            self.refreshBackdrop(debounceMs: 0)
+                            self.didLiveDragOverlap = true
+                            self.mouseUpSettleWorkItem?.cancel()
+                            self.mouseUpSettleWorkItem = nil
+                            self.backdrop.requestLiveUpdate(
+                                for: self.activeScreen,
+                                windowFrame: self.dropPanel.frame,
+                                mode: self.preferences.backdropMode
+                            )
                         }
                     }
                 }
@@ -459,24 +480,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let wasFileDrag = self.isSystemFileDragActive
+                let hadLiveDragOverlap = self.didLiveDragOverlap
+                self.didLiveDragOverlap = false
                 self.resetGlobalDragElevationIfNeeded()
 
-                // Refresh backdrop on mouse-up only if overlapping windows changed (or a file drag ended).
+                // Capture a crisp resting frame only when a file drag ended, a live overlap drag occurred,
+                // or overlapping window geometry actually changed (never on unrelated clicks).
                 if !self.isDraggingWell
                     && self.preferences.backdropMode == .snapshotAll
                     && self.backdrop.hasPermission {
                     let sig = self.computeOverlappingWindowsSignature()
-                    if wasFileDrag || sig != self.lastOverlapSignature {
+                    if wasFileDrag || hadLiveDragOverlap || sig != self.lastOverlapSignature {
                         self.lastOverlapSignature = sig
-                        self.refreshBackdrop(debounceMs: wasFileDrag ? 220 : 90)
+                        if wasFileDrag {
+                            self.refreshBackdrop(debounceMs: 220)
+                        } else {
+                            self.backdrop.requestLiveUpdate(
+                                for: self.activeScreen,
+                                windowFrame: self.dropPanel.frame,
+                                mode: self.preferences.backdropMode
+                            )
+                            self.mouseUpSettleWorkItem?.cancel()
+                            let settle = DispatchWorkItem { [weak self] in
+                                guard let self,
+                                      !self.isDraggingWell,
+                                      self.preferences.backdropMode == .snapshotAll,
+                                      self.backdrop.hasPermission else { return }
+                                self.mouseUpSettleWorkItem = nil
+                                self.backdrop.requestLiveUpdate(
+                                    for: self.activeScreen,
+                                    windowFrame: self.dropPanel.frame,
+                                    mode: self.preferences.backdropMode
+                                )
+                            }
+                            self.mouseUpSettleWorkItem = settle
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11, execute: settle)
+                        }
                     }
                 }
             }
         }
     }
 
-    /// Watches window geometry overlapping OS Drop only while Behind-window capture is active and permitted.
-    /// Suspends the timer completely when permission is denied, another backdrop mode is active, or dragging the well.
+    /// Watches window geometry overlapping OS Drop only while Screen-blend capture is active and permitted.
+    /// Suspends the timer completely when permission is denied, another mode is active, or dragging the well.
     private func updateOverlapWatcherState() {
         let shouldPoll = preferences.backdropMode == .snapshotAll
             && backdrop.hasPermission
@@ -496,7 +543,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                     let sig = self.computeOverlappingWindowsSignature()
                     if sig != self.lastOverlapSignature {
                         self.lastOverlapSignature = sig
-                        self.refreshBackdrop(debounceMs: 35)
+                        self.backdrop.requestLiveUpdate(
+                            for: self.activeScreen,
+                            windowFrame: self.dropPanel.frame,
+                            mode: self.preferences.backdropMode
+                        )
                     }
                 }
             }
@@ -516,7 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             y: primaryHeight - wf.maxY,
             width: wf.width,
             height: wf.height
-        ).insetBy(dx: -8, dy: -8)
+        ).insetBy(dx: -36, dy: -36)
 
         guard let list = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],

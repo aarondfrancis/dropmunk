@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Metal
 import OSDropCore
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 public enum BackdropSourceStatus: Equatable {
     case snapshotBehindWindow
@@ -28,13 +28,176 @@ struct BackdropFrame {
     let captureRect: CGRect
     let displayID: CGDirectDisplayID?
     let luma: Float
+    /// Set `false` for high-frequency live drag updates so moving edges track crisply with zero crossfade lag.
+    let crossfade: Bool
 }
 
 private struct RenderedBitmap: Sendable {
-    let bytes: [UInt8]
+    let data: Data
     let width: Int
     let height: Int
+    let bytesPerRow: Int
     let luma: Float
+}
+
+/// Thread-safe reference counter tracking `MTLTexture` instances currently in-flight on GPU command buffers.
+/// Prevents `MTLTexture.replace` from ever overwriting a texture still being sampled by Metal.
+final class TextureInFlightTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counts: [ObjectIdentifier: Int] = [:]
+
+    func retain(_ textures: [MTLTexture]) -> [ObjectIdentifier] {
+        var ids: [ObjectIdentifier] = []
+        ids.reserveCapacity(textures.count)
+        lock.lock()
+        for tex in textures {
+            let id = ObjectIdentifier(tex)
+            counts[id, default: 0] += 1
+            ids.append(id)
+        }
+        lock.unlock()
+        return ids
+    }
+
+    func release(_ ids: [ObjectIdentifier]) {
+        lock.lock()
+        for id in ids {
+            if let current = counts[id] {
+                if current <= 1 {
+                    counts.removeValue(forKey: id)
+                } else {
+                    counts[id] = current - 1
+                }
+            }
+        }
+        lock.unlock()
+    }
+
+    func isInFlight(_ texture: MTLTexture) -> Bool {
+        lock.lock()
+        let busy = (counts[ObjectIdentifier(texture)] ?? 0) > 0
+        lock.unlock()
+        return busy
+    }
+}
+
+/// Actor isolating ScreenCaptureKit's non-Sendable `SCContentFilter` and caching it briefly
+/// for Screen-blend (`wallpaperOnly == false`) so live window-drag frames skip `SCShareableContent` IPC.
+/// Wallpaper-only captures never cache filters (so newly opened windows are always excluded).
+private actor ScreenshotFilterSession {
+    private struct CachedFilter {
+        let displayID: CGDirectDisplayID
+        let filter: SCContentFilter
+        let createdAt: CFTimeInterval
+    }
+
+    private var cached: CachedFilter?
+    private var invalidationEpoch: UInt64 = 0
+    private let ttlSeconds: CFTimeInterval = 2.5
+
+    func invalidate() {
+        invalidationEpoch &+= 1
+        cached = nil
+    }
+
+    func capture(
+        displayID: CGDirectDisplayID?,
+        captureRect: CGRect,
+        backingScale: CGFloat,
+        wallpaperOnly: Bool
+    ) async -> CGImage? {
+        guard let displayID else { return nil }
+
+        let cfg = SCStreamConfiguration()
+        cfg.sourceRect = captureRect
+
+        let rawW = captureRect.width * backingScale
+        let rawH = captureRect.height * backingScale
+        let maxSide: CGFloat = 2048
+        let downscale = max(rawW, rawH) > maxSide ? (maxSide / max(rawW, rawH)) : 1.0
+
+        cfg.width = max(32, Int(round(rawW * downscale)))
+        cfg.height = max(32, Int(round(rawH * downscale)))
+        cfg.showsCursor = false
+        cfg.scalesToFit = true
+        cfg.capturesAudio = false
+
+        // Wallpaper-only mode must enumerate current windows every time so newly opened windows are excluded.
+        if wallpaperOnly {
+            guard let freshFilter = await buildFilter(displayID: displayID, wallpaperOnly: true) else {
+                return nil
+            }
+            do {
+                return try await SCScreenshotManager.captureImage(contentFilter: freshFilter, configuration: cfg)
+            } catch {
+                NSLog("OSDrop: Wallpaper snapshot failed: \(error.localizedDescription)")
+                return nil
+            }
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if let entry = cached,
+           entry.displayID == displayID,
+           (now - entry.createdAt) < ttlSeconds {
+            if let img = try? await SCScreenshotManager.captureImage(contentFilter: entry.filter, configuration: cfg) {
+                return img
+            }
+            cached = nil
+        }
+
+        let buildEpoch = invalidationEpoch
+        guard let freshFilter = await buildFilter(displayID: displayID, wallpaperOnly: false) else {
+            return nil
+        }
+        // Guard against actor reentrancy: only cache if invalidate() did not run while awaiting shareable content.
+        if invalidationEpoch == buildEpoch {
+            cached = CachedFilter(
+                displayID: displayID,
+                filter: freshFilter,
+                createdAt: CFAbsoluteTimeGetCurrent()
+            )
+        }
+
+        do {
+            return try await SCScreenshotManager.captureImage(contentFilter: freshFilter, configuration: cfg)
+        } catch {
+            if invalidationEpoch == buildEpoch {
+                cached = nil
+            }
+            NSLog("OSDrop: Snapshot capture failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func buildFilter(displayID: CGDirectDisplayID, wallpaperOnly: Bool) async -> SCContentFilter? {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
+                return nil
+            }
+
+            let draggingLayer = Int(CGWindowLevelForKey(.draggingWindow))
+            if wallpaperOnly {
+                let nonWallpaperWindows = content.windows.filter { win in
+                    if win.owningApplication?.processID == ownPID { return true }
+                    return win.windowLayer >= 0
+                }
+                return SCContentFilter(display: scDisplay, excludingWindows: nonWallpaperWindows)
+            } else {
+                // Exclude OS Drop's own windows + macOS drag-ghost / floating overlay layers.
+                let excluded = content.windows.filter { win in
+                    if win.owningApplication?.processID == ownPID { return true }
+                    if win.windowLayer >= draggingLayer { return true }
+                    return false
+                }
+                return SCContentFilter(display: scDisplay, excludingWindows: excluded)
+            }
+        } catch {
+            NSLog("OSDrop: Shareable content lookup failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
 }
 
 @MainActor
@@ -43,12 +206,29 @@ final class BackdropCaptureService: ObservableObject {
     @Published private(set) var hasPermission: Bool = CGPreflightScreenCaptureAccess()
 
     private let device: MTLDevice?
-    private var captureTask: Task<Void, Never>?
-    private var captureGeneration: UInt64 = 0
+    private let screenshotSession = ScreenshotFilterSession()
 
-    // Triple-buffered texture pool so rapid updates never overwrite a texture still in-flight on GPU.
+    private var discreteTask: Task<Void, Never>?
+    private var liveTask: Task<Void, Never>?
+    private var captureGeneration: UInt64 = 0
+    private var activeLiveLoopID: UInt64 = 0
+    private var consecutiveLiveFailures: Int = 0
+
+    // Latest-wins pipelined live capture state (never cancels an in-flight frame during a drag!)
+    private struct LiveRequest {
+        let screenFrame: CGRect
+        let displayID: CGDirectDisplayID?
+        let backingScale: CGFloat
+        let windowFrame: CGRect
+        let mode: BackdropMode
+        let generation: UInt64
+    }
+    private var isLiveCaptureInFlight = false
+    private var pendingLiveRequest: LiveRequest?
+
+    // GPU-synchronized texture pool: only overwrites textures not bound on screen and not in-flight on GPU.
     private var texturePool: [MTLTexture] = []
-    private var poolCursor: Int = 0
+    private let maxPooledTextures = 6
 
     // Cached direct-wallpaper GPU texture + metadata so cache hits do zero main-thread texture copies.
     private struct DirectWallpaperCacheKey: Equatable {
@@ -63,6 +243,8 @@ final class BackdropCaptureService: ObservableObject {
     private var cachedDirectTexture: MTLTexture?
 
     var onBackdropUpdated: ((BackdropFrame?) -> Void)?
+    /// Hook wired to `MercuryWellView.isTextureInUse(_:)` to prevent overwriting GPU-active or crossfade textures.
+    var isTextureBusy: ((MTLTexture) -> Bool)?
 
     init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         self.device = device
@@ -79,6 +261,12 @@ final class BackdropCaptureService: ObservableObject {
         cachedDirectTexture = nil
     }
 
+    func invalidateFilterCache() {
+        Task {
+            await screenshotSession.invalidate()
+        }
+    }
+
     /// Requests Screen Recording permission (registers OS Drop in System Settings) and opens the Privacy pane.
     func requestPermissionAndOpenSettings() {
         _ = CGRequestScreenCaptureAccess()
@@ -88,21 +276,148 @@ final class BackdropCaptureService: ObservableObject {
         }
     }
 
-    /// Coalesced one-shot backdrop refresh (never starts a persistent SCStream -> zero recording dot!).
+    /// High-throughput, non-cancelling live backdrop refresh used while windows move behind OS Drop.
+    /// Keeps one capture in flight and coalesces rapid events into a single latest pending frame
+    /// with zero 140ms crossfade lag and a cached `SCContentFilter`.
+    func requestLiveUpdate(
+        for screen: NSScreen,
+        windowFrame: CGRect,
+        mode: BackdropMode
+    ) {
+        guard mode == .snapshotAll, hasPermission else { return }
+
+        // Cancel any pending debounced discrete task so it doesn't stomp live updates.
+        discreteTask?.cancel()
+        discreteTask = nil
+
+        let req = LiveRequest(
+            screenFrame: screen.frame,
+            displayID: screen.displayID,
+            backingScale: min(screen.backingScaleFactor, 2.0),
+            windowFrame: windowFrame,
+            mode: mode,
+            generation: captureGeneration
+        )
+
+        if isLiveCaptureInFlight {
+            pendingLiveRequest = req
+            return
+        }
+
+        startLiveLoop(initial: req)
+    }
+
+    private func startLiveLoop(initial: LiveRequest) {
+        activeLiveLoopID &+= 1
+        let loopID = activeLiveLoopID
+        isLiveCaptureInFlight = true
+        liveTask = Task { [weak self] in
+            guard let self else { return }
+            var current: LiveRequest? = initial
+            while let req = current {
+                guard !Task.isCancelled,
+                      loopID == self.activeLiveLoopID,
+                      req.generation == self.captureGeneration else {
+                    break
+                }
+                await self.executeLiveFrame(req, loopID: loopID)
+                guard !Task.isCancelled, loopID == self.activeLiveLoopID else {
+                    break
+                }
+                if let next = self.pendingLiveRequest, next.generation == self.captureGeneration {
+                    self.pendingLiveRequest = nil
+                    current = next
+                } else {
+                    current = nil
+                }
+            }
+            // Only the active loop owns clearing in-flight state; cancelled older loops must never clobber a newer loop.
+            if loopID == self.activeLiveLoopID {
+                self.isLiveCaptureInFlight = false
+                self.liveTask = nil
+            }
+        }
+    }
+
+    private func executeLiveFrame(_ req: LiveRequest, loopID: UInt64) async {
+        let fullDisplayRect = CGRect(origin: .zero, size: req.screenFrame.size)
+        let winTopLeft = DropCorner.displayTopLeftRect(windowFrame: req.windowFrame, screenFrame: req.screenFrame)
+        let padded = winTopLeft.insetBy(dx: -56, dy: -56)
+        let clamped = padded.intersection(fullDisplayRect)
+        let captureRect = (clamped.width >= 32 && clamped.height >= 32) ? clamped : fullDisplayRect
+
+        guard let snapshot = await screenshotSession.capture(
+            displayID: req.displayID,
+            captureRect: captureRect,
+            backingScale: req.backingScale,
+            wallpaperOnly: false
+        ) else {
+            guard !Task.isCancelled, loopID == activeLiveLoopID, req.generation == captureGeneration else { return }
+            refreshPermissionState()
+            if !hasPermission {
+                pendingLiveRequest = nil
+                consecutiveLiveFailures = 0
+                status = .permissionNeeded
+                onBackdropUpdated?(nil)
+            } else {
+                consecutiveLiveFailures += 1
+                if consecutiveLiveFailures >= 3 {
+                    pendingLiveRequest = nil
+                    status = .unavailable
+                    onBackdropUpdated?(nil)
+                }
+            }
+            return
+        }
+
+        guard !Task.isCancelled, loopID == activeLiveLoopID, req.generation == captureGeneration else { return }
+        consecutiveLiveFailures = 0
+        let normInCapture = DropCorner.normalizedRect(
+            windowFrame: req.windowFrame,
+            screenFrame: req.screenFrame,
+            inCaptureRect: captureRect
+        )
+
+        let bitmap = await Task.detached(priority: .high) {
+            Self.extractOrRasterize(image: snapshot, normalizedWellRect: normInCapture)
+        }.value
+
+        guard !Task.isCancelled, loopID == activeLiveLoopID, req.generation == captureGeneration else { return }
+        if let bitmap, let tex = uploadReusableTexture(bitmap: bitmap) {
+            status = .snapshotBehindWindow
+            onBackdropUpdated?(BackdropFrame(
+                texture: tex,
+                captureRect: captureRect,
+                displayID: req.displayID,
+                luma: bitmap.luma,
+                crossfade: false
+            ))
+        }
+    }
+
+    /// Coalesced one-shot backdrop refresh for discrete transitions (Space/app switch, corner jump, drag start/end).
     /// - `fullScreen`: set `true` only while actively dragging OS Drop across the desktop so it has
-    ///   pixels anywhere on screen; defaults to `false` for crisp 2x Retina cropped snapshots (~18x faster).
+    ///   pixels anywhere on screen; defaults to `false` for crisp 2x Retina cropped snapshots.
     func scheduleRefresh(
         for screen: NSScreen,
         windowFrame: CGRect,
         mode: BackdropMode,
         fullScreen: Bool = false,
         debounceMs: UInt64 = 0,
-        probePermission: Bool = false
+        probePermission: Bool = false,
+        crossfade: Bool = true
     ) {
-        captureTask?.cancel()
+        discreteTask?.cancel()
+        liveTask?.cancel()
+        liveTask = nil
+        activeLiveLoopID &+= 1
+        isLiveCaptureInFlight = false
+        pendingLiveRequest = nil
+        consecutiveLiveFailures = 0
+
         captureGeneration &+= 1
         let gen = captureGeneration
-        captureTask = Task { [weak self] in
+        discreteTask = Task { [weak self] in
             if debounceMs > 0 {
                 try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
             }
@@ -113,6 +428,7 @@ final class BackdropCaptureService: ObservableObject {
                 mode: mode,
                 fullScreen: fullScreen,
                 probePermission: probePermission,
+                crossfade: crossfade && !fullScreen,
                 generation: gen
             )
         }
@@ -124,6 +440,7 @@ final class BackdropCaptureService: ObservableObject {
         mode: BackdropMode,
         fullScreen: Bool,
         probePermission: Bool,
+        crossfade: Bool,
         generation: UInt64
     ) async {
         guard !Task.isCancelled, generation == captureGeneration else { return }
@@ -140,6 +457,7 @@ final class BackdropCaptureService: ObservableObject {
                 windowFrame: windowFrame,
                 displayID: displayID,
                 newStatus: .directWallpaperFallback,
+                crossfade: crossfade,
                 generation: generation
             )
             return
@@ -165,7 +483,7 @@ final class BackdropCaptureService: ObservableObject {
         }
 
         // Mode 2: One-shot ScreenCaptureKit snapshot (macOS 14+ SCScreenshotManager — zero persistent indicator!)
-        if let snapshot = await Self.captureSnapshot(
+        if let snapshot = await screenshotSession.capture(
             displayID: displayID,
             captureRect: captureRect,
             backingScale: backingScale,
@@ -179,9 +497,8 @@ final class BackdropCaptureService: ObservableObject {
                 inCaptureRect: captureRect
             )
 
-            // Convert CGImage -> BGRA bytes + luminance OFF the main thread!
             let bitmap = await Task.detached(priority: .userInitiated) {
-                Self.rasterizeAndMeasure(image: snapshot, normalizedWellRect: normInCapture)
+                Self.extractOrRasterize(image: snapshot, normalizedWellRect: normInCapture)
             }.value
 
             guard !Task.isCancelled, generation == captureGeneration else { return }
@@ -191,7 +508,8 @@ final class BackdropCaptureService: ObservableObject {
                     texture: tex,
                     captureRect: captureRect,
                     displayID: displayID,
-                    luma: bitmap.luma
+                    luma: bitmap.luma,
+                    crossfade: crossfade
                 ))
                 return
             }
@@ -209,6 +527,7 @@ final class BackdropCaptureService: ObservableObject {
         windowFrame: CGRect,
         displayID: CGDirectDisplayID?,
         newStatus: BackdropSourceStatus,
+        crossfade: Bool,
         generation: UInt64
     ) async {
         guard !Task.isCancelled, generation == captureGeneration else { return }
@@ -233,9 +552,10 @@ final class BackdropCaptureService: ObservableObject {
 
         if cachedDirectKey == key, let cachedBitmap = cachedDirectBitmap, let cachedTex = cachedDirectTexture {
             let luma = Self.computeLuminance(
-                bytes: cachedBitmap.bytes,
+                data: cachedBitmap.data,
                 width: cachedBitmap.width,
                 height: cachedBitmap.height,
+                bytesPerRow: cachedBitmap.bytesPerRow,
                 normRect: norm
             )
             status = newStatus
@@ -243,7 +563,8 @@ final class BackdropCaptureService: ObservableObject {
                 texture: cachedTex,
                 captureRect: fullDisplayRect,
                 displayID: displayID,
-                luma: luma
+                luma: luma,
+                crossfade: crossfade
             ))
             return
         }
@@ -266,96 +587,36 @@ final class BackdropCaptureService: ObservableObject {
             texture: tex,
             captureRect: fullDisplayRect,
             displayID: displayID,
-            luma: decoded.luma
+            luma: decoded.luma,
+            crossfade: crossfade
         ))
     }
 
-    private nonisolated static func captureSnapshot(
-        displayID: CGDirectDisplayID?,
-        captureRect: CGRect,
-        backingScale: CGFloat,
-        wallpaperOnly: Bool
-    ) async -> CGImage? {
-        guard let displayID else { return nil }
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
-                return nil
-            }
-
-            let draggingLayer = Int(CGWindowLevelForKey(.draggingWindow))
-            let filter: SCContentFilter
-            if wallpaperOnly {
-                let nonWallpaperWindows = content.windows.filter { win in
-                    if win.owningApplication?.processID == ownPID { return true }
-                    return win.windowLayer >= 0
-                }
-                filter = SCContentFilter(display: scDisplay, excludingWindows: nonWallpaperWindows)
-            } else {
-                // Exclude OS Drop's own windows + macOS drag-ghost / floating overlay layers!
-                let excluded = content.windows.filter { win in
-                    if win.owningApplication?.processID == ownPID { return true }
-                    if win.windowLayer >= draggingLayer { return true }
-                    return false
-                }
-                filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
-            }
-
-            let cfg = SCStreamConfiguration()
-            cfg.sourceRect = captureRect
-
-            let rawW = captureRect.width * backingScale
-            let rawH = captureRect.height * backingScale
-            let maxSide: CGFloat = 2048
-            let downscale = max(rawW, rawH) > maxSide ? (maxSide / max(rawW, rawH)) : 1.0
-
-            cfg.width = max(32, Int(round(rawW * downscale)))
-            cfg.height = max(32, Int(round(rawH * downscale)))
-            cfg.showsCursor = false
-            cfg.scalesToFit = true
-            cfg.capturesAudio = false
-
-            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-        } catch {
-            NSLog("OSDrop: Snapshot capture failed: \(error.localizedDescription)")
-            return nil
-        }
-    }
-
-    /// Reuses a 3-slot Metal texture pool so crossfades and rapid updates never overwrite
-    /// a texture still referenced by an in-flight GPU command buffer.
+    /// Reuses an idle `MTLTexture` from the pool ONLY when it is neither currently bound on screen
+    /// (current or crossfade previous) nor in-flight on any uncompleted GPU command buffer.
     private func uploadReusableTexture(bitmap: RenderedBitmap) -> MTLTexture? {
         guard device != nil else { return nil }
         let w = bitmap.width
         let h = bitmap.height
         guard w > 0, h > 0 else { return nil }
 
-        let slot = poolCursor % 3
-        poolCursor += 1
-
-        var texture: MTLTexture?
-        if slot < texturePool.count {
-            let existing = texturePool[slot]
-            if existing.width == w && existing.height == h {
-                texture = existing
-            }
+        // Prune idle textures of stale dimensions (e.g. after transitioning between full-screen drag and cropped).
+        texturePool.removeAll { tex in
+            (tex.width != w || tex.height != h) && !(isTextureBusy?(tex) ?? false)
         }
 
-        if texture == nil {
-            guard let created = makeDedicatedTexture(bitmap: bitmap) else { return nil }
-            if slot < texturePool.count {
-                texturePool[slot] = created
-            } else {
-                texturePool.append(created)
-            }
-            return created
+        if let reusable = texturePool.first(where: { tex in
+            tex.width == w && tex.height == h && !(isTextureBusy?(tex) ?? false)
+        }) {
+            uploadBytes(bitmap: bitmap, into: reusable)
+            return reusable
         }
 
-        guard let target = texture else { return nil }
-        uploadBytes(bitmap: bitmap, into: target)
-        return target
+        guard let created = makeDedicatedTexture(bitmap: bitmap) else { return nil }
+        if texturePool.count < maxPooledTextures {
+            texturePool.append(created)
+        }
+        return created
     }
 
     private func makeDedicatedTexture(bitmap: RenderedBitmap) -> MTLTexture? {
@@ -373,20 +634,48 @@ final class BackdropCaptureService: ObservableObject {
     }
 
     private func uploadBytes(bitmap: RenderedBitmap, into target: MTLTexture) {
-        let bytesPerRow = bitmap.width * 4
-        bitmap.bytes.withUnsafeBytes { ptr in
+        bitmap.data.withUnsafeBytes { ptr in
             if let base = ptr.baseAddress {
                 target.replace(
                     region: MTLRegionMake2D(0, 0, bitmap.width, bitmap.height),
                     mipmapLevel: 0,
                     withBytes: base,
-                    bytesPerRow: bytesPerRow
+                    bytesPerRow: bitmap.bytesPerRow
                 )
             }
         }
     }
 
     // MARK: - Off-Main-Thread Image Processing
+
+    /// Fast path for sRGB premultiplied/opaque 32-bit BGRA8 images; falls back to sRGB CoreGraphics
+    /// conversion whenever color space (e.g. Display P3) or alpha semantics differ.
+    private nonisolated static func extractOrRasterize(image: CGImage, normalizedWellRect: SIMD4<Float>) -> RenderedBitmap? {
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0 else { return nil }
+
+        let byteOrder = image.bitmapInfo.intersection(.byteOrderMask)
+        let alpha = image.alphaInfo
+        let isSRGB = (image.colorSpace == nil || image.colorSpace?.name == CGColorSpace.sRGB)
+        let isCompatibleBGRA = isSRGB
+            && image.bitsPerPixel == 32
+            && image.bitsPerComponent == 8
+            && byteOrder == .byteOrder32Little
+            && (alpha == .premultipliedFirst || alpha == .noneSkipFirst)
+
+        if isCompatibleBGRA,
+           let cfData = image.dataProvider?.data {
+            let bpr = image.bytesPerRow
+            let data = cfData as Data
+            if bpr >= w * 4 && data.count >= bpr * h {
+                let luma = computeLuminance(data: data, width: w, height: h, bytesPerRow: bpr, normRect: normalizedWellRect)
+                return RenderedBitmap(data: data, width: w, height: h, bytesPerRow: bpr, luma: luma)
+            }
+        }
+
+        return rasterizeAndMeasure(image: image, normalizedWellRect: normalizedWellRect)
+    }
 
     private nonisolated static func rasterizeAndMeasure(image: CGImage, normalizedWellRect: SIMD4<Float>) -> RenderedBitmap? {
         let w = image.width
@@ -395,7 +684,7 @@ final class BackdropCaptureService: ObservableObject {
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
 
         let bytesPerRow = w * 4
-        var rawData = [UInt8](repeating: 0, count: bytesPerRow * h)
+        var rawData = Data(count: bytesPerRow * h)
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
         let ok: Bool = rawData.withUnsafeMutableBytes { ptr in
@@ -414,8 +703,8 @@ final class BackdropCaptureService: ObservableObject {
         }
         guard ok else { return nil }
 
-        let luma = computeLuminance(bytes: rawData, width: w, height: h, normRect: normalizedWellRect)
-        return RenderedBitmap(bytes: rawData, width: w, height: h, luma: luma)
+        let luma = computeLuminance(data: rawData, width: w, height: h, bytesPerRow: bytesPerRow, normRect: normalizedWellRect)
+        return RenderedBitmap(data: rawData, width: w, height: h, bytesPerRow: bytesPerRow, luma: luma)
     }
 
     private nonisolated static func decodeDirectWallpaper(
@@ -432,7 +721,7 @@ final class BackdropCaptureService: ObservableObject {
         let targetW = min(Int(round(screenSize.width * scale)), 1920)
         let targetH = max(64, Int(round(Double(targetW) * Double(screenSize.height / max(1, screenSize.width)))))
         let bytesPerRow = targetW * 4
-        var rawData = [UInt8](repeating: 0, count: bytesPerRow * targetH)
+        var rawData = Data(count: bytesPerRow * targetH)
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
@@ -464,37 +753,46 @@ final class BackdropCaptureService: ObservableObject {
         }
         guard ok else { return nil }
 
-        let luma = computeLuminance(bytes: rawData, width: targetW, height: targetH, normRect: normRect)
-        return RenderedBitmap(bytes: rawData, width: targetW, height: targetH, luma: luma)
+        let luma = computeLuminance(data: rawData, width: targetW, height: targetH, bytesPerRow: bytesPerRow, normRect: normRect)
+        return RenderedBitmap(data: rawData, width: targetW, height: targetH, bytesPerRow: bytesPerRow, luma: luma)
     }
 
     /// Samples a 10x10 grid directly from BGRA8 bytes in < 5 microseconds (zero CGImage crop allocation).
-    private nonisolated static func computeLuminance(bytes: [UInt8], width: Int, height: Int, normRect: SIMD4<Float>) -> Float {
+    private nonisolated static func computeLuminance(
+        data: Data,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        normRect: SIMD4<Float>
+    ) -> Float {
         guard width > 0, height > 0 else { return 0.3 }
         let x0 = max(0, min(width - 1, Int(Float(width) * normRect.x)))
         let y0 = max(0, min(height - 1, Int(Float(height) * normRect.y)))
         let x1 = max(x0 + 1, min(width, Int(Float(width) * (normRect.x + normRect.z))))
         let y1 = max(y0 + 1, min(height, Int(Float(height) * (normRect.y + normRect.w))))
 
-        let samples = 10
-        var sum: Float = 0
-        var count = 0
-        for sy in 0..<samples {
-            let py = y0 + ((y1 - y0) * sy) / samples
-            let rowOff = py * width * 4
-            for sx in 0..<samples {
-                let px = x0 + ((x1 - x0) * sx) / samples
-                let idx = rowOff + px * 4
-                guard idx + 2 < bytes.count else { continue }
-                // BGRA8 byte order
-                let b = Float(bytes[idx]) / 255.0
-                let g = Float(bytes[idx + 1]) / 255.0
-                let r = Float(bytes[idx + 2]) / 255.0
-                sum += 0.299 * r + 0.587 * g + 0.114 * b
-                count += 1
+        return data.withUnsafeBytes { rawBuf -> Float in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            let samples = 10
+            var sum: Float = 0
+            var count = 0
+            for sy in 0..<samples {
+                let py = y0 + ((y1 - y0) * sy) / samples
+                let rowOff = py * bytesPerRow
+                for sx in 0..<samples {
+                    let px = x0 + ((x1 - x0) * sx) / samples
+                    let idx = rowOff + px * 4
+                    guard idx + 2 < bytes.count else { continue }
+                    // BGRA8 byte order
+                    let b = Float(bytes[idx]) / 255.0
+                    let g = Float(bytes[idx + 1]) / 255.0
+                    let r = Float(bytes[idx + 2]) / 255.0
+                    sum += 0.299 * r + 0.587 * g + 0.114 * b
+                    count += 1
+                }
             }
+            return count > 0 ? sum / Float(count) : 0.3
         }
-        return count > 0 ? sum / Float(count) : 0.3
     }
 }
 
