@@ -1,6 +1,15 @@
 #!/usr/bin/env swift
+// Generates a multi-representation Retina TIFF background for the OS Drop macOS DMG:
+//   - Directory 0:  660 x 400 at  72 DPI (sRGB)
+//   - Directory 1: 1320 x 800 at 144 DPI (sRGB)
+//
+// Matches the 660 x 428 Finder DMG window (400pt content + 28pt title bar) with icons at
+// (180, 182) and (480, 182) in top-left Finder coordinates. The mid-tone silver-slate band
+// behind Finder's icon labels (y ≈ 248–272) keeps both Light Mode (black) and Dark Mode
+// (white) Finder labels legible.
 import AppKit
 import CoreGraphics
+import CoreText
 import Foundation
 
 guard CommandLine.arguments.count >= 2 else {
@@ -10,146 +19,256 @@ guard CommandLine.arguments.count >= 2 else {
 
 let outputPath = CommandLine.arguments[1]
 let widthPt: CGFloat = 660
-let heightPt: CGFloat = 428
+let heightPt: CGFloat = 400
+let appCenterX: CGFloat = 180
+let applicationsCenterX: CGFloat = 480
+let iconCenterYFromTop: CGFloat = 182
 
-func renderBitmap(scale: Int) -> NSBitmapImageRep {
+func srgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> CGColor {
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    return CGColor(colorSpace: cs, components: [r, g, b, a])!
+}
+
+func runTool(_ path: String, _ args: [String]) {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: path)
+    proc.arguments = args
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    do {
+        try proc.run()
+        proc.waitUntilExit()
+        if proc.terminationStatus != 0 {
+            fputs("error: \(path) exited with status \(proc.terminationStatus)\n", stderr)
+            exit(1)
+        }
+    } catch {
+        fputs("error: failed to run \(path): \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
+
+/// Deterministic lightweight PRNG (SplitMix64) so fine anti-banding grain is reproducible across builds.
+struct DeterministicNoise {
+    private var state: UInt64 = 0x51A0_D209_9F17_C3B1
+
+    mutating func nextByte() -> UInt8 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        z = z ^ (z >> 31)
+        return UInt8(truncatingIfNeeded: z >> 56)
+    }
+}
+
+func renderPNG(scale: Int, to url: URL) {
     let pxW = Int(widthPt) * scale
     let pxH = Int(heightPt) * scale
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
 
-    guard let rep = NSBitmapImageRep(
-        bitmapDataPlanes: nil,
-        pixelsWide: pxW,
-        pixelsHigh: pxH,
-        bitsPerSample: 8,
-        samplesPerPixel: 4,
-        hasAlpha: true,
-        isPlanar: false,
-        colorSpaceName: .deviceRGB,
-        bytesPerRow: 0,
-        bitsPerPixel: 0
-    ) else {
-        fatalError("Failed to create bitmap image rep")
-    }
-    rep.size = NSSize(width: widthPt, height: heightPt)
+    // Opaque 8-bit sRGB bitmap (matches Finder's native DMG TIFF expectations)
+    let bytesPerRow = pxW * 4
+    var pixels = [UInt8](repeating: 0, count: bytesPerRow * pxH)
+    let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue
 
-    guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
-        fatalError("Failed to create NSGraphicsContext")
+    guard let cg = pixels.withUnsafeMutableBytes({ ptr -> CGContext? in
+        CGContext(
+            data: ptr.baseAddress,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: bitmapInfo
+        )
+    }) else {
+        fatalError("Failed to allocate CGContext")
     }
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = ctx
-    let cg = ctx.cgContext
-    cg.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+
     cg.setAllowsAntialiasing(true)
     cg.setShouldAntialias(true)
+    cg.setAllowsFontSmoothing(true)
+    cg.setShouldSmoothFonts(true)
+    cg.setAllowsFontSubpixelPositioning(true)
+    cg.setShouldSubpixelPositionFonts(true)
 
-    let cs = CGColorSpaceCreateDeviceRGB()
+    // Draw in top-left logical point coordinates (0..660, 0..400), matching Finder & SVG!
+    cg.saveGState()
+    cg.translateBy(x: 0, y: CGFloat(pxH))
+    cg.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
 
-    // Deep graphite-obsidian radial background matching Mercury Well
-    let bgColors = [
-        CGColor(colorSpace: cs, components: [0.115, 0.122, 0.138, 1.0])!,
-        CGColor(colorSpace: cs, components: [0.068, 0.072, 0.084, 1.0])!,
-        CGColor(colorSpace: cs, components: [0.045, 0.047, 0.056, 1.0])!
-    ] as CFArray
-    if let bgGrad = CGGradient(colorsSpace: cs, colors: bgColors, locations: [0.0, 0.55, 1.0]) {
-        cg.drawRadialGradient(
-            bgGrad,
-            startCenter: CGPoint(x: widthPt * 0.5, y: heightPt * 0.62),
-            startRadius: 10,
-            endCenter: CGPoint(x: widthPt * 0.5, y: heightPt * 0.5),
-            endRadius: widthPt * 0.72,
+    // 1. Vertical liquid-mercury dusk sky (C1-smooth stops, no Mach bands):
+    //    - Deep obsidian graphite at top (behind icons)
+    //    - Balanced mid-tone silver-slate behind Finder icon labels (y ≈ 248–272) for both Light & Dark Mode
+    //    - Luminous cool silver glow along the bottom floor (y ≈ 340–400)
+    let skyColors: [CGColor] = [
+        srgb(0.082, 0.090, 0.112), // t = 0.00  deep obsidian top
+        srgb(0.145, 0.160, 0.196), // t = 0.22  graphite slate
+        srgb(0.280, 0.306, 0.362), // t = 0.44  liquid steel
+        srgb(0.475, 0.508, 0.570), // t = 0.64  mid-tone silver-slate (behind Finder labels)
+        srgb(0.650, 0.686, 0.746), // t = 0.82  brushed mercury silver
+        srgb(0.790, 0.824, 0.874), // t = 1.00  luminous pearl floor
+    ]
+    let skyLocations: [CGFloat] = [0.0, 0.22, 0.44, 0.64, 0.82, 1.0]
+    if let skyGrad = CGGradient(colorsSpace: cs, colors: skyColors as CFArray, locations: skyLocations) {
+        cg.drawLinearGradient(
+            skyGrad,
+            start: CGPoint(x: 0, y: 0),
+            end: CGPoint(x: 0, y: heightPt),
             options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
         )
     }
 
-    // Subtle concentric mercury halo behind the app icon slot (left: x=180, Finder y=182 -> CG y=heightPt-182=246)
-    let leftCenter = CGPoint(x: 180, y: heightPt - 182)
-    let rightCenter = CGPoint(x: 480, y: heightPt - 182)
-
-    let haloColors = [
-        CGColor(colorSpace: cs, components: [0.76, 0.84, 0.96, 0.14])!,
-        CGColor(colorSpace: cs, components: [0.65, 0.72, 0.85, 0.04])!,
-        CGColor(colorSpace: cs, components: [0.55, 0.60, 0.72, 0.0])!
-    ] as CFArray
-    if let halo = CGGradient(colorsSpace: cs, colors: haloColors, locations: [0.0, 0.55, 1.0]) {
+    // 2. Smooth eased elliptical corner vignette (no hard transition ring)
+    cg.saveGState()
+    cg.translateBy(x: 330, y: 230)
+    cg.scaleBy(x: 490, y: 315)
+    let vignetteColors: [CGColor] = [
+        srgb(0.075, 0.082, 0.104, 0.00),
+        srgb(0.075, 0.082, 0.104, 0.06),
+        srgb(0.075, 0.082, 0.104, 0.22),
+        srgb(0.075, 0.082, 0.104, 0.48),
+    ]
+    if let vignetteGrad = CGGradient(colorsSpace: cs, colors: vignetteColors as CFArray, locations: [0.42, 0.64, 0.83, 1.0]) {
         cg.drawRadialGradient(
-            halo,
-            startCenter: leftCenter,
-            startRadius: 34,
-            endCenter: leftCenter,
-            endRadius: 118,
-            options: []
+            vignetteGrad,
+            startCenter: .zero,
+            startRadius: 0,
+            endCenter: .zero,
+            endRadius: 1,
+            options: [.drawsAfterEndLocation]
         )
     }
-
-    // Subtle dashed glass drop-target circle around Applications slot
-    cg.saveGState()
-    let targetRect = CGRect(x: rightCenter.x - 66, y: rightCenter.y - 66, width: 132, height: 132)
-    cg.setStrokeColor(CGColor(colorSpace: cs, components: [1.0, 1.0, 1.0, 0.10])!)
-    cg.setLineWidth(1.25)
-    cg.setLineDash(phase: 0, lengths: [5, 5])
-    cg.strokeEllipse(in: targetRect)
     cg.restoreGState()
 
-    // Sleek silver mercury drag arrow between (276, 246) and (384, 246)
-    let arrowY = heightPt - 182
-    let startX: CGFloat = 282
-    let endX: CGFloat = 376
+    // 3. Minimal fading hairline arrow between OS Drop icon and Applications folder (exact icon centerline y = 182)
+    let arrowY = iconCenterYFromTop
+    let x0 = appCenterX + 86 // 266
+    let x1 = applicationsCenterX - 89 // 391
 
     cg.saveGState()
     let shaftPath = CGMutablePath()
-    shaftPath.move(to: CGPoint(x: startX, y: arrowY))
-    shaftPath.addLine(to: CGPoint(x: endX, y: arrowY))
-    cg.addPath(shaftPath)
-    cg.setStrokeColor(CGColor(colorSpace: cs, components: [0.88, 0.91, 0.97, 0.42])!)
-    cg.setLineWidth(2.0)
-    cg.setLineCap(.round)
-    cg.strokePath()
+    shaftPath.move(to: CGPoint(x: x0, y: arrowY))
+    shaftPath.addLine(to: CGPoint(x: x1, y: arrowY))
+    let strokedShaft = shaftPath.copy(strokingWithWidth: 1.6, lineCap: .round, lineJoin: .round, miterLimit: 4)
+    cg.addPath(strokedShaft)
+    cg.clip()
+    let arrowColors: [CGColor] = [
+        srgb(1.0, 1.0, 1.0, 0.0),
+        srgb(1.0, 1.0, 1.0, 0.84),
+    ]
+    if let arrowGrad = CGGradient(colorsSpace: cs, colors: arrowColors as CFArray, locations: [0.0, 1.0]) {
+        cg.drawLinearGradient(
+            arrowGrad,
+            start: CGPoint(x: x0, y: arrowY),
+            end: CGPoint(x: x1, y: arrowY),
+            options: []
+        )
+    }
+    cg.restoreGState()
 
+    cg.saveGState()
     let headPath = CGMutablePath()
-    headPath.move(to: CGPoint(x: endX - 11, y: arrowY + 9))
-    headPath.addLine(to: CGPoint(x: endX, y: arrowY))
-    headPath.addLine(to: CGPoint(x: endX - 11, y: arrowY - 9))
+    headPath.move(to: CGPoint(x: x1 - 7.0, y: arrowY - 6.5))
+    headPath.addLine(to: CGPoint(x: x1, y: arrowY))
+    headPath.addLine(to: CGPoint(x: x1 - 7.0, y: arrowY + 6.5))
     cg.addPath(headPath)
-    cg.setStrokeColor(CGColor(colorSpace: cs, components: [0.92, 0.95, 1.0, 0.62])!)
-    cg.setLineWidth(2.2)
+    cg.setStrokeColor(srgb(1.0, 1.0, 1.0, 0.84))
+    cg.setLineWidth(1.6)
     cg.setLineCap(.round)
     cg.setLineJoin(.round)
     cg.strokePath()
     cg.restoreGState()
 
-    // Subtle top title & bottom instruction caption
-    let titleAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 15, weight: .semibold),
-        .foregroundColor: NSColor(calibratedWhite: 0.94, alpha: 0.88)
-    ]
-    let title = NSAttributedString(string: "OS Drop", attributes: titleAttrs)
-    let titleSize = title.size()
-    title.draw(at: NSPoint(x: (widthPt - titleSize.width) / 2, y: heightPt - 54))
+    // 4. Floor instruction caption rendered directly via CoreText (zero AppKit double-scaling!)
+    //    In unflipped CG coordinates: baseline y = heightPt - 372 = 28pt from bottom edge.
+    cg.restoreGState()
 
-    let subAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 12, weight: .regular),
-        .foregroundColor: NSColor(calibratedWhite: 0.78, alpha: 0.56)
-    ]
-    let subtitle = NSAttributedString(string: "Drag OS Drop into Applications to install", attributes: subAttrs)
-    let subSize = subtitle.size()
-    subtitle.draw(at: NSPoint(x: (widthPt - subSize.width) / 2, y: 42))
+    cg.saveGState()
+    cg.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+    let captionFont = CTFontCreateUIFontForLanguage(.system, 13.0, nil)
+        ?? CTFontCreateWithName("HelveticaNeue-Medium" as CFString, 13.0, nil)
+    let mediumDescriptor = CTFontDescriptorCreateWithAttributes([
+        kCTFontTraitsAttribute: [kCTFontWeightTrait: NSFont.Weight.medium.rawValue]
+    ] as CFDictionary)
+    let styledFont = CTFontCreateCopyWithAttributes(captionFont, 13.0, nil, mediumDescriptor)
 
-    NSGraphicsContext.restoreGraphicsState()
-    return rep
+    let captionAttrs: [NSAttributedString.Key: Any] = [
+        .font: styledFont,
+        .foregroundColor: srgb(0.115, 0.130, 0.168, 0.92),
+        .kern: 0.1,
+    ]
+    let attrString = NSAttributedString(string: "Drag OS Drop into Applications", attributes: captionAttrs)
+    let line = CTLineCreateWithAttributedString(attrString)
+    let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+    cg.textMatrix = .identity
+    cg.textPosition = CGPoint(x: (widthPt - lineWidth) / 2.0, y: heightPt - 372.0)
+    CTLineDraw(line, cg)
+    cg.restoreGState()
+
+    // 5. Subtle monochrome anti-banding grain directly in the pixel buffer (±2.5 / 255)
+    var noise = DeterministicNoise()
+    for idx in stride(from: 0, to: pixels.count, by: 4) {
+        let delta = Int(noise.nextByte() % 7) - 3
+        pixels[idx] = UInt8(clamping: Int(pixels[idx]) + delta)
+        pixels[idx + 1] = UInt8(clamping: Int(pixels[idx + 1]) + delta)
+        pixels[idx + 2] = UInt8(clamping: Int(pixels[idx + 2]) + delta)
+        pixels[idx + 3] = 255
+    }
+
+    guard let outCG = pixels.withUnsafeMutableBytes({ ptr -> CGImage? in
+        guard let ctx = CGContext(
+            data: ptr.baseAddress,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+        return ctx.makeImage()
+    }) else {
+        fatalError("Failed to create CGImage")
+    }
+
+    let rep = NSBitmapImageRep(cgImage: outCG)
+    guard let pngData = rep.representation(using: .png, properties: [:]) else {
+        fatalError("Failed to encode PNG")
+    }
+    do {
+        try pngData.write(to: url)
+    } catch {
+        fputs("error: failed to write \(url.path): \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
 }
 
-let rep1x = renderBitmap(scale: 1)
-let rep2x = renderBitmap(scale: 2)
+let tempDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent("osdrop-dmg-bg-\(UUID().uuidString)", isDirectory: true)
+try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: tempDir) }
 
-let image = NSImage(size: NSSize(width: widthPt, height: heightPt))
-image.addRepresentation(rep1x)
-image.addRepresentation(rep2x)
+let png1x = tempDir.appendingPathComponent("1x.png")
+let png2x = tempDir.appendingPathComponent("2x.png")
+let tiff1x = tempDir.appendingPathComponent("1x.tiff")
+let tiff2x = tempDir.appendingPathComponent("2x.tiff")
+let combined = tempDir.appendingPathComponent("combined.tiff")
 
-guard let tiffData = image.tiffRepresentation(using: .lzw, factor: 0) else {
-    fputs("Failed to encode multi-representation TIFF\n", stderr)
-    exit(1)
-}
+renderPNG(scale: 1, to: png1x)
+renderPNG(scale: 2, to: png2x)
+
+// Convert PNG -> TIFF via sips and explicitly stamp 72 DPI (1x) and 144 DPI (2x),
+// then combine with Directory 0 = 1x and Directory 1 = 2x + LZW compression so macOS
+// Finder renders 1:1 on non-Retina and crisp 2x on Retina displays.
+runTool("/usr/bin/sips", ["-s", "format", "tiff", png1x.path, "--out", tiff1x.path])
+runTool("/usr/bin/sips", ["-s", "dpiWidth", "72", "-s", "dpiHeight", "72", tiff1x.path])
+
+runTool("/usr/bin/sips", ["-s", "format", "tiff", png2x.path, "--out", tiff2x.path])
+runTool("/usr/bin/sips", ["-s", "dpiWidth", "144", "-s", "dpiHeight", "144", tiff2x.path])
+
+runTool("/usr/bin/tiffutil", ["-cat", tiff1x.path, tiff2x.path, "-out", combined.path])
 
 let outputURL = URL(fileURLWithPath: outputPath)
 try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-try tiffData.write(to: outputURL)
+runTool("/usr/bin/tiffutil", ["-lzw", combined.path, "-out", outputURL.path])

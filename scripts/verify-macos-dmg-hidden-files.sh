@@ -57,3 +57,13 @@ if [[ "$REQUIRE_STYLED_DMG" == "1" && ! -s "$MOUNT_POINT/.DS_Store" ]]; then
   echo "Expected non-empty Finder layout in $MOUNT_POINT/.DS_Store" >&2
   exit 1
 fi
+
+TIFF_INFO="$(tiffutil -info "$MOUNT_POINT/.background/dmg-background.tiff")"
+if ! grep -Fq "Image Width: 660 Image Length: 400" <<<"$TIFF_INFO" \
+  || ! grep -Fq "Resolution: 72, 72" <<<"$TIFF_INFO" \
+  || ! grep -Fq "Image Width: 1320 Image Length: 800" <<<"$TIFF_INFO" \
+  || ! grep -Fq "Resolution: 144, 144" <<<"$TIFF_INFO"; then
+  echo "Expected 660x400@72dpi + 1320x800@144dpi Retina TIFF in $MOUNT_POINT/.background/dmg-background.tiff" >&2
+  echo "$TIFF_INFO" >&2
+  exit 1
+fi
