@@ -72,8 +72,8 @@ jobs:
             echo "::error::Releases must be dispatched from refs/heads/main; received '$RELEASE_REF'."
             exit 1
           fi
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tag '$RELEASE_TAG' does not match expected format (v1.2.3)."
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Tag '$RELEASE_TAG' does not match expected canonical SemVer format (v1.2.3)."
             exit 1
           fi
 
@@ -139,10 +139,11 @@ jobs:
               -f tag_name="$RELEASE_TAG" \
               --jq '.body' 2>/dev/null || echo "Release $RELEASE_TAG")"
           fi
+          DELIM="EOF_$(openssl rand -hex 12)"
           {
-            echo "body<<EOF"
+            echo "body<<${DELIM}"
             echo "$BODY"
-            echo "EOF"
+            echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Ensure draft GitHub Release
@@ -206,6 +207,10 @@ jobs:
           KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
           CERT_PATH="$RUNNER_TEMP/signing-cert.p12"
 
+          # Export KEYCHAIN_PATH before creation and always remove temporary P12 on exit.
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          trap 'rm -f "$CERT_PATH"' EXIT
+
           printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
 
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
@@ -227,7 +232,6 @@ jobs:
           done < <(security list-keychains -d user)
           security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
 
-          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
           rm -f "$CERT_PATH"
 
           security find-identity -v -p codesigning "$KEYCHAIN_PATH"
@@ -276,7 +280,7 @@ jobs:
           mkdir -p release-artifacts
           DMG_PATH="release-artifacts/OSDrop_${VERSION}_universal.dmg"
 
-          bash scripts/package-dmg.sh \
+          REQUIRE_STYLED_DMG=1 bash scripts/package-dmg.sh \
             --app "build/OS Drop.app" \
             --output "$DMG_PATH" \
             --sign-identity "$SIGN_IDENTITY"
@@ -330,11 +334,14 @@ jobs:
             --clobber \
             --repo "$REPOSITORY"
 
-      - name: Upload DMG artifact for verification
+      - name: Upload release artifacts for verification
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-macos-dmg
-          path: release-artifacts/OSDrop_*_universal.dmg
+          name: release-macos-artifacts
+          path: |
+            release-artifacts/OSDrop_*_universal.dmg
+            release-artifacts/OSDrop_*_universal.app.tar.gz
+            release-artifacts/latest.json
           if-no-files-found: error
 
       - name: Clean up ephemeral signing keychain
@@ -348,6 +355,8 @@ jobs:
   verify-dmg:
     needs: [ci-gate, build-macos]
     runs-on: macos-15
+    env:
+      RELEASE_TAG: ${{ needs.ci-gate.outputs.tag }}
     steps:
       - name: Checkout release commit
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -355,54 +364,123 @@ jobs:
           ref: ${{ needs.ci-gate.outputs.release_sha }}
           persist-credentials: false
 
-      - name: Download DMG artifact
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-macos-dmg
+          name: release-macos-artifacts
 
-      - name: Verify notarized DMG and universal app signature
+      - name: Verify notarized DMG, updater tarball, and latest.json round-trip
         run: |
           set -euo pipefail
-          DMG_FILE="$(find . -maxdepth 1 -type f -name 'OSDrop_*_universal.dmg' -print | head -1)"
-          if [[ -z "$DMG_FILE" ]]; then
-            echo "::error::Downloaded DMG not found"
-            exit 1
-          fi
+          VERSION="${RELEASE_TAG#v}"
+          DMG_FILE="OSDrop_${VERSION}_universal.dmg"
+          ARCHIVE_FILE="OSDrop_${VERSION}_universal.app.tar.gz"
+          MANIFEST_FILE="latest.json"
 
-          xcrun stapler validate "$DMG_FILE"
-          bash scripts/verify-macos-dmg-hidden-files.sh "$DMG_FILE"
-
-          MOUNT_POINT="$(mktemp -d)"
-          cleanup() {
-            hdiutil detach "$MOUNT_POINT" -quiet || true
-            rm -rf "$MOUNT_POINT"
-          }
-          trap cleanup EXIT
-
-          hdiutil attach "$DMG_FILE" -readonly -nobrowse -mountpoint "$MOUNT_POINT" >/dev/null
-          APP="$MOUNT_POINT/OS Drop.app"
-          if [[ ! -d "$APP" ]]; then
-            echo "::error::OS Drop.app missing from DMG"
-            exit 1
-          fi
-
-          codesign --verify --deep --strict --verbose=2 "$APP"
-          codesign -dvv "$APP"
-          codesign -dv --verbose=4 "$APP" 2>&1 | grep -Eq 'flags=.*runtime'
-          xcrun stapler validate "$APP"
-
-          ARCHS="$(lipo -archs "$APP/Contents/MacOS/OSDrop")"
-          echo "Verified universal architectures: $ARCHS"
-          for arch in arm64 x86_64; do
-            if [[ " $ARCHS " != *" $arch "* ]]; then
-              echo "::error::Expected architecture '$arch' in universal binary, got '$ARCHS'"
+          for f in "$DMG_FILE" "$ARCHIVE_FILE" "$MANIFEST_FILE"; do
+            if [[ ! -f "$f" ]]; then
+              echo "::error::Expected release artifact not found: $f"
               exit 1
             fi
           done
 
+          xcrun stapler validate "$DMG_FILE"
+          REQUIRE_STYLED_DMG=1 bash scripts/verify-macos-dmg-hidden-files.sh "$DMG_FILE"
+
+          MOUNT_POINT="$(mktemp -d)"
+          EXTRACT_DIR="$(mktemp -d)"
+          MOUNT_DEV=""
+          cleanup() {
+            local detached=1
+            if [[ -n "$MOUNT_DEV" ]] || mount | grep -Fq " on $MOUNT_POINT "; then
+              if ! hdiutil detach "${MOUNT_DEV:-$MOUNT_POINT}" -quiet 2>/dev/null; then
+                sleep 1
+                hdiutil detach "${MOUNT_DEV:-$MOUNT_POINT}" -force -quiet 2>/dev/null || detached=0
+              fi
+            fi
+            [[ "$detached" == "1" ]] && rm -rf "$MOUNT_POINT"
+            rm -rf "$EXTRACT_DIR"
+          }
+          trap cleanup EXIT
+
+          verify_app_bundle() {
+            local app="$1"
+            local label="$2"
+            if [[ ! -d "$app" ]]; then
+              echo "::error::OS Drop.app missing in $label"
+              exit 1
+            fi
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign -dvv "$app"
+            codesign -dv --verbose=4 "$app" 2>&1 | grep -Eq 'flags=.*runtime'
+            xcrun stapler validate "$app"
+
+            local bundle_id bundle_ver
+            bundle_id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Contents/Info.plist")"
+            bundle_ver="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")"
+            if [[ "$bundle_id" != "com.aarondfrancis.osdrop" ]]; then
+              echo "::error::Unexpected bundle ID '$bundle_id' in $label"
+              exit 1
+            fi
+            if [[ "$bundle_ver" != "$VERSION" ]]; then
+              echo "::error::Unexpected bundle version '$bundle_ver' (expected '$VERSION') in $label"
+              exit 1
+            fi
+            if [[ ! -f "$app/Contents/Resources/MercuryWell.metal" ]]; then
+              echo "::error::Fallback MercuryWell.metal shader missing from Resources in $label"
+              exit 1
+            fi
+
+            local archs
+            archs="$(lipo -archs "$app/Contents/MacOS/OSDrop")"
+            echo "Verified universal architectures ($label): $archs"
+            for arch in arm64 x86_64; do
+              if [[ " $archs " != *" $arch "* ]]; then
+                echo "::error::Expected architecture '$arch' in $label, got '$archs'"
+                exit 1
+              fi
+            done
+          }
+
+          # 1. Verify DMG contents
+          ATTACH_OUT="$(hdiutil attach "$DMG_FILE" -readonly -nobrowse -mountpoint "$MOUNT_POINT")"
+          MOUNT_DEV="$(echo "$ATTACH_OUT" | awk '$1 ~ /^\/dev\/disk/ {print $1; exit}')"
+          verify_app_bundle "$MOUNT_POINT/OS Drop.app" "DMG"
+
+          # 2. Verify latest.json manifest matches updater tarball digest & metadata
+          ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_FILE" | awk '{print $1}')"
+          node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const expectedVer = process.argv[2];
+            const expectedSha = process.argv[3];
+            const expectedArchive = process.argv[4];
+            if (m.version !== expectedVer) throw new Error(`manifest version ${m.version} != ${expectedVer}`);
+            if (m.sha256 !== expectedSha) throw new Error(`manifest sha256 ${m.sha256} != ${expectedSha}`);
+            if (!m.url.endsWith("/" + expectedArchive)) throw new Error(`manifest url mismatch: ${m.url}`);
+            console.log("Verified latest.json version and SHA-256 match updater archive.");
+          ' "$MANIFEST_FILE" "$VERSION" "$ACTUAL_SHA" "$ARCHIVE_FILE"
+
+          # 3. Round-trip extract updater archive and verify single top-level app bundle
+          tar -xzf "$ARCHIVE_FILE" -C "$EXTRACT_DIR"
+          APP_COUNT="$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 -type d -name '*.app' | wc -l | tr -d ' ')"
+          if [[ "$APP_COUNT" != "1" ]]; then
+            echo "::error::Expected exactly 1 top-level .app in updater archive, found $APP_COUNT"
+            exit 1
+          fi
+          verify_app_bundle "$EXTRACT_DIR/OS Drop.app" "updater archive"
+
   publish-release:
     needs: [ci-gate, build-macos, verify-dmg]
     runs-on: ubuntu-24.04
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     env:
@@ -416,6 +494,11 @@ jobs:
         with:
           ref: ${{ needs.ci-gate.outputs.release_sha }}
           persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
 
       - name: Verify required release assets and publish
         run: |
@@ -435,8 +518,25 @@ jobs:
             fi
           done
 
+          CURRENT_LATEST="$(gh api "repos/$REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+          MARK_LATEST="true"
+          if [[ -n "$CURRENT_LATEST" && "$CURRENT_LATEST" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            CUR_VER="${CURRENT_LATEST#v}"
+            IS_NEWER="$(node -e '
+              const parse = (v) => v.split(".").map(Number);
+              const [a1, a2, a3] = parse(process.argv[1]);
+              const [b1, b2, b3] = parse(process.argv[2]);
+              const cmp = (a1 - b1) || (a2 - b2) || (a3 - b3);
+              process.stdout.write(cmp >= 0 ? "true" : "false");
+            ' "$VERSION" "$CUR_VER")"
+            if [[ "$IS_NEWER" != "true" ]]; then
+              MARK_LATEST="false"
+              echo "Current latest release is $CURRENT_LATEST (>= $RELEASE_TAG); publishing without moving latest pointer."
+            fi
+          fi
+
           gh release edit "$RELEASE_TAG" \
             --repo "$REPOSITORY" \
             --draft=false \
-            --latest
-          echo "Published OS Drop $RELEASE_TAG"
+            --latest="$MARK_LATEST"
+          echo "Published OS Drop $RELEASE_TAG (latest=$MARK_LATEST)"

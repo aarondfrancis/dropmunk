@@ -3,7 +3,7 @@ set -euo pipefail
 
 : "${RELEASE_TAG:?RELEASE_TAG is required}"
 : "${REPOSITORY:?REPOSITORY is required}"
-[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+[[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
 [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || exit 1
 
 mode="${1:-}"

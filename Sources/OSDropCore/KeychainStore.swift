@@ -1,24 +1,32 @@
 import Foundation
 import Security
 
-public protocol SecretStore {
+public protocol SecretStore: Sendable {
     func saveSecret(_ secret: String, account: String) throws
     func readSecret(account: String) throws -> String?
     func deleteSecret(account: String) throws
 }
 
-public enum KeychainError: LocalizedError {
+public enum KeychainError: LocalizedError, Equatable, Sendable {
     case unexpectedStatus(OSStatus)
 
     public var errorDescription: String? {
         switch self {
         case .unexpectedStatus(let status):
+            if let message = SecCopyErrorMessageString(status, nil) as String? {
+                return "Keychain error (\(status)): \(message)"
+            }
             return "Keychain error (\(status))"
         }
     }
 }
 
-public final class KeychainSecretStore: SecretStore {
+/// Stores OS Drop secrets in the macOS login keychain (`kSecClassGenericPassword`).
+///
+/// Note: Legacy file-based login keychain items do not use `kSecAttrAccessible` (which Apple
+/// restricts to Data Protection / iCloud keychain queries); access control is governed by the
+/// signed app's designated requirement and macOS login keychain lock state.
+public final class KeychainSecretStore: SecretStore, @unchecked Sendable {
     private let service: String
 
     public init(service: String = "com.aarondfrancis.osdrop") {
@@ -34,15 +42,13 @@ public final class KeychainSecretStore: SecretStore {
         ]
 
         let attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+            kSecValueData as String: data
         ]
 
         let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
             var addQuery = query
             addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
             let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
             guard addStatus == errSecSuccess else {
                 throw KeychainError.unexpectedStatus(addStatus)
@@ -85,20 +91,27 @@ public final class KeychainSecretStore: SecretStore {
     }
 }
 
-public final class InMemorySecretStore: SecretStore {
+public final class InMemorySecretStore: SecretStore, @unchecked Sendable {
+    private let lock = NSLock()
     private var storage: [String: String] = [:]
 
     public init() {}
 
     public func saveSecret(_ secret: String, account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         storage[account] = secret
     }
 
     public func readSecret(account: String) throws -> String? {
-        storage[account]
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[account]
     }
 
     public func deleteSecret(account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         storage.removeValue(forKey: account)
     }
 }

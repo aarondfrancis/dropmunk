@@ -86,7 +86,7 @@ final class PopoverAnchorPanel: NSPanel {
 
 // MARK: - Unobtrusive Floating Whisper Pill HUD
 
-enum WhisperTone {
+enum WhisperTone: Equatable {
     case neutral
     case drag
     case uploading
@@ -149,6 +149,9 @@ final class WhisperHUDPanel: NSPanel {
     private static let shadowInset: CGFloat = 24
     private let hosting: NSHostingView<WhisperPillView>
     private var hideWorkItem: DispatchWorkItem?
+    private var lastContent: (text: String, meta: String, tone: WhisperTone)?
+    private var lastAnchorFrame: CGRect = .zero
+    private var lastCorner: DropCorner?
 
     init() {
         self.hosting = NSHostingView(rootView: WhisperPillView(text: "", meta: "", tone: .neutral))
@@ -181,44 +184,59 @@ final class WhisperHUDPanel: NSPanel {
         autoHideAfter delay: TimeInterval? = nil
     ) {
         hideWorkItem?.cancel()
-        hosting.rootView = WhisperPillView(text: text, meta: meta, tone: tone)
-        hosting.invalidateIntrinsicContentSize()
-        hosting.layoutSubtreeIfNeeded()
 
-        let size = hosting.fittingSize
-        hosting.setFrameSize(size)
-        let pad = Self.shadowInset
-        let gap: CGFloat = 4
+        let contentChanged = lastContent?.text != text || lastContent?.meta != meta || lastContent?.tone != tone
+        let geometryChanged = lastAnchorFrame != panelFrame || lastCorner != corner
 
-        var x: CGFloat = corner.isRight
-            ? (panelFrame.maxX - (size.width - pad) - 6)
-            : (panelFrame.minX - pad + 6)
-        var y: CGFloat = corner.isTop
-            ? (panelFrame.minY - (size.height - pad) - gap)
-            : (panelFrame.maxY - pad + gap)
-
-        // Clamp the visible pill (inset by `pad` on each side) inside the active display's visible frame.
-        if let vis = (NSScreen.screens.first(where: { $0.frame.intersects(panelFrame) }) ?? NSScreen.main)?.visibleFrame {
-            let margin: CGFloat = 12
-            let minX = vis.minX + margin - pad
-            let maxX = vis.maxX - margin - (size.width - pad)
-            if minX <= maxX {
-                x = min(maxX, max(minX, x))
-            }
-            let minY = vis.minY + margin - pad
-            let maxY = vis.maxY - margin - (size.height - pad)
-            if minY <= maxY {
-                y = min(maxY, max(minY, y))
-            }
+        if contentChanged {
+            hosting.rootView = WhisperPillView(text: text, meta: meta, tone: tone)
+            hosting.invalidateIntrinsicContentSize()
+            hosting.layoutSubtreeIfNeeded()
+            lastContent = (text, meta, tone)
         }
 
-        setFrame(CGRect(origin: CGPoint(x: round(x), y: round(y)), size: size), display: true)
+        if contentChanged || geometryChanged || !isVisible {
+            let size = hosting.fittingSize
+            hosting.setFrameSize(size)
+            let pad = Self.shadowInset
+            let gap: CGFloat = 4
+
+            var x: CGFloat = corner.isRight
+                ? (panelFrame.maxX - (size.width - pad) - 6)
+                : (panelFrame.minX - pad + 6)
+            var y: CGFloat = corner.isTop
+                ? (panelFrame.minY - (size.height - pad) - gap)
+                : (panelFrame.maxY - pad + gap)
+
+            // Clamp the visible pill (inset by `pad` on each side) inside the active display's visible frame.
+            if let vis = (NSScreen.screens.first(where: { $0.frame.intersects(panelFrame) }) ?? NSScreen.main)?.visibleFrame {
+                let margin: CGFloat = 12
+                let minX = vis.minX + margin - pad
+                let maxX = vis.maxX - margin - (size.width - pad)
+                if minX <= maxX {
+                    x = min(maxX, max(minX, x))
+                }
+                let minY = vis.minY + margin - pad
+                let maxY = vis.maxY - margin - (size.height - pad)
+                if minY <= maxY {
+                    y = min(maxY, max(minY, y))
+                }
+            }
+
+            setFrame(CGRect(origin: CGPoint(x: round(x), y: round(y)), size: size), display: true)
+            lastAnchorFrame = panelFrame
+            lastCorner = corner
+        }
+
+        let needsFadeIn = !isVisible || alphaValue < 0.99
         if !isVisible {
             orderFrontRegardless()
         }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.18
-            animator().alphaValue = 1.0
+        if needsFadeIn {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                animator().alphaValue = 1.0
+            }
         }
 
         if let delay {

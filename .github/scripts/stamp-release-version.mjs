@@ -5,7 +5,7 @@
 import { writeFileSync } from "node:fs";
 
 const rawTag = process.argv[2];
-if (!rawTag || !/^v?\d+\.\d+\.\d+$/.test(rawTag)) {
+if (!rawTag || !/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(rawTag)) {
   console.error("Usage: stamp-release-version.mjs <vX.Y.Z>");
   process.exit(2);
 }

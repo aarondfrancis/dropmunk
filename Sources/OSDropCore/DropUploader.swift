@@ -1,6 +1,6 @@
 import Foundation
 
-public struct HandshakeResult: Equatable {
+public struct HandshakeResult: Equatable, Sendable {
     public let ok: Bool
     public let statusCode: Int?
     public let latencyMs: Int
@@ -14,12 +14,29 @@ public struct HandshakeResult: Equatable {
     }
 }
 
-public struct UploadResponse: Equatable {
+public struct UploadResponse: Equatable, Sendable {
     public let statusCode: Int
     public let webhookID: String
     public let sha256Hex: String
     public let byteCount: Int64
+    public let displayFilename: String
     public let responseSnippet: String?
+
+    public init(
+        statusCode: Int,
+        webhookID: String,
+        sha256Hex: String,
+        byteCount: Int64,
+        displayFilename: String = "",
+        responseSnippet: String? = nil
+    ) {
+        self.statusCode = statusCode
+        self.webhookID = webhookID
+        self.sha256Hex = sha256Hex
+        self.byteCount = byteCount
+        self.displayFilename = displayFilename
+        self.responseSnippet = responseSnippet
+    }
 }
 
 public enum UploadAuth: Equatable, Sendable {
@@ -27,30 +44,35 @@ public enum UploadAuth: Equatable, Sendable {
     case hmacSecret(String)
 }
 
-public enum DropUploadError: LocalizedError {
+public enum DropUploadError: LocalizedError, Sendable {
     case invalidEndpoint
-    case unauthorized
+    case unauthorized(isOAuth: Bool)
     case archiveFailed(String)
     case httpFailure(Int, String)
     case transportFailure(String)
+    case cancelled
 
     public var errorDescription: String? {
         switch self {
         case .invalidEndpoint:
-            return "Sign in with your Laravel OS (or configure an endpoint) in Settings."
-        case .unauthorized:
-            return "Session expired or revoked — sign in again in Settings."
+            return "Sign in with Laravel OS (or configure an endpoint) in Settings."
+        case .unauthorized(let isOAuth):
+            return isOAuth
+                ? "Session expired or revoked — sign in again in Settings."
+                : "Rejected by webhook (HTTP 401) — verify your signing key."
         case .archiveFailed(let name):
             return "Could not archive folder \"\(name)\"."
         case .httpFailure(let code, let detail):
             return detail.isEmpty ? "Server returned HTTP \(code)" : "HTTP \(code): \(detail)"
         case .transportFailure(let msg):
             return msg
+        case .cancelled:
+            return "Upload was cancelled."
         }
     }
 }
 
-public final class DropUploader: NSObject {
+public final class DropUploader: NSObject, @unchecked Sendable {
     private let session: URLSession
 
     public init(configuration: URLSessionConfiguration = .ephemeral) {
@@ -63,7 +85,7 @@ public final class DropUploader: NSObject {
         super.init()
     }
 
-    /// Builds an authenticated URLRequest for uploading a file (Bearer OAuth or Standard Webhooks HMAC).
+    /// Builds an authenticated URLRequest for uploading a file (Bearer OAuth or OS Drop HMAC-SHA256 webhook).
     public static func buildUploadRequest(
         endpoint: URL,
         fileURL: URL,
@@ -83,7 +105,7 @@ public final class DropUploader: NSObject {
         request.setValue(WebhookSigner.encodeFilenameHeader(displayFilename), forHTTPHeaderField: "X-Drop-Filename")
         request.setValue(String(meta.byteCount), forHTTPHeaderField: "X-Drop-Size")
         request.setValue(meta.sha256Hex, forHTTPHeaderField: "X-Drop-SHA256")
-        request.setValue("os-drop/0.2", forHTTPHeaderField: "User-Agent")
+        request.setValue("os-drop/\(AppUpdater.bundleShortVersion())", forHTTPHeaderField: "User-Agent")
         if let routeHeader, !routeHeader.isEmpty {
             request.setValue(routeHeader, forHTTPHeaderField: "X-Drop-Route")
         }
@@ -117,9 +139,10 @@ public final class DropUploader: NSObject {
         )
     }
 
-    /// Streams a file (or auto-zipped folder) with Bearer OAuth or HMAC authentication.
+    /// Streams an immutable snapshot of a file (or auto-zipped folder) with Bearer OAuth or HMAC authentication.
     public func uploadFile(
         at sourceURL: URL,
+        displayFilenameOverride: String? = nil,
         endpointRaw: String,
         auth: UploadAuth,
         routeHeader: String?,
@@ -129,17 +152,17 @@ public final class DropUploader: NSObject {
             throw DropUploadError.invalidEndpoint
         }
 
-        let (payloadURL, displayName, cleanupTempURL) = try preparePayload(for: sourceURL)
+        let staged = try await prepareImmutablePayload(for: sourceURL, displayFilenameOverride: displayFilenameOverride)
         defer {
-            if let temp = cleanupTempURL {
-                try? FileManager.default.removeItem(at: temp)
-            }
+            try? FileManager.default.removeItem(at: staged.stagingDir)
         }
+
+        try Task.checkCancellation()
 
         let (request, meta) = try Self.buildUploadRequest(
             endpoint: endpoint,
-            fileURL: payloadURL,
-            displayFilename: displayName,
+            fileURL: staged.payloadURL,
+            displayFilename: staged.displayName,
             auth: auth,
             routeHeader: routeHeader
         )
@@ -147,7 +170,9 @@ public final class DropUploader: NSObject {
         let delegate = UploadProgressDelegate(onProgress: onProgress)
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.upload(for: request, fromFile: payloadURL, delegate: delegate)
+            (data, response) = try await session.upload(for: request, fromFile: staged.payloadURL, delegate: delegate)
+        } catch is CancellationError {
+            throw DropUploadError.cancelled
         } catch {
             throw DropUploadError.transportFailure(error.localizedDescription)
         }
@@ -157,7 +182,9 @@ public final class DropUploader: NSObject {
         }
 
         if http.statusCode == 401 {
-            throw DropUploadError.unauthorized
+            let isOAuth: Bool
+            if case .bearer = auth { isOAuth = true } else { isOAuth = false }
+            throw DropUploadError.unauthorized(isOAuth: isOAuth)
         }
 
         let snippet = String(data: data.prefix(240), encoding: .utf8)?
@@ -172,6 +199,7 @@ public final class DropUploader: NSObject {
             webhookID: meta.webhookID,
             sha256Hex: meta.sha256Hex,
             byteCount: meta.byteCount,
+            displayFilename: staged.displayName,
             responseSnippet: snippet
         )
     }
@@ -264,36 +292,85 @@ public final class DropUploader: NSObject {
         await testHandshake(endpointRaw: endpointRaw, auth: .hmacSecret(secret))
     }
 
-    private func preparePayload(for url: URL) throws -> (payloadURL: URL, displayName: String, tempURL: URL?) {
+    private struct StagedPayload: Sendable {
+        let payloadURL: URL
+        let displayName: String
+        let stagingDir: URL
+    }
+
+    /// Stages an immutable snapshot (APFS copy-on-write clone for files, or cancellation-aware zip for folders)
+    /// so hashing/signing and URLSession upload always read the exact same bytes.
+    private func prepareImmutablePayload(
+        for url: URL,
+        displayFilenameOverride: String?
+    ) async throws -> StagedPayload {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
             throw WebhookSignerError.unreadableFile(url)
         }
-        guard isDir.boolValue else {
-            return (url, url.lastPathComponent, nil)
+
+        let stagingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("osdrop-stage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        if !isDir.boolValue {
+            let displayName = displayFilenameOverride ?? url.lastPathComponent
+            let snapshotURL = stagingDir.appendingPathComponent(url.lastPathComponent)
+            do {
+                try FileManager.default.copyItem(at: url, to: snapshotURL)
+            } catch {
+                try? FileManager.default.removeItem(at: stagingDir)
+                throw WebhookSignerError.unreadableFile(url)
+            }
+            return StagedPayload(payloadURL: snapshotURL, displayName: displayName, stagingDir: stagingDir)
         }
 
-        // Automatically archive dropped folders into a clean zip using macOS ditto
-        let zipName = "\(url.lastPathComponent).zip"
-        let tempDir = FileManager.default.temporaryDirectory
-        let tempZip = tempDir.appendingPathComponent("osdrop-\(UUID().uuidString)-\(zipName)")
+        let baseName = displayFilenameOverride ?? url.lastPathComponent
+        let zipName = baseName.hasSuffix(".zip") ? baseName : "\(baseName).zip"
+        let tempZip = stagingDir.appendingPathComponent(zipName)
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         proc.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", url.path, tempZip.path]
-        try proc.run()
-        proc.waitUntilExit()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
 
-        guard proc.terminationStatus == 0 else {
-            try? FileManager.default.removeItem(at: tempZip)
+        let exitStatus: Int32 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                proc.terminationHandler = { process in
+                    cont.resume(returning: process.terminationStatus)
+                }
+                do {
+                    try proc.run()
+                } catch {
+                    proc.terminationHandler = nil
+                    cont.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            if proc.isRunning {
+                proc.terminate()
+            }
+        }
+
+        if Task.isCancelled {
+            try? FileManager.default.removeItem(at: stagingDir)
+            throw DropUploadError.cancelled
+        }
+
+        guard exitStatus == 0 else {
+            try? FileManager.default.removeItem(at: stagingDir)
             throw DropUploadError.archiveFailed(url.lastPathComponent)
         }
-        return (tempZip, zipName, tempZip)
+        return StagedPayload(payloadURL: tempZip, displayName: zipName, stagingDir: stagingDir)
     }
 }
 
 private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let onProgress: @Sendable (Double) -> Void
+    private let lock = NSLock()
+    private var lastReportedPercent: Int = -1
+    private var lastReportedTime: CFTimeInterval = 0
 
     init(onProgress: @escaping @Sendable (Double) -> Void) {
         self.onProgress = onProgress
@@ -306,7 +383,7 @@ private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @u
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        // Refuse redirects so HMAC signatures and file bytes are never forwarded to another host
+        // Refuse redirects so Bearer tokens, HMAC signatures, and file bytes are never forwarded to another host.
         completionHandler(nil)
     }
 
@@ -319,6 +396,19 @@ private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @u
     ) {
         guard totalBytesExpectedToSend > 0 else { return }
         let ratio = min(0.98, max(0.02, Double(totalBytesSent) / Double(totalBytesExpectedToSend)))
-        onProgress(ratio)
+        let pct = Int(round(ratio * 100))
+        let now = CFAbsoluteTimeGetCurrent()
+
+        lock.lock()
+        let shouldEmit = (pct != lastReportedPercent && (now - lastReportedTime >= 0.08 || pct >= 98))
+        if shouldEmit {
+            lastReportedPercent = pct
+            lastReportedTime = now
+        }
+        lock.unlock()
+
+        if shouldEmit {
+            onProgress(ratio)
+        }
     }
 }

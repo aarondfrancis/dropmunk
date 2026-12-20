@@ -21,13 +21,20 @@ struct MercuryUniforms {
     var blend: Float = 1.0
 }
 
+struct DroppedFileItem {
+    let url: URL
+    let displayFilename: String
+    let ownsTemporaryDirectory: URL?
+}
+
 @MainActor
 protocol MercuryWellInteractionDelegate: AnyObject {
-    func mercuryViewDidReceiveFiles(_ urls: [URL])
+    @discardableResult
+    func mercuryViewDidReceiveFiles(_ items: [DroppedFileItem]) -> Bool
     func mercuryViewDidRequestSettings(from view: NSView)
     func mercuryViewDidBeginDragMove()
     func mercuryViewDidMove(to origin: CGPoint)
-    func mercuryViewDidEndDragMove(freePosition: Bool)
+    func mercuryViewDidEndDragMove()
     func mercuryViewDragEntered()
     func mercuryViewDragExited()
     func mercuryViewHoverChanged(_ hovered: Bool)
@@ -37,10 +44,18 @@ protocol MercuryWellInteractionDelegate: AnyObject {
 final class MercuryWellView: MTKView, MTKViewDelegate {
     weak var interactionDelegate: MercuryWellInteractionDelegate?
 
+    private static let tempImageDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss-SSS"
+        return formatter
+    }()
+
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
     private var backdropTexture: MTLTexture?
     private var prevBackdropTexture: MTLTexture?
+    private var backdropDisplayID: CGDirectDisplayID?
     private var captureRect: CGRect?
     private var prevCaptureRect: CGRect?
     private var backdropBlend: Float = 1.0
@@ -112,8 +127,13 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         if let defaultLib = try? device.makeDefaultLibrary(bundle: Bundle.main),
            defaultLib.makeFunction(name: "mercury_vertex") != nil {
             library = defaultLib
-        } else if let shaderURL = Bundle.module.url(forResource: "MercuryWell", withExtension: "metal"),
-                  let src = try? String(contentsOf: shaderURL, encoding: .utf8),
+        } else if let bundledShaderURL = Bundle.main.url(forResource: "MercuryWell", withExtension: "metal"),
+                  let src = try? String(contentsOf: bundledShaderURL, encoding: .utf8),
+                  let compiled = try? device.makeLibrary(source: src, options: nil) {
+            library = compiled
+        } else if Bundle.main.bundleURL.pathExtension != "app",
+                  let spmShaderURL = Bundle.module.url(forResource: "MercuryWell", withExtension: "metal"),
+                  let src = try? String(contentsOf: spmShaderURL, encoding: .utf8),
                   let compiled = try? device.makeLibrary(source: src, options: nil) {
             library = compiled
         } else {
@@ -158,21 +178,26 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         guard let frame else {
             backdropTexture = nil
             prevBackdropTexture = nil
+            backdropDisplayID = nil
             captureRect = nil
             prevCaptureRect = nil
             backdropBlend = 1.0
             updateFrameRateMode()
             return
         }
-        if let existing = backdropTexture {
+        let sameDisplay = (backdropDisplayID == frame.displayID)
+        if let existing = backdropTexture, sameDisplay {
             prevBackdropTexture = existing
             prevCaptureRect = captureRect
             backdropBlend = 0.0
         } else {
+            prevBackdropTexture = nil
+            prevCaptureRect = nil
             backdropBlend = 1.0
             sBgLuma = frame.luma
         }
         backdropTexture = frame.texture
+        backdropDisplayID = frame.displayID
         captureRect = frame.captureRect
         targetBgLuma = frame.luma
         updateFrameRateMode()
@@ -193,11 +218,6 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     func triggerErrorFlash() {
         errorVal = 1.0
         targetUpload = 0.0
-        updateFrameRateMode()
-    }
-
-    func setExternalDragProximity(_ prox: Float) {
-        targetDrag = max(0, min(1, prox))
         updateFrameRateMode()
     }
 
@@ -287,9 +307,8 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
     override func mouseUp(with event: NSEvent) {
         if didDragWindow {
-            let freePos = event.modifierFlags.contains(.option)
             didDragWindow = false
-            interactionDelegate?.mercuryViewDidEndDragMove(freePosition: freePos)
+            interactionDelegate?.mercuryViewDidEndDragMove()
             updateFrameRateMode()
         }
         dragStartScreenPoint = nil
@@ -306,7 +325,19 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
     // MARK: - Native macOS Drag & Drop Destination
 
+    private func hasSupportedDropContent(_ sender: NSDraggingInfo) -> Bool {
+        guard sender.draggingSourceOperationMask.contains(.copy) || sender.draggingSourceOperationMask == .every else {
+            return false
+        }
+        let pb = sender.draggingPasteboard
+        if pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
+            return true
+        }
+        return pb.availableType(from: [.png, .tiff]) != nil
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard hasSupportedDropContent(sender) else { return [] }
         targetDrag = 1.0
         updateCursor(fromWindowPoint: sender.draggingLocation)
         interactionDelegate?.mercuryViewDragEntered()
@@ -315,6 +346,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard hasSupportedDropContent(sender) else { return [] }
         targetDrag = 1.0
         updateCursor(fromWindowPoint: sender.draggingLocation)
         return .copy
@@ -333,38 +365,54 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         updateFrameRateMode()
 
         let pb = sender.draggingPasteboard
-        var urls: [URL] = []
+        var items: [DroppedFileItem] = []
 
         if let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [
             .urlReadingFileURLsOnly: true
         ]) as? [URL], !fileURLs.isEmpty {
-            urls = fileURLs
+            items = fileURLs.map {
+                DroppedFileItem(url: $0, displayFilename: $0.lastPathComponent, ownsTemporaryDirectory: nil)
+            }
         } else if let pngData = pb.data(forType: .png) {
             if let tmp = writeTempImage(pngData, ext: "png") {
-                urls = [tmp]
+                items = [tmp]
             }
         } else if let tiffData = pb.data(forType: .tiff),
                   let rep = NSBitmapImageRep(data: tiffData),
                   let pngData = rep.representation(using: .png, properties: [:]) {
             if let tmp = writeTempImage(pngData, ext: "png") {
-                urls = [tmp]
+                items = [tmp]
             }
         }
 
-        guard !urls.isEmpty else { return false }
-        interactionDelegate?.mercuryViewDidReceiveFiles(urls)
-        return true
+        guard !items.isEmpty else {
+            interactionDelegate?.mercuryViewDragExited()
+            return false
+        }
+
+        let accepted = interactionDelegate?.mercuryViewDidReceiveFiles(items) ?? false
+        if !accepted {
+            for item in items {
+                if let dir = item.ownsTemporaryDirectory {
+                    try? FileManager.default.removeItem(at: dir)
+                }
+            }
+            interactionDelegate?.mercuryViewDragExited()
+        }
+        return accepted
     }
 
-    private func writeTempImage(_ data: Data, ext: String) -> URL? {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        let name = "dropped-image-\(formatter.string(from: Date())).\(ext)"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+    private func writeTempImage(_ data: Data, ext: String) -> DroppedFileItem? {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("osdrop-img-\(UUID().uuidString)", isDirectory: true)
+        let name = "dropped-image-\(Self.tempImageDateFormatter.string(from: Date())).\(ext)"
+        let url = dir.appendingPathComponent(name)
         do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
-            return url
+            return DroppedFileItem(url: url, displayFilename: name, ownsTemporaryDirectory: dir)
         } catch {
+            try? FileManager.default.removeItem(at: dir)
             return nil
         }
     }
@@ -409,6 +457,10 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         if backdropBlend < 1.0 {
             // Smooth 140ms liquid crossfade between backdrop snapshots
             backdropBlend = min(1.0, backdropBlend + dt / 0.14)
+            if backdropBlend >= 1.0 {
+                prevBackdropTexture = nil
+                prevCaptureRect = nil
+            }
         }
         sBgLuma += (targetBgLuma - sBgLuma) * rate
 
@@ -418,7 +470,11 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         // Always track exact live window frame mapped cleanly into current & previous capture rects!
         var curNormRect = SIMD4<Float>(0, 0, 1, 1)
         var prevNormRect = SIMD4<Float>(0, 0, 1, 1)
+        var matchesDisplay = true
         if let win = window, let screen = win.screen {
+            if let texDisplay = backdropDisplayID, let screenDisplay = screen.displayID, texDisplay != screenDisplay {
+                matchesDisplay = false
+            }
             curNormRect = DropCorner.normalizedRect(
                 windowFrame: win.frame,
                 screenFrame: screen.frame,
@@ -445,7 +501,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             error: sError,
             gravity: gravity,
             bgLuma: sBgLuma,
-            hasTexture: backdropTexture != nil ? 1.0 : 0.0,
+            hasTexture: (backdropTexture != nil && matchesDisplay) ? 1.0 : 0.0,
             blend: backdropBlend
         )
 

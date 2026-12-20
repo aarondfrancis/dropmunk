@@ -38,13 +38,14 @@ if [ ! -e "$dest" ] && [ -d "$old" ]; then
   mv "$old" "$dest"
 fi
 
-BUILT="${INSTALL_BUNDLE:-$PWD/build/$APP}"
+BUILD_ROOT="${BUILD_DIR:-$PWD/build}"
+BUILT="${INSTALL_BUNDLE:-$BUILD_ROOT/$APP}"
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
   if [ "${UNIVERSAL:-0}" = 1 ]; then
-    bash scripts/build-app.sh --universal
+    BUILD_DIR="$BUILD_ROOT" bash scripts/build-app.sh --universal
   else
-    bash scripts/build-app.sh
+    BUILD_DIR="$BUILD_ROOT" bash scripts/build-app.sh
   fi
 fi
 

@@ -27,8 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     private var isSystemFileDragActive = false
     private var lastWindowDragCaptureTime: CFTimeInterval = 0
     private var isElevatedForGlobalDrag = false
+    private var isDraggingWell = false
+    private var lastDragDisplayID: CGDirectDisplayID?
     private var isUploading = false
-    private var pendingDropQueue: [URL] = []
+    private var isRepositioningPopover = false
+    private var activeUploadTask: Task<Void, Never>?
+    private var pendingDropQueue: [QueuedDropJob] = []
+    private var hasActiveUploads: Bool { isUploading || !pendingDropQueue.isEmpty }
     private var activeScreen: NSScreen {
         dropPanel?.screen ?? NSScreen.main ?? NSScreen.screens[0]
     }
@@ -43,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         setupBackdropCallbacks()
         setupWorkspaceObservers()
         setupGlobalDragWatcher()
-        setupOverlapWatcher()
+        updateOverlapWatcherState()
 
         syncRendererSettings()
         refreshBackdrop(debounceMs: 80)
@@ -52,14 +57,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     func applicationWillTerminate(_ notification: Notification) {
         overlapPollTimer?.invalidate()
+        overlapPollTimer = nil
         if let m = dragMonitor { NSEvent.removeMonitor(m) }
         if let m = dragEndMonitor { NSEvent.removeMonitor(m) }
+        activeUploadTask?.cancel()
+        activeUploadTask = nil
+        settingsController.stopBackgroundTasks()
+        for job in pendingDropQueue {
+            if let dir = job.ownsTemporaryDirectory {
+                try? FileManager.default.removeItem(at: dir)
+            }
+        }
+        pendingDropQueue.removeAll()
+        preferences.markInFlightDropsInterrupted(reason: "Interrupted when OS Drop quit")
     }
 
     // MARK: - Window & UI Setup
 
+    private func preferredLaunchScreen() -> NSScreen {
+        if let savedDisplayID = preferences.customDisplayID,
+           let matched = NSScreen.screens.first(where: { $0.displayID == savedDisplayID }) {
+            return matched
+        }
+        if let cx = preferences.customOriginX, let cy = preferences.customOriginY {
+            let pt = CGPoint(x: cx, y: cy)
+            if let containing = NSScreen.screens.first(where: { $0.frame.contains(pt) }) {
+                return containing
+            }
+        }
+        return NSScreen.main ?? NSScreen.screens[0]
+    }
+
     private func setupDropPanel() {
-        let screen = NSScreen.main ?? NSScreen.screens[0]
+        let screen = preferredLaunchScreen()
         let frame = targetWindowFrame(in: screen)
         dropPanel = DropPanel(frame: frame)
         dropPanel.mercuryView.interactionDelegate = self
@@ -73,12 +103,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     private func setupPopover() {
         settingsController.onLayoutChanged = { [weak self] in
-            self?.relayoutPanel(animated: true)
+            guard let self else { return }
+            let target = self.relayoutPanel(animated: true, repositionPopover: false)
+            self.syncRendererSettings()
+            self.refreshBackdrop(debounceMs: 120, targetFrame: target)
+        }
+        settingsController.onRendererSettingsChanged = { [weak self] in
             self?.syncRendererSettings()
-            self?.refreshBackdrop(debounceMs: 120)
+        }
+        settingsController.onCornerChanged = { [weak self] in
+            guard let self else { return }
+            let target = self.relayoutPanel(animated: true, repositionPopover: true)
+            self.syncRendererSettings()
+            self.refreshBackdrop(debounceMs: 310, targetFrame: target)
         }
         settingsController.onBackdropModeChanged = { [weak self] in
             self?.refreshBackdrop(debounceMs: 0, probePermission: true)
+            self?.updateOverlapWatcherState()
         }
         settingsController.onWindowLayerChanged = { [weak self] in
             guard let self else { return }
@@ -89,11 +130,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             self?.syncMenuBarItem()
         }
         settingsController.onRefreshBackdrop = { [weak self] in
+            self?.backdrop.invalidateDirectWallpaperCache()
             self?.refreshBackdrop(debounceMs: 0, probePermission: true)
+            self?.updateOverlapWatcherState()
         }
         settingsController.onRetryDrop = { [weak self] record in
-            guard let path = record.sourcePath else { return }
-            self?.uploadFiles([URL(fileURLWithPath: path)])
+            self?.retryDrop(record)
+        }
+        settingsController.hasActiveUploads = { [weak self] in
+            self?.hasActiveUploads ?? false
         }
         settingsController.onQuit = {
             NSApp.terminate(nil)
@@ -105,7 +150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
-        popover.contentSize = NSSize(width: 356, height: 472)
+        popover.appearance = NSAppearance(named: .darkAqua)
+        popover.contentSize = NSSize(width: 356, height: 544)
         popover.contentViewController = NSHostingController(rootView: SettingsPopoverView(controller: settingsController))
     }
 
@@ -116,7 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             if let button = item.button {
                 button.image = makeStatusBarIcon()
                 button.image?.isTemplate = true
-                button.toolTip = "OS Drop — Mercury Well"
+                button.toolTip = "OS Drop"
                 button.action = #selector(handleStatusBarClick(_:))
                 button.sendAction(on: [.leftMouseUp, .rightMouseUp])
                 button.target = self
@@ -193,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     }
 
     @objc private func menuCheckForUpdates() {
-        settingsController.selectedTab = .appearance
+        settingsController.selectedTab = .updates
         if let button = statusItem?.button {
             showPopover(from: button, preferredEdge: .minY)
         }
@@ -210,12 +256,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         guard let raw = sender.representedObject as? String, let c = DropCorner(rawValue: raw) else { return }
         preferences.corner = c
         preferences.clearCustomOrigin()
-        relayoutPanel(animated: true)
-        refreshBackdrop(debounceMs: 120)
+        let target = relayoutPanel(animated: true, repositionPopover: true)
+        refreshBackdrop(debounceMs: 310, targetFrame: target)
     }
 
     @objc private func menuQuit() {
         NSApp.terminate(nil)
+    }
+
+    private func preferredPopoverEdge(for frame: CGRect, in screen: NSScreen) -> NSRectEdge {
+        frame.midY >= screen.visibleFrame.midY ? .minY : .maxY
     }
 
     private func togglePopover(from view: NSView, preferredEdge: NSRectEdge) {
@@ -226,12 +276,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         }
     }
 
-    private func showPopover(from view: NSView, preferredEdge: NSRectEdge) {
+    private func showPopover(from view: NSView, preferredEdge: NSRectEdge, anchorFrame: CGRect? = nil) {
         whisperHUD.hide(immediate: true)
         backdrop.refreshPermissionState()
+        updateOverlapWatcherState()
+        settingsController.refreshSystemStatuses()
 
         if view === dropPanel.mercuryView {
-            popoverAnchorPanel.setFrame(dropPanel.frame, display: false)
+            popoverAnchorPanel.setFrame(anchorFrame ?? dropPanel.frame, display: false)
             popoverAnchorPanel.orderFrontRegardless()
             NSApp.activate(ignoringOtherApps: true)
             if let anchorView = popoverAnchorPanel.contentView {
@@ -240,6 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                 popover.show(relativeTo: view.bounds, of: view, preferredEdge: preferredEdge)
             }
             if let popWindow = popover.contentViewController?.view.window {
+                applyPopoverSurfaceColor(to: popWindow)
                 popWindow.level = PopoverAnchorPanel.popoverLevel
                 popWindow.makeKeyAndOrderFront(nil)
             }
@@ -248,12 +301,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: view.bounds, of: view, preferredEdge: preferredEdge)
             if let popWindow = popover.contentViewController?.view.window {
+                applyPopoverSurfaceColor(to: popWindow)
                 popWindow.makeKeyAndOrderFront(nil)
             }
         }
     }
 
+    /// Tints `NSPopoverFrame` (including the top/bottom arrow triangle) with the exact `#1E1E20`
+    /// popover surface color so there is no lighter vibrancy seam at the arrow base.
+    private func applyPopoverSurfaceColor(to window: NSWindow) {
+        guard let contentView = window.contentView,
+              let frameView = contentView.superview else { return }
+
+        let surfaceColor = NSColor(srgbRed: 30 / 255, green: 30 / 255, blue: 32 / 255, alpha: 1).cgColor
+        let bgID = NSUserInterfaceItemIdentifier("osdrop.popover.surface")
+
+        if let existing = frameView.subviews.first(where: { $0.identifier == bgID }) {
+            existing.frame = frameView.bounds
+            existing.layer?.backgroundColor = surfaceColor
+            return
+        }
+
+        let bgView = NSView(frame: frameView.bounds)
+        bgView.identifier = bgID
+        bgView.autoresizingMask = [.width, .height]
+        bgView.wantsLayer = true
+        bgView.layer?.backgroundColor = surfaceColor
+        frameView.addSubview(bgView, positioned: .below, relativeTo: contentView)
+    }
+
     func popoverDidClose(_ notification: Notification) {
+        guard !isRepositioningPopover else { return }
         popoverAnchorPanel.orderOut(nil)
     }
 
@@ -261,7 +339,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     private func setupBackdropCallbacks() {
         backdrop.onBackdropUpdated = { [weak self] frame in
-            self?.dropPanel.mercuryView.applyBackdropFrame(frame)
+            guard let self else { return }
+            self.dropPanel.mercuryView.applyBackdropFrame(frame)
+            self.updateOverlapWatcherState()
         }
     }
 
@@ -288,34 +368,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     }
 
     @objc private func handleBackdropTrigger() {
+        backdrop.invalidateDirectWallpaperCache()
         refreshBackdrop(debounceMs: 180)
     }
 
     @objc private func handleAppActivated() {
         // Only recapture on app switch when capturing windows behind widget
-        if preferences.backdropMode == .snapshotAll {
-            refreshBackdrop(debounceMs: 220)
+        if preferences.backdropMode == .snapshotAll && backdrop.hasPermission && !isDraggingWell {
+            let sig = computeOverlappingWindowsSignature()
+            if sig != lastOverlapSignature {
+                lastOverlapSignature = sig
+                refreshBackdrop(debounceMs: 180)
+            }
         }
     }
 
     @objc private func handleScreenChange() {
-        relayoutPanel(animated: false)
-        refreshBackdrop(debounceMs: 200)
+        backdrop.invalidateDirectWallpaperCache()
+        let target = relayoutPanel(animated: false)
+        refreshBackdrop(debounceMs: 200, targetFrame: target)
     }
 
     private func refreshBackdrop(
         debounceMs: UInt64,
         fullScreen: Bool = false,
-        probePermission: Bool = false
+        probePermission: Bool = false,
+        targetScreen: NSScreen? = nil,
+        targetFrame: CGRect? = nil
     ) {
         backdrop.scheduleRefresh(
-            for: activeScreen,
-            windowFrame: dropPanel.frame,
+            for: targetScreen ?? activeScreen,
+            windowFrame: targetFrame ?? dropPanel.frame,
             mode: preferences.backdropMode,
             fullScreen: fullScreen,
             debounceMs: debounceMs,
             probePermission: probePermission
         )
+    }
+
+    private func resetGlobalDragElevationIfNeeded() {
+        isSystemFileDragActive = false
+        if isElevatedForGlobalDrag {
+            isElevatedForGlobalDrag = false
+            if preferences.windowLayer == .autoFloat {
+                dropPanel.applyWindowLayer(.autoFloat, draggingElevated: false)
+            }
+        }
     }
 
     // MARK: - Global Window-Move Backdrop Sync & Auto-Float File Drag Watcher
@@ -339,12 +437,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                     return
                 }
 
-                // If user is moving/resizing a window (not dragging a file), refresh one-shot backdrop cleanly
-                if !self.isSystemFileDragActive && self.preferences.backdropMode == .snapshotAll {
+                // Only refresh during window moves when geometry overlapping OS Drop actually changed.
+                if !self.isSystemFileDragActive
+                    && !self.isDraggingWell
+                    && self.preferences.backdropMode == .snapshotAll
+                    && self.backdrop.hasPermission {
                     let now = CACurrentMediaTime()
                     if now - self.lastWindowDragCaptureTime >= 0.22 {
-                        self.lastWindowDragCaptureTime = now
-                        self.refreshBackdrop(debounceMs: 0)
+                        let sig = self.computeOverlappingWindowsSignature()
+                        if sig != self.lastOverlapSignature {
+                            self.lastOverlapSignature = sig
+                            self.lastWindowDragCaptureTime = now
+                            self.refreshBackdrop(debounceMs: 0)
+                        }
                     }
                 }
             }
@@ -354,39 +459,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let wasFileDrag = self.isSystemFileDragActive
-                self.isSystemFileDragActive = false
+                self.resetGlobalDragElevationIfNeeded()
 
-                if self.isElevatedForGlobalDrag {
-                    self.isElevatedForGlobalDrag = false
-                    if self.preferences.windowLayer == .autoFloat {
-                        self.dropPanel.applyWindowLayer(.autoFloat, draggingElevated: false)
+                // Refresh backdrop on mouse-up only if overlapping windows changed (or a file drag ended).
+                if !self.isDraggingWell
+                    && self.preferences.backdropMode == .snapshotAll
+                    && self.backdrop.hasPermission {
+                    let sig = self.computeOverlappingWindowsSignature()
+                    if wasFileDrag || sig != self.lastOverlapSignature {
+                        self.lastOverlapSignature = sig
+                        self.refreshBackdrop(debounceMs: wasFileDrag ? 220 : 90)
                     }
-                }
-
-                // Refresh backdrop once user finishes dragging/resizing/clicking any window!
-                if self.preferences.backdropMode == .snapshotAll {
-                    self.refreshBackdrop(debounceMs: wasFileDrag ? 220 : 90)
                 }
             }
         }
     }
 
-    /// Watches window geometry overlapping Mercury Well (zero Screen Recording indicator!)
-    /// and triggers a single one-shot snapshot whenever any window moves/opens/closes behind it.
-    private func setupOverlapWatcher() {
-        overlapPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self,
-                      self.preferences.backdropMode == .snapshotAll,
-                      !self.isSystemFileDragActive,
-                      !self.isUploading else { return }
+    /// Watches window geometry overlapping OS Drop only while Behind-window capture is active and permitted.
+    /// Suspends the timer completely when permission is denied, another backdrop mode is active, or dragging the well.
+    private func updateOverlapWatcherState() {
+        let shouldPoll = preferences.backdropMode == .snapshotAll
+            && backdrop.hasPermission
+            && !isDraggingWell
 
-                let sig = self.computeOverlappingWindowsSignature()
-                if sig != self.lastOverlapSignature {
-                    self.lastOverlapSignature = sig
-                    self.refreshBackdrop(debounceMs: 35)
+        if shouldPoll {
+            guard overlapPollTimer == nil else { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.preferences.backdropMode == .snapshotAll,
+                          self.backdrop.hasPermission,
+                          !self.isDraggingWell,
+                          !self.isSystemFileDragActive,
+                          !self.isUploading else { return }
+
+                    let sig = self.computeOverlappingWindowsSignature()
+                    if sig != self.lastOverlapSignature {
+                        self.lastOverlapSignature = sig
+                        self.refreshBackdrop(debounceMs: 35)
+                    }
                 }
             }
+            timer.tolerance = 0.2
+            overlapPollTimer = timer
+        } else if let existing = overlapPollTimer {
+            existing.invalidate()
+            overlapPollTimer = nil
         }
     }
 
@@ -441,8 +559,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         return preferences.corner.windowFrame(size: size, inset: CGFloat(preferences.cornerInset), in: screen.visibleFrame)
     }
 
-    private func relayoutPanel(animated: Bool) {
-        let frame = targetWindowFrame(in: activeScreen)
+    @discardableResult
+    private func relayoutPanel(animated: Bool, repositionPopover: Bool = false) -> CGRect {
+        let screen = activeScreen
+        let frame = targetWindowFrame(in: screen)
+        let shouldReposition = repositionPopover && popover.isShown && popoverAnchorPanel.isVisible
+
+        if shouldReposition {
+            let edge = preferredPopoverEdge(for: frame, in: screen)
+            isRepositioningPopover = true
+            let wasAnimated = popover.animates
+            popover.animates = false
+            popover.close()
+            isRepositioningPopover = false
+
+            if animated {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.28
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    dropPanel.animator().setFrame(frame, display: true)
+                }
+            } else {
+                dropPanel.setFrame(frame, display: true)
+            }
+
+            showPopover(from: dropPanel.mercuryView, preferredEdge: edge, anchorFrame: frame)
+            popover.animates = wasAnimated
+            return frame
+        }
+
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.28
@@ -458,6 +603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                 popoverAnchorPanel.setFrame(frame, display: false)
             }
         }
+        return frame
     }
 
     private func syncRendererSettings() {
@@ -467,16 +613,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     // MARK: - MercuryWellInteractionDelegate
 
-    func mercuryViewDidReceiveFiles(_ urls: [URL]) {
-        uploadFiles(urls)
+    func mercuryViewDidReceiveFiles(_ items: [DroppedFileItem]) -> Bool {
+        resetGlobalDragElevationIfNeeded()
+        return enqueueDroppedItems(items)
     }
 
     func mercuryViewDidRequestSettings(from view: NSView) {
-        let edge: NSRectEdge = preferences.corner.isTop ? .minY : .maxY
+        let edge = preferredPopoverEdge(for: dropPanel.frame, in: activeScreen)
         togglePopover(from: view, preferredEdge: edge)
     }
 
     func mercuryViewDidBeginDragMove() {
+        isDraggingWell = true
+        lastDragDisplayID = activeScreen.displayID
+        updateOverlapWatcherState()
         whisperHUD.hide()
         if popover.isShown { popover.performClose(nil) }
         // Grab one full-display snapshot for silky 120Hz refraction anywhere across the desktop while dragging
@@ -489,28 +639,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         let clampedX = max(screen.visibleFrame.minX, min(screen.visibleFrame.maxX - size.width, origin.x))
         let clampedY = max(screen.visibleFrame.minY, min(screen.visibleFrame.maxY - size.height, origin.y))
         dropPanel.setFrameOrigin(CGPoint(x: clampedX, y: clampedY))
+
+        if let newDisplayID = screen.displayID, newDisplayID != lastDragDisplayID {
+            lastDragDisplayID = newDisplayID
+            refreshBackdrop(debounceMs: 0, fullScreen: true, targetScreen: screen)
+        }
     }
 
-    func mercuryViewDidEndDragMove(freePosition: Bool) {
+    func mercuryViewDidEndDragMove() {
+        isDraggingWell = false
         let screen = activeScreen
         let center = CGPoint(x: dropPanel.frame.midX, y: dropPanel.frame.midY)
-        let nearest = DropCorner.nearest(to: center, in: screen.visibleFrame)
-        preferences.corner = nearest
-
-        if freePosition {
-            preferences.customOriginX = Double(dropPanel.frame.origin.x)
-            preferences.customOriginY = Double(dropPanel.frame.origin.y)
-        } else {
-            preferences.clearCustomOrigin()
-            relayoutPanel(animated: true)
-        }
+        preferences.corner = DropCorner.nearest(to: center, in: screen.visibleFrame)
+        preferences.customOriginX = Double(dropPanel.frame.origin.x)
+        preferences.customOriginY = Double(dropPanel.frame.origin.y)
+        preferences.customDisplayID = screen.displayID
+        updateOverlapWatcherState()
         // Return to crisp 2x Retina cropped snapshot once settled
-        refreshBackdrop(debounceMs: freePosition ? 40 : 310, fullScreen: false)
+        refreshBackdrop(debounceMs: 40, fullScreen: false, targetScreen: screen, targetFrame: dropPanel.frame)
     }
 
     func mercuryViewDragEntered() {
         if popover.isShown { popover.performClose(nil) }
-        // Do NOT snapshot while Finder's drag ghost is hovering over Mercury Well
+        // Do NOT snapshot while Finder's drag ghost is hovering over OS Drop
         whisperHUD.show(
             text: preferences.isConfigured ? "Release to drop" : "Sign in to Laravel OS first",
             meta: preferences.isConfigured ? preferences.activeDestinationLabel : "",
@@ -521,6 +672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     }
 
     func mercuryViewDragExited() {
+        resetGlobalDragElevationIfNeeded()
         guard !isUploading else { return }
         whisperHUD.hide()
     }
@@ -542,13 +694,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     // MARK: - Upload Orchestration
 
-    private func uploadFiles(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-
-        if isUploading {
-            pendingDropQueue.append(contentsOf: urls)
-            return
-        }
+    private func enqueueDroppedItems(_ items: [DroppedFileItem]) -> Bool {
+        guard !items.isEmpty else { return false }
 
         guard preferences.isConfigured else {
             dropPanel.mercuryView.triggerErrorFlash()
@@ -560,67 +707,144 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                 corner: preferences.corner,
                 autoHideAfter: 2.5
             )
-            let edge: NSRectEdge = preferences.corner.isTop ? .minY : .maxY
+            let edge = preferredPopoverEdge(for: dropPanel.frame, in: activeScreen)
             showPopover(from: dropPanel.mercuryView, preferredEdge: edge)
+            return false
+        }
+
+        var jobs: [QueuedDropJob] = []
+        jobs.reserveCapacity(items.count)
+        for item in items {
+            if let job = preferences.makeQueuedDropJob(
+                for: item.url,
+                displayFilename: item.displayFilename,
+                ownsTemporaryDirectory: item.ownsTemporaryDirectory
+            ) {
+                jobs.append(job)
+                persistInitialDropRecord(for: job)
+            }
+        }
+        guard !jobs.isEmpty else { return false }
+
+        pendingDropQueue.append(contentsOf: jobs)
+        if !isUploading {
+            drainNextUploadBatch()
+        }
+        return true
+    }
+
+    private func retryDrop(_ record: DropRecord) {
+        let (job, error) = preferences.makeRetryJob(for: record)
+        guard let job else {
+            var updated = record
+            updated.statusDetail = error ?? "Cannot retry drop"
+            preferences.addOrUpdateDrop(updated)
+            whisperHUD.show(
+                text: "Cannot retry",
+                meta: error ?? "",
+                tone: .error,
+                anchoredTo: dropPanel.frame,
+                corner: preferences.corner,
+                autoHideAfter: 3.0
+            )
             return
         }
 
-        let endpoint = preferences.activeEndpointURL
-        let auth: UploadAuth
-        let routeHeader: String?
-        let destLabel = preferences.activeDestinationLabel
-        switch preferences.authMode {
-        case .laravelOS:
-            auth = .bearer(preferences.oauthAccessToken)
-            routeHeader = preferences.selectedDestinationID
-        case .customWebhook:
-            auth = .hmacSecret(preferences.signingKey)
-            routeHeader = preferences.route.headerValue
+        // Reuse the existing history record ID if present by replacing its status to uploading.
+        var fresh = DropRecord(
+            id: job.id,
+            filename: job.displayFilename,
+            byteSize: record.byteSize,
+            fileExtension: record.fileExtension,
+            routeLabel: job.destinationLabel,
+            status: .uploading,
+            sourcePath: job.sourceURL.path,
+            endpointURL: job.endpointURL,
+            routeHeader: job.routeHeader,
+            authMode: job.authMode
+        )
+        fresh.statusDetail = nil
+        preferences.addOrUpdateDrop(fresh)
+
+        pendingDropQueue.append(job)
+        if !isUploading {
+            drainNextUploadBatch()
         }
-        let hostLabel = preferences.endpointHostLabel
-        let totalCount = urls.count
+    }
+
+    private func persistInitialDropRecord(for job: QueuedDropJob) {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: job.sourceURL.path)
+        let size = (attrs?[.size] as? Int64) ?? 0
+        let rawExt = URL(fileURLWithPath: job.displayFilename).pathExtension
+        let ext = rawExt.isEmpty ? "file" : rawExt.lowercased()
+
+        let record = DropRecord(
+            id: job.id,
+            filename: job.displayFilename,
+            byteSize: size,
+            fileExtension: ext,
+            routeLabel: job.destinationLabel,
+            status: .uploading,
+            // Owned temp image dirs are cleaned up after transfer, so don't store a stale retry path.
+            sourcePath: job.ownsTemporaryDirectory == nil ? job.sourceURL.path : nil,
+            endpointURL: job.endpointURL,
+            routeHeader: job.routeHeader,
+            authMode: job.authMode
+        )
+        preferences.addOrUpdateDrop(record)
+    }
+
+    private func drainNextUploadBatch() {
+        guard !isUploading, !pendingDropQueue.isEmpty else { return }
+
+        let batch = pendingDropQueue
+        pendingDropQueue.removeAll()
+
+        let totalCount = batch.count
         let uploadStarted = CFAbsoluteTimeGetCurrent()
+        let batchHostLabel = batch.first?.hostLabel ?? preferences.endpointHostLabel
 
         isUploading = true
         dropPanel.mercuryView.setUploading(true, progress: 0.08)
 
-        Task {
+        activeUploadTask = Task { [weak self] in
+            guard let self else { return }
             var succeeded = 0
+            var lastStatusCode = 200
             var lastError: String?
+            var haltedAuthFailure: (endpoint: String, auth: UploadAuth, message: String)?
 
-            for (idx, fileURL) in urls.enumerated() {
-                let name = fileURL.lastPathComponent
-                let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
-                let size = (attrs?[.size] as? Int64) ?? 0
-                let ext = fileURL.pathExtension.isEmpty ? "file" : fileURL.pathExtension.lowercased()
+            for (idx, job) in batch.enumerated() {
+                defer {
+                    if let tempDir = job.ownsTemporaryDirectory {
+                        try? FileManager.default.removeItem(at: tempDir)
+                    }
+                }
 
-                var record = DropRecord(
-                    filename: name,
-                    byteSize: size,
-                    fileExtension: ext,
-                    routeLabel: destLabel,
-                    status: .uploading,
-                    sourcePath: fileURL.path
-                )
-                preferences.addOrUpdateDrop(record)
+                // If an earlier item in this batch got 401 on the same endpoint/credentials, pause remaining items.
+                if let halted = haltedAuthFailure, halted.endpoint == job.endpointURL, halted.auth == job.auth {
+                    self.markDropFailed(jobID: job.id, detail: halted.message)
+                    continue
+                }
 
-                whisperHUD.show(
+                let name = job.displayFilename
+                self.whisperHUD.show(
                     text: totalCount > 1 ? "[\(idx + 1)/\(totalCount)] \(name)" : name,
                     meta: "0%",
                     tone: .uploading,
-                    anchoredTo: dropPanel.frame,
-                    corner: preferences.corner
+                    anchoredTo: self.dropPanel.frame,
+                    corner: self.preferences.corner
                 )
 
                 do {
-                    let resp = try await uploader.uploadFile(
-                        at: fileURL,
-                        endpointRaw: endpoint,
-                        auth: auth,
-                        routeHeader: routeHeader
+                    let resp = try await self.uploader.uploadFile(
+                        at: job.sourceURL,
+                        displayFilenameOverride: job.displayFilename,
+                        endpointRaw: job.endpointURL,
+                        auth: job.auth,
+                        routeHeader: job.routeHeader
                     ) { [weak self] fileProgress in
                         Task { @MainActor [weak self] in
-                            // Guard prevents late delegate callbacks from stalling the renderer after completion!
                             guard let self, self.isUploading else { return }
                             let overall = (Double(idx) + fileProgress) / Double(totalCount)
                             self.dropPanel.mercuryView.setUploading(true, progress: overall)
@@ -636,61 +860,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                     }
 
                     succeeded += 1
-                    record.status = .delivered
-                    record.statusDetail = "\(resp.statusCode) OK"
-                    preferences.addOrUpdateDrop(record)
+                    lastStatusCode = resp.statusCode
+                    self.markDropDelivered(jobID: job.id, response: resp)
+                } catch let uploadError as DropUploadError {
+                    let msg = uploadError.localizedDescription
+                    lastError = msg
+                    self.markDropFailed(jobID: job.id, detail: msg)
+                    if case .unauthorized = uploadError {
+                        haltedAuthFailure = (job.endpointURL, job.auth, msg)
+                    }
                 } catch {
-                    lastError = error.localizedDescription
-                    record.status = .failed
-                    record.statusDetail = error.localizedDescription
-                    preferences.addOrUpdateDrop(record)
+                    let msg = error.localizedDescription
+                    lastError = msg
+                    self.markDropFailed(jobID: job.id, detail: msg)
                 }
+            }
+
+            // Pause any newly queued jobs that also share the rejected credentials.
+            if let halted = haltedAuthFailure {
+                var remaining: [QueuedDropJob] = []
+                for queued in self.pendingDropQueue {
+                    if queued.endpointURL == halted.endpoint && queued.auth == halted.auth {
+                        self.markDropFailed(jobID: queued.id, detail: halted.message)
+                        if let dir = queued.ownsTemporaryDirectory {
+                            try? FileManager.default.removeItem(at: dir)
+                        }
+                    } else {
+                        remaining.append(queued)
+                    }
+                }
+                self.pendingDropQueue = remaining
             }
 
             // Ensure even a 4ms localhost upload sweeps smoothly to 100% before firing the completion ripple
             if succeeded == totalCount {
-                dropPanel.mercuryView.setUploading(true, progress: 1.0)
+                self.dropPanel.mercuryView.setUploading(true, progress: 1.0)
                 let elapsed = CFAbsoluteTimeGetCurrent() - uploadStarted
                 if elapsed < 0.36 {
                     try? await Task.sleep(nanoseconds: UInt64((0.36 - elapsed) * 1_000_000_000))
                 }
             }
 
-            isUploading = false
+            self.isUploading = false
+            self.activeUploadTask = nil
+
             if succeeded == totalCount {
-                dropPanel.mercuryView.triggerSuccessPulse()
-                let label = totalCount == 1 ? "Sent to \(hostLabel)" : "Sent \(totalCount) files to \(hostLabel)"
-                whisperHUD.show(
+                self.dropPanel.mercuryView.triggerSuccessPulse()
+                let label = totalCount == 1 ? "Sent to \(batchHostLabel)" : "Sent \(totalCount) files to \(batchHostLabel)"
+                self.whisperHUD.show(
                     text: label,
-                    meta: "200 OK",
+                    meta: "\(lastStatusCode) OK",
                     tone: .success,
-                    anchoredTo: dropPanel.frame,
-                    corner: preferences.corner,
+                    anchoredTo: self.dropPanel.frame,
+                    corner: self.preferences.corner,
                     autoHideAfter: 2.4
                 )
             } else {
-                dropPanel.mercuryView.triggerErrorFlash()
-                whisperHUD.show(
+                self.dropPanel.mercuryView.triggerErrorFlash()
+                self.whisperHUD.show(
                     text: lastError ?? "Upload failed",
                     meta: succeeded > 0 ? "\(succeeded)/\(totalCount) sent" : "Retry in Drops",
                     tone: .error,
-                    anchoredTo: dropPanel.frame,
-                    corner: preferences.corner,
+                    anchoredTo: self.dropPanel.frame,
+                    corner: self.preferences.corner,
                     autoHideAfter: 3.4
                 )
             }
 
             // Clean post-drop backdrop refresh after Finder's drag ghost has disappeared
-            if preferences.backdropMode == .snapshotAll {
-                refreshBackdrop(debounceMs: 260)
+            if self.preferences.backdropMode == .snapshotAll && self.backdrop.hasPermission {
+                self.refreshBackdrop(debounceMs: 260)
             }
 
             // Drain any files dropped while this batch was in flight
-            if !pendingDropQueue.isEmpty {
-                let nextBatch = pendingDropQueue
-                pendingDropQueue.removeAll()
-                uploadFiles(nextBatch)
+            if !self.pendingDropQueue.isEmpty {
+                self.drainNextUploadBatch()
             }
         }
+    }
+
+    private func markDropDelivered(jobID: UUID, response: UploadResponse) {
+        guard var record = preferences.recentDrops.first(where: { $0.id == jobID }) else { return }
+        if !response.displayFilename.isEmpty {
+            record.filename = response.displayFilename
+            let ext = URL(fileURLWithPath: response.displayFilename).pathExtension
+            if !ext.isEmpty {
+                record.fileExtension = ext.lowercased()
+            }
+        }
+        record.byteSize = response.byteCount
+        record.status = .delivered
+        record.statusDetail = "\(response.statusCode) OK"
+        preferences.addOrUpdateDrop(record)
+    }
+
+    private func markDropFailed(jobID: UUID, detail: String) {
+        guard var record = preferences.recentDrops.first(where: { $0.id == jobID }) else { return }
+        record.status = .failed
+        record.statusDetail = detail
+        preferences.addOrUpdateDrop(record)
     }
 }

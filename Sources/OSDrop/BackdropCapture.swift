@@ -30,7 +30,7 @@ struct BackdropFrame {
     let luma: Float
 }
 
-private struct RenderedBitmap: @unchecked Sendable {
+private struct RenderedBitmap: Sendable {
     let bytes: [UInt8]
     let width: Int
     let height: Int
@@ -41,19 +41,26 @@ private struct RenderedBitmap: @unchecked Sendable {
 final class BackdropCaptureService: ObservableObject {
     @Published private(set) var status: BackdropSourceStatus = .directWallpaperFallback
     @Published private(set) var hasPermission: Bool = CGPreflightScreenCaptureAccess()
-    @Published private(set) var lastCaptureDate: Date?
 
     private let device: MTLDevice?
     private var captureTask: Task<Void, Never>?
+    private var captureGeneration: UInt64 = 0
 
-    // Double-buffered texture pool (2 textures max -> supports smooth crossfade with zero GPU churn!)
+    // Triple-buffered texture pool so rapid updates never overwrite a texture still in-flight on GPU.
     private var texturePool: [MTLTexture] = []
     private var poolCursor: Int = 0
 
-    // Cached direct-wallpaper URL + image so we don't re-decode disk wallpaper needlessly
-    private var cachedDirectURL: URL?
-    private var cachedDirectDisplayID: CGDirectDisplayID?
+    // Cached direct-wallpaper GPU texture + metadata so cache hits do zero main-thread texture copies.
+    private struct DirectWallpaperCacheKey: Equatable {
+        let url: URL
+        let displayID: CGDirectDisplayID?
+        let screenWidth: Int
+        let screenHeight: Int
+        let modificationDate: Date?
+    }
+    private var cachedDirectKey: DirectWallpaperCacheKey?
     private var cachedDirectBitmap: RenderedBitmap?
+    private var cachedDirectTexture: MTLTexture?
 
     var onBackdropUpdated: ((BackdropFrame?) -> Void)?
 
@@ -66,6 +73,12 @@ final class BackdropCaptureService: ObservableObject {
         hasPermission = CGPreflightScreenCaptureAccess()
     }
 
+    func invalidateDirectWallpaperCache() {
+        cachedDirectKey = nil
+        cachedDirectBitmap = nil
+        cachedDirectTexture = nil
+    }
+
     /// Requests Screen Recording permission (registers OS Drop in System Settings) and opens the Privacy pane.
     func requestPermissionAndOpenSettings() {
         _ = CGRequestScreenCaptureAccess()
@@ -76,7 +89,7 @@ final class BackdropCaptureService: ObservableObject {
     }
 
     /// Coalesced one-shot backdrop refresh (never starts a persistent SCStream -> zero recording dot!).
-    /// - `fullScreen`: set `true` only while actively dragging Mercury Well across the desktop so it has
+    /// - `fullScreen`: set `true` only while actively dragging OS Drop across the desktop so it has
     ///   pixels anywhere on screen; defaults to `false` for crisp 2x Retina cropped snapshots (~18x faster).
     func scheduleRefresh(
         for screen: NSScreen,
@@ -87,17 +100,20 @@ final class BackdropCaptureService: ObservableObject {
         probePermission: Bool = false
     ) {
         captureTask?.cancel()
+        captureGeneration &+= 1
+        let gen = captureGeneration
         captureTask = Task { [weak self] in
             if debounceMs > 0 {
                 try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
             }
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.captureGeneration == gen else { return }
             await self.performCapture(
                 for: screen,
                 windowFrame: windowFrame,
                 mode: mode,
                 fullScreen: fullScreen,
-                probePermission: probePermission
+                probePermission: probePermission,
+                generation: gen
             )
         }
     }
@@ -107,8 +123,10 @@ final class BackdropCaptureService: ObservableObject {
         windowFrame: CGRect,
         mode: BackdropMode,
         fullScreen: Bool,
-        probePermission: Bool
+        probePermission: Bool,
+        generation: UInt64
     ) async {
+        guard !Task.isCancelled, generation == captureGeneration else { return }
         refreshPermissionState()
         let screenFrame = screen.frame
         let displayID = screen.displayID
@@ -121,7 +139,8 @@ final class BackdropCaptureService: ObservableObject {
                 for: screen,
                 windowFrame: windowFrame,
                 displayID: displayID,
-                newStatus: .directWallpaperFallback
+                newStatus: .directWallpaperFallback,
+                generation: generation
             )
             return
         }
@@ -134,7 +153,7 @@ final class BackdropCaptureService: ObservableObject {
             return
         }
 
-        // Compute tight padded 2x Retina sourceRect around Mercury Well (or full display during drag)
+        // Compute tight padded 2x Retina sourceRect around OS Drop (or full display during drag)
         let captureRect: CGRect
         if fullScreen {
             captureRect = fullDisplayRect
@@ -146,13 +165,13 @@ final class BackdropCaptureService: ObservableObject {
         }
 
         // Mode 2: One-shot ScreenCaptureKit snapshot (macOS 14+ SCScreenshotManager — zero persistent indicator!)
-        if let snapshot = await captureSnapshot(
+        if let snapshot = await Self.captureSnapshot(
             displayID: displayID,
             captureRect: captureRect,
             backingScale: backingScale,
             wallpaperOnly: mode == .snapshotWallpaper
         ) {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == captureGeneration else { return }
             hasPermission = true
             let normInCapture = DropCorner.normalizedRect(
                 windowFrame: windowFrame,
@@ -165,20 +184,20 @@ final class BackdropCaptureService: ObservableObject {
                 Self.rasterizeAndMeasure(image: snapshot, normalizedWellRect: normInCapture)
             }.value
 
-            guard !Task.isCancelled, let bitmap else { return }
-            if let tex = uploadReusableTexture(bitmap: bitmap) {
+            guard !Task.isCancelled, generation == captureGeneration else { return }
+            if let bitmap, let tex = uploadReusableTexture(bitmap: bitmap) {
                 status = mode == .snapshotWallpaper ? .snapshotWallpaperOnly : .snapshotBehindWindow
-                lastCaptureDate = Date()
                 onBackdropUpdated?(BackdropFrame(
                     texture: tex,
                     captureRect: captureRect,
                     displayID: displayID,
                     luma: bitmap.luma
                 ))
+                return
             }
-            return
         }
 
+        guard !Task.isCancelled, generation == captureGeneration else { return }
         // Graceful fallback to transparent glass if snapshot failed or permission was denied
         refreshPermissionState()
         status = hasPermission ? .unavailable : .permissionNeeded
@@ -189,10 +208,13 @@ final class BackdropCaptureService: ObservableObject {
         for screen: NSScreen,
         windowFrame: CGRect,
         displayID: CGDirectDisplayID?,
-        newStatus: BackdropSourceStatus
+        newStatus: BackdropSourceStatus,
+        generation: UInt64
     ) async {
+        guard !Task.isCancelled, generation == captureGeneration else { return }
         guard let url = NSWorkspace.shared.desktopImageURL(for: screen) else {
             status = newStatus == .permissionNeeded ? .permissionNeeded : .unavailable
+            onBackdropUpdated?(nil)
             return
         }
 
@@ -200,39 +222,55 @@ final class BackdropCaptureService: ObservableObject {
         let scale = min(screen.backingScaleFactor, 1.5)
         let fullDisplayRect = CGRect(origin: .zero, size: screenFrame.size)
         let norm = DropCorner.normalizedRect(windowFrame: windowFrame, screenFrame: screenFrame, inCaptureRect: fullDisplayRect)
+        let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        let key = DirectWallpaperCacheKey(
+            url: url,
+            displayID: displayID,
+            screenWidth: Int(round(screenFrame.width)),
+            screenHeight: Int(round(screenFrame.height)),
+            modificationDate: modDate
+        )
 
-        let bitmap: RenderedBitmap?
-        if cachedDirectURL == url, cachedDirectDisplayID == displayID, let cached = cachedDirectBitmap {
-            let luma = Self.computeLuminance(bytes: cached.bytes, width: cached.width, height: cached.height, normRect: norm)
-            bitmap = RenderedBitmap(bytes: cached.bytes, width: cached.width, height: cached.height, luma: luma)
-        } else {
-            let decoded = await Task.detached(priority: .userInitiated) {
-                Self.decodeDirectWallpaper(url: url, screenSize: screenFrame.size, scale: scale, normRect: norm)
-            }.value
-            if let decoded {
-                cachedDirectURL = url
-                cachedDirectDisplayID = displayID
-                cachedDirectBitmap = decoded
-            }
-            bitmap = decoded
-        }
-
-        guard !Task.isCancelled else { return }
-        guard let bitmap, let tex = uploadReusableTexture(bitmap: bitmap) else {
-            status = newStatus == .permissionNeeded ? .permissionNeeded : .unavailable
+        if cachedDirectKey == key, let cachedBitmap = cachedDirectBitmap, let cachedTex = cachedDirectTexture {
+            let luma = Self.computeLuminance(
+                bytes: cachedBitmap.bytes,
+                width: cachedBitmap.width,
+                height: cachedBitmap.height,
+                normRect: norm
+            )
+            status = newStatus
+            onBackdropUpdated?(BackdropFrame(
+                texture: cachedTex,
+                captureRect: fullDisplayRect,
+                displayID: displayID,
+                luma: luma
+            ))
             return
         }
+
+        let decoded = await Task.detached(priority: .userInitiated) {
+            Self.decodeDirectWallpaper(url: url, screenSize: screenFrame.size, scale: scale, normRect: norm)
+        }.value
+
+        guard !Task.isCancelled, generation == captureGeneration else { return }
+        guard let decoded, let tex = makeDedicatedTexture(bitmap: decoded) else {
+            status = newStatus == .permissionNeeded ? .permissionNeeded : .unavailable
+            onBackdropUpdated?(nil)
+            return
+        }
+        cachedDirectKey = key
+        cachedDirectBitmap = decoded
+        cachedDirectTexture = tex
         status = newStatus
-        lastCaptureDate = Date()
         onBackdropUpdated?(BackdropFrame(
             texture: tex,
             captureRect: fullDisplayRect,
             displayID: displayID,
-            luma: bitmap.luma
+            luma: decoded.luma
         ))
     }
 
-    private func captureSnapshot(
+    private nonisolated static func captureSnapshot(
         displayID: CGDirectDisplayID?,
         captureRect: CGRect,
         backingScale: CGFloat,
@@ -286,15 +324,15 @@ final class BackdropCaptureService: ObservableObject {
         }
     }
 
-    /// Reuses a 2-slot Metal texture pool so crossfade never overwrites the previous frame's texture
-    /// while eliminating repeated GPU allocations.
+    /// Reuses a 3-slot Metal texture pool so crossfades and rapid updates never overwrite
+    /// a texture still referenced by an in-flight GPU command buffer.
     private func uploadReusableTexture(bitmap: RenderedBitmap) -> MTLTexture? {
-        guard let device else { return nil }
+        guard device != nil else { return nil }
         let w = bitmap.width
         let h = bitmap.height
         guard w > 0, h > 0 else { return nil }
 
-        let slot = poolCursor % 2
+        let slot = poolCursor % 3
         poolCursor += 1
 
         var texture: MTLTexture?
@@ -306,35 +344,46 @@ final class BackdropCaptureService: ObservableObject {
         }
 
         if texture == nil {
-            let desc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .bgra8Unorm,
-                width: w,
-                height: h,
-                mipmapped: false
-            )
-            desc.usage = .shaderRead
-            guard let created = device.makeTexture(descriptor: desc) else { return nil }
+            guard let created = makeDedicatedTexture(bitmap: bitmap) else { return nil }
             if slot < texturePool.count {
                 texturePool[slot] = created
             } else {
                 texturePool.append(created)
             }
-            texture = created
+            return created
         }
 
         guard let target = texture else { return nil }
-        let bytesPerRow = w * 4
+        uploadBytes(bitmap: bitmap, into: target)
+        return target
+    }
+
+    private func makeDedicatedTexture(bitmap: RenderedBitmap) -> MTLTexture? {
+        guard let device, bitmap.width > 0, bitmap.height > 0 else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: bitmap.width,
+            height: bitmap.height,
+            mipmapped: false
+        )
+        desc.usage = .shaderRead
+        guard let created = device.makeTexture(descriptor: desc) else { return nil }
+        uploadBytes(bitmap: bitmap, into: created)
+        return created
+    }
+
+    private func uploadBytes(bitmap: RenderedBitmap, into target: MTLTexture) {
+        let bytesPerRow = bitmap.width * 4
         bitmap.bytes.withUnsafeBytes { ptr in
             if let base = ptr.baseAddress {
                 target.replace(
-                    region: MTLRegionMake2D(0, 0, w, h),
+                    region: MTLRegionMake2D(0, 0, bitmap.width, bitmap.height),
                     mipmapLevel: 0,
                     withBytes: base,
                     bytesPerRow: bytesPerRow
                 )
             }
         }
-        return target
     }
 
     // MARK: - Off-Main-Thread Image Processing

@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import UniformTypeIdentifiers
 
-public struct SignedPayloadMetadata: Equatable {
+public struct SignedPayloadMetadata: Equatable, Sendable {
     public let webhookID: String
     public let timestamp: String
     public let signature: String?
@@ -18,21 +18,23 @@ public struct SignedPayloadMetadata: Equatable {
     }
 }
 
-public enum WebhookSignerError: LocalizedError {
+public enum WebhookSignerError: LocalizedError, Sendable {
     case invalidEndpoint(String)
     case unreadableFile(URL)
+    case cancelled
 
     public var errorDescription: String? {
         switch self {
         case .invalidEndpoint(let reason): return reason
         case .unreadableFile(let url): return "Could not read file: \(url.lastPathComponent)"
+        case .cancelled: return "Upload was cancelled."
         }
     }
 }
 
 public enum WebhookSigner {
     /// Validates an endpoint URL.
-    /// Allows HTTPS anywhere, and HTTP on localhost / 127.0.0.1 / ::1 / *.local / *.internal for local/home OS dev.
+    /// Allows HTTPS anywhere, and HTTP on localhost / 127.0.0.1 / ::1 / *.local / *.internal / *.test for local dev.
     public static func validateEndpoint(_ raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -60,9 +62,9 @@ public enum WebhookSigner {
         return nil
     }
 
-    /// Computes Standard Webhooks v1 HMAC-SHA256 signature matching Laravel OS / receipt-importer:
+    /// Computes OS Drop / Laravel OS custom webhook v1 HMAC-SHA256 signature (UTF-8 key, lowercase hex):
     ///   input = "{webhookID}.{timestamp}." + rawBodyBytes
-    ///   header = "v1," + lowercaseHex(HMAC-SHA256(secret, input))
+    ///   header = "v1," + lowercaseHex(HMAC-SHA256(utf8(secret), input))
     public static func sign(
         data: Data,
         secret: String,
@@ -114,6 +116,9 @@ public enum WebhookSigner {
         var totalBytes: Int64 = 0
 
         while true {
+            if Task.isCancelled {
+                throw WebhookSignerError.cancelled
+            }
             let chunk: Data
             do {
                 guard let read = try handle.read(upToCount: chunkSize), !read.isEmpty else {

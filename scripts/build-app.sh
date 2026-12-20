@@ -22,7 +22,7 @@ done
 
 APP_VERSION="${APP_VERSION:-$(tr -d '[:space:]' < "$ROOT/VERSION")}"
 APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-$APP_VERSION}"
-if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-].+)?$ ]]; then
+if [[ ! "$APP_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)([+-].+)?$ ]]; then
   echo "error: invalid APP_VERSION '$APP_VERSION'" >&2
   exit 1
 fi
@@ -74,7 +74,7 @@ cp "$METAL_SRC" "$RES_DIR/MercuryWell.metal"
 
 # Generate bespoke Mercury Well macOS .icns app icon
 if command -v iconutil >/dev/null 2>&1; then
-  echo "▸ Generating Mercury Well app icon..."
+  echo "▸ Generating OS Drop app icon..."
   ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
   rm -rf "$ICONSET_DIR"
   swift "$ROOT/scripts/generate-icon.swift" "$ICONSET_DIR"
@@ -116,7 +116,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>OS Drop captures a one-shot snapshot of the desktop behind Mercury Well so the liquid refraction matches your wallpaper and windows without continuous recording.</string>
+    <string>OS Drop captures a one-shot snapshot of the desktop behind the drop zone so the liquid refraction matches your wallpaper and windows without continuous recording.</string>
 </dict>
 </plist>
 PLIST

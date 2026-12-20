@@ -3,6 +3,34 @@ import ServiceManagement
 import SwiftUI
 import OSDropCore
 
+// MARK: - Design Tokens
+
+private enum PopoverTheme {
+    static let width: CGFloat = 356
+    static let height: CGFloat = 544
+    static let horizontalInset: CGFloat = 14
+
+    static let surface = Color(red: 30 / 255, green: 30 / 255, blue: 32 / 255)
+    static let heroSurface = Color(red: 21 / 255, green: 21 / 255, blue: 23 / 255)
+    static let cardFill = Color.white.opacity(0.05)
+    static let cardBorder = Color.white.opacity(0.08)
+    static let hairline = Color.white.opacity(0.10)
+    static let footerDivider = Color.white.opacity(0.08)
+
+    static let textPrimary = Color.white.opacity(0.92)
+    static let textRow = Color.white.opacity(0.88)
+    static let textSecondary = Color.white.opacity(0.50)
+    static let textValue = Color.white.opacity(0.60)
+    static let textSubtle = Color.white.opacity(0.45)
+    static let textFooter = Color.white.opacity(0.40)
+
+    static let accentBlue = Color(red: 10 / 255, green: 132 / 255, blue: 255 / 255)
+    static let linkBlue = Color(red: 64 / 255, green: 156 / 255, blue: 255 / 255)
+    static let guideAmber = Color(red: 240 / 255, green: 176 / 255, blue: 58 / 255)
+}
+
+// MARK: - Controller
+
 @MainActor
 final class SettingsController: ObservableObject {
     let preferences: DropPreferences
@@ -13,34 +41,45 @@ final class SettingsController: ObservableObject {
 
     @Published var selectedTab: Tab = .destination
     @Published var showKey: Bool = false
+    @Published var signingKeyDraft: String = ""
     @Published var handshakeStatus: HandshakeResult?
     @Published var testingHandshake: Bool = false
     @Published var signingIn: Bool = false
     @Published var signInError: String?
     @Published var launchAtLogin: Bool = false
+    @Published var launchAtLoginNotice: String?
     @Published var updateInfo: UpdateInfo?
     @Published var checkingForUpdates: Bool = false
     @Published var installingUpdate: Bool = false
+    @Published var installingVersion: String?
     @Published var updateProgress: UpdateDownloadProgress?
     @Published var updateInstallError: String?
 
+    private var accountGeneration: UInt64 = 0
+    private var updateCheckGeneration: UInt64 = 0
     private var signInTask: Task<Void, Never>?
+    private var handshakeTask: Task<Void, Never>?
+    private var manualUpdateTask: Task<Void, Never>?
     private var backgroundUpdateTask: Task<Void, Never>?
 
     var currentVersion: String { AppUpdater.bundleShortVersion() }
 
     var onLayoutChanged: (() -> Void)?
+    var onRendererSettingsChanged: (() -> Void)?
+    var onCornerChanged: (() -> Void)?
     var onBackdropModeChanged: (() -> Void)?
     var onWindowLayerChanged: (() -> Void)?
     var onMenuBarVisibilityChanged: (() -> Void)?
     var onRefreshBackdrop: (() -> Void)?
     var onRetryDrop: ((DropRecord) -> Void)?
+    var hasActiveUploads: (() -> Bool)?
     var onQuit: (() -> Void)?
 
     enum Tab: String, CaseIterable, Identifiable {
         case destination = "Destination"
         case recent = "Drops"
         case appearance = "Appearance"
+        case updates = "Updates"
 
         var id: String { rawValue }
     }
@@ -57,11 +96,65 @@ final class SettingsController: ObservableObject {
         self.uploader = uploader
         self.oauthClient = oauthClient
         self.updater = updater
-        self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        self.signingKeyDraft = preferences.signingKey
+        refreshSystemStatuses()
     }
 
     deinit {
+        signInTask?.cancel()
+        handshakeTask?.cancel()
+        manualUpdateTask?.cancel()
         backgroundUpdateTask?.cancel()
+    }
+
+    func stopBackgroundTasks() {
+        signInTask?.cancel()
+        handshakeTask?.cancel()
+        manualUpdateTask?.cancel()
+        backgroundUpdateTask?.cancel()
+        signInTask = nil
+        handshakeTask = nil
+        manualUpdateTask = nil
+        backgroundUpdateTask = nil
+    }
+
+    func refreshSystemStatuses() {
+        let status = SMAppService.mainApp.status
+        launchAtLogin = (status == .enabled)
+        if status == .requiresApproval {
+            launchAtLoginNotice = "Approve OS Drop in System Settings → General → Login Items."
+        } else if launchAtLoginNotice?.contains("Login Items") == true {
+            launchAtLoginNotice = nil
+        }
+    }
+
+    func invalidateAccountOperations() {
+        accountGeneration &+= 1
+        signInTask?.cancel()
+        signInTask = nil
+        handshakeTask?.cancel()
+        handshakeTask = nil
+        signingIn = false
+        testingHandshake = false
+        handshakeStatus = nil
+        signInError = nil
+    }
+
+    func switchAuthMode(to mode: AuthMode) {
+        guard preferences.authMode != mode else { return }
+        if preferences.authMode == .customWebhook {
+            commitSigningKeyDraft()
+        }
+        invalidateAccountOperations()
+        preferences.authMode = mode
+        if mode == .customWebhook {
+            signingKeyDraft = preferences.signingKey
+        }
+    }
+
+    func commitSigningKeyDraft() {
+        guard signingKeyDraft != preferences.signingKey else { return }
+        _ = preferences.updateSigningKey(signingKeyDraft)
     }
 
     func startBackgroundUpdateChecks() {
@@ -71,9 +164,12 @@ final class SettingsController: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(AppUpdater.initialCheckDelaySeconds * 1_000_000_000))
             while !Task.isCancelled {
                 guard let self else { return }
-                let info = await self.updater.checkNow()
-                if !Task.isCancelled {
-                    self.updateInfo = info
+                if !self.checkingForUpdates && !self.installingUpdate {
+                    let gen = self.updateCheckGeneration
+                    let info = await self.updater.checkNow()
+                    if !Task.isCancelled && gen == self.updateCheckGeneration && !self.checkingForUpdates && !self.installingUpdate {
+                        self.updateInfo = info
+                    }
                 }
                 try? await Task.sleep(nanoseconds: UInt64(AppUpdater.checkIntervalSeconds * 1_000_000_000))
             }
@@ -82,33 +178,46 @@ final class SettingsController: ObservableObject {
 
     func checkForUpdates() {
         guard !checkingForUpdates, !installingUpdate else { return }
+        updateCheckGeneration &+= 1
+        let gen = updateCheckGeneration
         checkingForUpdates = true
         updateInstallError = nil
-        Task {
-            let info = await updater.checkNow()
-            updateInfo = info
-            checkingForUpdates = false
+        manualUpdateTask?.cancel()
+        manualUpdateTask = Task { [weak self] in
+            guard let self else { return }
+            let info = await self.updater.checkNow()
+            guard !Task.isCancelled, gen == self.updateCheckGeneration else { return }
+            self.updateInfo = info
+            self.checkingForUpdates = false
         }
     }
 
     func installAvailableUpdate() {
         guard !installingUpdate, let targetVersion = updateInfo?.newVersion else { return }
+        if hasActiveUploads?() == true {
+            updateInstallError = "Wait for active drops to finish before installing v\(targetVersion)."
+            return
+        }
         installingUpdate = true
+        installingVersion = targetVersion
         updateProgress = nil
         updateInstallError = nil
 
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
-                _ = try await updater.downloadAndInstall(expectedVersion: targetVersion) { [weak self] progress in
+                _ = try await self.updater.downloadAndInstall(expectedVersion: targetVersion) { [weak self] progress in
                     Task { @MainActor [weak self] in
-                        self?.updateProgress = progress
+                        guard let self, self.installingUpdate else { return }
+                        self.updateProgress = progress
                     }
                 }
                 NSApp.terminate(nil)
             } catch {
-                installingUpdate = false
-                updateProgress = nil
-                updateInstallError = error.localizedDescription
+                self.installingUpdate = false
+                self.installingVersion = nil
+                self.updateProgress = nil
+                self.updateInstallError = error.localizedDescription
             }
         }
     }
@@ -119,57 +228,90 @@ final class SettingsController: ObservableObject {
     }
 
     func startOAuthSignIn() {
-        signInTask?.cancel()
-        signingIn = true
-        signInError = nil
-        handshakeStatus = nil
+        let rawURL = preferences.osBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawURL.isEmpty else {
+            signInError = "Enter your Laravel OS server URL first."
+            return
+        }
 
-        let rawURL = preferences.osBaseURL
+        invalidateAccountOperations()
+        let gen = accountGeneration
+        signingIn = true
+
         let macName = Host.current().localizedName ?? "Mac"
         let clientName = "OS Drop (\(macName))"
 
-        signInTask = Task {
+        signInTask = Task { [weak self] in
+            guard let self else { return }
             do {
-                let result = try await oauthClient.signIn(
+                let result = try await self.oauthClient.signIn(
                     rawBaseURL: rawURL,
                     clientName: clientName
                 ) { authURL in
-                    DispatchQueue.main.async {
+                    await MainActor.run {
                         NSWorkspace.shared.open(authURL)
                     }
                 }
-                guard !Task.isCancelled else { return }
-                preferences.applyOAuthSignIn(result)
-                signingIn = false
-                signInError = nil
-                handshakeStatus = HandshakeResult(ok: true, statusCode: 200, latencyMs: 0, message: "Connected")
+                guard !Task.isCancelled, gen == self.accountGeneration else { return }
+                guard self.preferences.applyOAuthSignIn(result) else {
+                    self.signingIn = false
+                    self.signInError = self.preferences.lastKeychainError ?? "Could not save session token to Keychain."
+                    return
+                }
+                self.signingIn = false
+                self.signInError = nil
+                self.handshakeStatus = HandshakeResult(
+                    ok: true,
+                    statusCode: 200,
+                    latencyMs: 0,
+                    message: result.profileVerified ? "Connected" : "Connected (default Inbox)"
+                )
             } catch is CancellationError {
-                signingIn = false
+                if gen == self.accountGeneration {
+                    self.signingIn = false
+                }
+            } catch OAuthClientError.cancelled {
+                if gen == self.accountGeneration {
+                    self.signingIn = false
+                }
             } catch {
-                signingIn = false
-                signInError = error.localizedDescription
+                guard gen == self.accountGeneration else { return }
+                self.signingIn = false
+                self.signInError = error.localizedDescription
             }
         }
     }
 
     func cancelOAuthSignIn() {
-        signInTask?.cancel()
-        signInTask = nil
-        signingIn = false
+        invalidateAccountOperations()
     }
 
     func signOut() {
         let token = preferences.oauthAccessToken
         let revokeURL = preferences.oauthRevocationEndpoint
-        preferences.clearOAuthSession()
-        handshakeStatus = nil
-        signInError = nil
-        Task {
-            await oauthClient.revoke(revocationEndpoint: revokeURL, token: token)
+        invalidateAccountOperations()
+        let gen = accountGeneration
+        let clearedLocally = preferences.clearOAuthSession()
+        if !clearedLocally {
+            signInError = preferences.lastKeychainError ?? "Signed out in memory, but Keychain token deletion failed."
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            let revokedRemotely = await self.oauthClient.revoke(revocationEndpoint: revokeURL, token: token)
+            guard !revokedRemotely, gen == self.accountGeneration else { return }
+            if self.signInError == nil {
+                self.signInError = "Signed out locally, but Laravel OS could not confirm remote token revocation."
+            }
         }
     }
 
     func runHandshake() {
+        if preferences.authMode == .customWebhook {
+            commitSigningKeyDraft()
+        }
+        handshakeTask?.cancel()
+        accountGeneration &+= 1
+        let gen = accountGeneration
         testingHandshake = true
         handshakeStatus = nil
         signInError = nil
@@ -179,216 +321,371 @@ final class SettingsController: ObservableObject {
             let endpoint = preferences.discoveredDropsEndpoint
             let token = preferences.oauthAccessToken
             let base = preferences.osBaseURL
-            Task {
-                let res = await uploader.testHandshake(endpointRaw: endpoint, auth: .bearer(token))
-                if res.ok, let baseURL = OAuthClient.normalizeBaseURL(base) {
-                    let meURL = baseURL.appendingPathComponent("api/me").absoluteString
-                    if let snap = try? await oauthClient.fetchAccount(
-                        meEndpoint: meURL,
-                        token: token,
-                        fallbackDropsEndpoint: endpoint
-                    ) {
-                        preferences.applyAccountSnapshot(snap)
+            let discoveredMe = preferences.oauthUserinfoEndpoint
+            handshakeTask = Task { [weak self] in
+                guard let self else { return }
+                let res = await self.uploader.testHandshake(endpointRaw: endpoint, auth: .bearer(token))
+                guard !Task.isCancelled, gen == self.accountGeneration else { return }
+
+                if res.ok {
+                    let meURL: String? = if !discoveredMe.isEmpty {
+                        discoveredMe
+                    } else if let baseURL = OAuthClient.normalizeBaseURL(base) {
+                        baseURL.appendingPathComponent("api/me").absoluteString
+                    } else {
+                        nil
+                    }
+                    if let meURL {
+                        do {
+                            let snap = try await self.oauthClient.fetchAccount(
+                                meEndpoint: meURL,
+                                token: token,
+                                fallbackDropsEndpoint: endpoint
+                            )
+                            guard !Task.isCancelled, gen == self.accountGeneration else { return }
+                            self.preferences.applyAccountSnapshot(snap)
+                        } catch OAuthClientError.unauthorized {
+                            guard gen == self.accountGeneration else { return }
+                            self.signInError = "Token was revoked on Laravel OS — sign in again."
+                        } catch {
+                            // Keep existing destinations if /api/me is temporarily unreachable.
+                        }
                     }
                 } else if res.statusCode == 401 {
-                    signInError = "Token was revoked on Laravel OS — sign in again."
+                    self.signInError = "Token was revoked on Laravel OS — sign in again."
                 }
-                testingHandshake = false
-                handshakeStatus = res
+                guard !Task.isCancelled, gen == self.accountGeneration else { return }
+                self.testingHandshake = false
+                self.handshakeStatus = res
             }
         case .customWebhook:
             let endpoint = preferences.endpointURL
             let key = preferences.signingKey
-            Task {
-                let res = await uploader.testHandshake(endpointRaw: endpoint, auth: .hmacSecret(key))
-                testingHandshake = false
-                handshakeStatus = res
+            handshakeTask = Task { [weak self] in
+                guard let self else { return }
+                let res = await self.uploader.testHandshake(endpointRaw: endpoint, auth: .hmacSecret(key))
+                guard !Task.isCancelled, gen == self.accountGeneration else { return }
+                self.testingHandshake = false
+                self.handshakeStatus = res
             }
         }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
+        launchAtLoginNotice = nil
         do {
             if enabled {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            refreshSystemStatuses()
         } catch {
-            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            refreshSystemStatuses()
+            launchAtLoginNotice = "Could not update Login Items: \(error.localizedDescription)"
         }
     }
 }
+
+// MARK: - Main Popover Shell
 
 struct SettingsPopoverView: View {
     @ObservedObject var controller: SettingsController
     @ObservedObject var prefs: DropPreferences
     @ObservedObject var backdrop: BackdropCaptureService
 
-    init(controller: SettingsController) {
+    /// Forces the macOS blue focus ring on the Server URL field for static snapshot testing.
+    let previewFocusURLField: Bool
+
+    @FocusState private var isURLFieldFocused: Bool
+    @FocusState private var isSigningKeyFocused: Bool
+
+    private static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoBasicFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let mediumDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .none
+        return df
+    }()
+
+    init(controller: SettingsController, previewFocusURLField: Bool = false) {
         self.controller = controller
         self.prefs = controller.preferences
         self.backdrop = controller.backdrop
+        self.previewFocusURLField = previewFocusURLField
     }
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider().opacity(0.22)
-            tabPicker
-            if let update = controller.updateInfo, update.available, let newVer = update.newVersion, controller.selectedTab != .appearance {
-                Divider().opacity(0.15)
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(Color.blue)
-                        .frame(width: 6, height: 6)
-                    Text("OS Drop v\(newVer) available")
-                        .font(.system(size: 11, weight: .medium))
-                    Spacer()
-                    Button("View") {
-                        controller.selectedTab = .appearance
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.blue.opacity(0.25)))
-                    .foregroundStyle(Color(red: 0.68, green: 0.84, blue: 1.0))
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(Color.blue.opacity(0.08))
-            }
-            Divider().opacity(0.15)
+            tabBar
 
-            ScrollView {
-                Group {
-                    switch controller.selectedTab {
-                    case .destination:
-                        destinationPane
-                    case .recent:
-                        recentDropsPane
-                    case .appearance:
-                        appearancePane
-                    }
+            Group {
+                switch controller.selectedTab {
+                case .destination:
+                    destinationPane
+                case .recent:
+                    recentDropsPane
+                case .appearance:
+                    appearancePane
+                case .updates:
+                    updatesPane
                 }
-                .padding(14)
-                .frame(width: 356, alignment: .leading)
             }
-            .frame(maxHeight: 384)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
-            Divider().opacity(0.2)
             footer
         }
-        .frame(width: 356)
+        .frame(width: PopoverTheme.width, height: PopoverTheme.height)
+        .background(PopoverTheme.surface)
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - Header & Tabs
+    // MARK: - Header & Segmented Tabs
 
     private var header: some View {
         HStack(spacing: 8) {
             ZStack {
                 Circle()
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [.white.opacity(0.18), .white.opacity(0.55)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1.25
-                    )
+                    .strokeBorder(Color.white.opacity(0.55), lineWidth: 1.5)
                     .frame(width: 18, height: 18)
                 Circle()
-                    .fill(.black.opacity(0.85))
-                    .frame(width: 10, height: 10)
+                    .fill(Color(red: 12 / 255, green: 12 / 255, blue: 13 / 255))
+                    .frame(width: 11, height: 11)
             }
 
             Text("OS Drop")
-                .font(.system(size: 13.5, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.90))
 
             Spacer()
 
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Circle()
-                    .fill(prefs.isConfigured ? Color.green : Color.orange)
+                    .fill(prefs.isConfigured ? Color.green : Color.white.opacity(0.28))
                     .frame(width: 6, height: 6)
-                Text(prefs.isConfigured ? prefs.endpointHostLabel : "Sign In")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                Text(prefs.isConfigured ? prefs.endpointHostLabel : "Not connected")
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(PopoverTheme.textSecondary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Capsule().fill(.white.opacity(0.07)))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.horizontal, PopoverTheme.horizontalInset)
+        .frame(height: 44)
     }
 
-    private var tabPicker: some View {
-        HStack(spacing: 4) {
-            ForEach(SettingsController.Tab.allCases) { tab in
-                Button {
-                    controller.selectedTab = tab
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(tab.rawValue)
-                        if tab == .recent && !prefs.recentDrops.isEmpty {
-                            Text("\(prefs.recentDrops.count)")
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 4.5)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(.white.opacity(0.12)))
-                        }
-                    }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(controller.selectedTab == tab ? .white.opacity(0.14) : .clear)
-                    )
-                    .foregroundStyle(controller.selectedTab == tab ? .primary : .secondary)
+    private var tabBar: some View {
+        MacSegmentedControl(
+            items: SettingsController.Tab.allCases,
+            selection: $controller.selectedTab,
+            style: .topBar
+        ) { tab in
+            HStack(spacing: 4) {
+                Text(tab.rawValue)
+                if tab == .recent && !prefs.recentDrops.isEmpty {
+                    Text("\(prefs.recentDrops.count)")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                } else if tab == .updates && controller.updateInfo?.available == true {
+                    Circle()
+                        .fill(PopoverTheme.accentBlue)
+                        .frame(width: 5, height: 5)
                 }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
             }
         }
-        .padding(4)
-        .background(RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.05)))
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.horizontal, PopoverTheme.horizontalInset)
+        .padding(.bottom, 14)
     }
 
-    // MARK: - Destination Pane (OAuth Primary + Custom Webhook Fallback)
+    // MARK: - Destination Pane
 
     private var destinationPane: some View {
-        Group {
-            if prefs.authMode == .laravelOS {
-                laravelOSPane
-            } else {
-                customWebhookPane
+        ScrollView(.vertical, showsIndicators: false) {
+            Group {
+                if prefs.authMode == .laravelOS {
+                    laravelOSPane
+                } else {
+                    customWebhookPane
+                }
             }
+            .padding(.horizontal, PopoverTheme.horizontalInset)
+            .padding(.bottom, 12)
+            .frame(width: PopoverTheme.width, alignment: .leading)
         }
     }
 
     private var laravelOSPane: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
             if prefs.isSignedInToOS {
-                // Connected account summary card
-                VStack(alignment: .leading, spacing: 8) {
+                connectedLaravelOSView
+            } else {
+                Text("Connect to Laravel OS")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(PopoverTheme.textPrimary)
+
+                Text("Files you drop go straight to your Inbox.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(PopoverTheme.textSecondary)
+                    .padding(.top, 4)
+
+                Text("Server URL")
+                    .font(.system(size: 11))
+                    .foregroundStyle(PopoverTheme.textSecondary)
+                    .padding(.top, 20)
+                    .padding(.bottom, 5)
+
+                let focused = isURLFieldFocused || previewFocusURLField
+                ZStack(alignment: .leading) {
+                    if prefs.osBaseURL.isEmpty {
+                        Text(verbatim: "https://os.yourdomain.com")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.white.opacity(0.28))
+                            .allowsHitTesting(false)
+                    }
+                    TextField("", text: $prefs.osBaseURL)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.white.opacity(0.90))
+                        .focused($isURLFieldFocused)
+                        .onChange(of: prefs.osBaseURL) { _, _ in
+                            if controller.signingIn || controller.testingHandshake || controller.handshakeStatus != nil {
+                                controller.invalidateAccountOperations()
+                            }
+                        }
+                        .onSubmit {
+                            if !controller.signingIn {
+                                controller.startOAuthSignIn()
+                            }
+                        }
+                }
+                .padding(.horizontal, 7)
+                .frame(height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color.white.opacity(0.05))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6.5)
+                        .stroke(PopoverTheme.accentBlue.opacity(focused ? 0.45 : 0), lineWidth: 3)
+                        .padding(-1.5)
+                )
+                .onAppear {
+                    if !prefs.isSignedInToOS && prefs.authMode == .laravelOS {
+                        isURLFieldFocused = true
+                    }
+                }
+
+                if controller.signingIn {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Approve in your browser…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(PopoverTheme.textSecondary)
+                        Spacer()
+                        Button("Cancel") {
+                            controller.cancelOAuthSignIn()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(PopoverTheme.linkBlue)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(PopoverTheme.cardFill)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .strokeBorder(PopoverTheme.cardBorder, lineWidth: 0.5)
+                            )
+                    )
+                    .padding(.top, 14)
+                } else {
+                    Button {
+                        controller.startOAuthSignIn()
+                    } label: {
+                        Text("Sign In…")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(PopoverTheme.accentBlue)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .fill(
+                                                LinearGradient(
+                                                    colors: [.white.opacity(0.12), .clear],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                )
+                                            )
+                                    )
+                            )
+                            .shadow(color: .black.opacity(0.30), radius: 1, x: 0, y: 0.5)
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .padding(.top, 14)
+                }
+
+                if let err = controller.signInError ?? prefs.lastKeychainError {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 10)
+                }
+
+                HStack {
+                    Spacer()
+                    Button("Use a Custom Webhook…") {
+                        controller.switchAuthMode(to: .customWebhook)
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .font(.system(size: 12))
+                    .foregroundStyle(PopoverTheme.linkBlue)
+                    Spacer()
+                }
+                .padding(.top, 12)
+            }
+        }
+    }
+
+    private var connectedLaravelOSView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            MacGroupedCard {
+                VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .center, spacing: 8) {
                         Circle()
                             .fill(Color.green)
                             .frame(width: 7, height: 7)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(prefs.workspaceName.isEmpty ? "Laravel OS" : prefs.workspaceName)
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(PopoverTheme.textPrimary)
                             Text(prefs.accountEmail.isEmpty ? prefs.osBaseURL : prefs.accountEmail)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 11))
+                                .foregroundStyle(PopoverTheme.textSecondary)
                                 .lineLimit(1)
                         }
                         Spacer()
@@ -396,229 +693,169 @@ struct SettingsPopoverView: View {
                             controller.signOut()
                         }
                         .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .focusEffectDisabled()
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.80))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(.white.opacity(0.07)))
-                    }
-
-                    Text(prefs.osBaseURL)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-                .padding(11)
-                .background(
-                    RoundedRectangle(cornerRadius: 9)
-                        .fill(.white.opacity(0.05))
-                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.09), lineWidth: 1))
-                )
-
-                // Dynamically discovered destinations from /api/me
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Drop Destination")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("Discovered from OS")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                    }
-                    HStack(spacing: 6) {
-                        ForEach(prefs.discoveredDestinations) { dest in
-                            Button(dest.label) {
-                                prefs.selectedDestinationID = dest.id
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(prefs.selectedDestinationID == dest.id ? Color.accentColor.opacity(0.24) : .white.opacity(0.05))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .strokeBorder(
-                                                prefs.selectedDestinationID == dest.id ? Color.accentColor.opacity(0.55) : .white.opacity(0.08),
-                                                lineWidth: 1
-                                            )
-                                    )
-                            )
-                            .foregroundStyle(prefs.selectedDestinationID == dest.id ? .primary : .secondary)
-                        }
-                    }
-                }
-
-                if let err = controller.signInError {
-                    Text(err)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.red)
-                }
-
-                HStack {
-                    Button {
-                        controller.runHandshake()
-                    } label: {
-                        HStack(spacing: 6) {
-                            if controller.testingHandshake {
-                                ProgressView().controlSize(.small)
-                            }
-                            Text(controller.testingHandshake ? "Checking…" : "Test Connection")
-                        }
-                        .font(.system(size: 11.5, weight: .medium))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
                         .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(.white.opacity(0.09))
-                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(Color.white.opacity(0.10))
                         )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(controller.testingHandshake)
-
-                    Spacer()
-
-                    if let res = controller.handshakeStatus {
-                        Text(res.message)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(res.ok ? Color.green : Color.red)
-                            .lineLimit(1)
-                    }
-                }
-            } else {
-                // Signed-out 1-field OAuth sign-in flow
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("Laravel OS URL")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("OAuth 2.1 + PKCE")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                    }
-                    TextField("https://os.yourdomain.com", text: $prefs.osBaseURL)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(.black.opacity(0.32))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-                                )
-                        )
-                        .onSubmit {
-                            if !controller.signingIn { controller.startOAuthSignIn() }
-                        }
-                }
-
-                if controller.signingIn {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Approve in your browser…")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Cancel") {
-                            controller.cancelOAuthSignIn()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
                     }
                     .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.06)))
-                } else {
-                    Button {
-                        controller.startOAuthSignIn()
-                    } label: {
-                        Text("Sign in with Laravel OS")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.92)))
-                            .foregroundStyle(Color(red: 0.08, green: 0.09, blue: 0.12))
+
+                    Rectangle()
+                        .fill(PopoverTheme.hairline)
+                        .frame(height: 0.5)
+                        .padding(.horizontal, 10)
+
+                    HStack {
+                        Text("Server")
+                            .font(.system(size: 12))
+                            .foregroundStyle(PopoverTheme.textSecondary)
+                        Spacer()
+                        Text(prefs.osBaseURL)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(PopoverTheme.textValue)
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(prefs.osBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .opacity(prefs.osBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1.0)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
                 }
-
-                if let err = controller.signInError {
-                    Text(err)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.red)
-                }
-
-                Text("Opens your browser to approve this Mac. Dropped files stream straight into your Inbox with a revocable Keychain token.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .padding(9)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(.white.opacity(0.04))
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.06), lineWidth: 1))
-                    )
             }
 
-            Divider().opacity(0.14)
+            MacGroupedCard {
+                HStack(spacing: 10) {
+                    Text("Destination")
+                        .font(.system(size: 13))
+                        .foregroundStyle(PopoverTheme.textRow)
+                        .frame(width: 86, alignment: .leading)
+
+                    if prefs.discoveredDestinations.count > 1 {
+                        MacSegmentedControl(
+                            items: prefs.discoveredDestinations,
+                            selection: Binding(
+                                get: {
+                                    prefs.discoveredDestinations.first(where: { $0.id == prefs.selectedDestinationID })
+                                        ?? prefs.discoveredDestinations[0]
+                                },
+                                set: { prefs.selectedDestinationID = $0.id }
+                            ),
+                            style: .control
+                        ) { dest in
+                            Text(dest.label)
+                        }
+                    } else {
+                        Spacer()
+                        Text(prefs.activeDestinationLabel)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(PopoverTheme.textPrimary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+            }
+
+            if let err = controller.signInError ?? prefs.lastKeychainError {
+                Text(err)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Button {
+                    controller.runHandshake()
+                } label: {
+                    HStack(spacing: 6) {
+                        if controller.testingHandshake {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(controller.testingHandshake ? "Checking…" : "Test Connection")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(PopoverTheme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.white.opacity(0.12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .disabled(controller.testingHandshake)
+
+                Spacer()
+
+                if let res = controller.handshakeStatus {
+                    Text(res.message)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(res.ok ? Color.green : Color.red)
+                        .lineLimit(1)
+                }
+            }
 
             HStack {
                 Spacer()
-                Button("Use custom webhook & signing key →") {
-                    controller.handshakeStatus = nil
-                    controller.signInError = nil
-                    prefs.authMode = .customWebhook
+                Button("Use a Custom Webhook…") {
+                    controller.switchAuthMode(to: .customWebhook)
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+                .focusEffectDisabled()
+                .font(.system(size: 12))
+                .foregroundStyle(PopoverTheme.linkBlue)
+                Spacer()
             }
+            .padding(.top, 4)
         }
     }
 
     private var customWebhookPane: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button("← Sign in with Laravel OS instead") {
-                    controller.handshakeStatus = nil
-                    controller.signInError = nil
-                    prefs.authMode = .laravelOS
+                Button("← Connect to Laravel OS") {
+                    controller.switchAuthMode(to: .laravelOS)
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(Color.accentColor)
+                .focusEffectDisabled()
+                .font(.system(size: 12))
+                .foregroundStyle(PopoverTheme.linkBlue)
                 Spacer()
             }
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text("Endpoint URL")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(PopoverTheme.textSecondary)
                     Spacer()
                     Text("HTTPS or localhost")
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(PopoverTheme.textFooter)
                 }
                 TextField("http://127.0.0.1:8787/drops", text: $prefs.endpointURL)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12, design: .monospaced))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 7)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(PopoverTheme.textPrimary)
+                    .onChange(of: prefs.endpointURL) { _, _ in
+                        if controller.testingHandshake || controller.handshakeStatus != nil {
+                            controller.invalidateAccountOperations()
+                        }
+                    }
+                    .padding(.horizontal, 7)
+                    .frame(height: 26)
                     .background(
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(.black.opacity(0.32))
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(Color.white.opacity(0.05))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+                                RoundedRectangle(cornerRadius: 5)
+                                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
                             )
                     )
             }
@@ -626,79 +863,82 @@ struct SettingsPopoverView: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text("Signing Key")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(PopoverTheme.textSecondary)
                     Spacer()
                     Text("Keychain · HMAC-SHA256")
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(PopoverTheme.textFooter)
                 }
                 HStack(spacing: 6) {
                     Group {
                         if controller.showKey {
-                            TextField("Optional shared secret", text: $prefs.signingKey)
+                            TextField("Optional shared secret", text: $controller.signingKeyDraft)
                         } else {
-                            SecureField("Optional shared secret", text: $prefs.signingKey)
+                            SecureField("Optional shared secret", text: $controller.signingKeyDraft)
                         }
                     }
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(PopoverTheme.textPrimary)
+                    .focused($isSigningKeyFocused)
+                    .onSubmit {
+                        controller.commitSigningKeyDraft()
+                    }
+                    .onChange(of: isSigningKeyFocused) { _, focused in
+                        if !focused {
+                            controller.commitSigningKeyDraft()
+                        }
+                    }
 
                     Button(controller.showKey ? "Hide" : "Show") {
+                        controller.commitSigningKeyDraft()
                         controller.showKey.toggle()
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.08)))
+                    .focusEffectDisabled()
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(PopoverTheme.linkBlue)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 7)
+                .frame(height: 26)
                 .background(
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(.black.opacity(0.32))
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color.white.opacity(0.05))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7)
-                                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 5)
+                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
                         )
                 )
+
+                if let keychainErr = prefs.lastKeychainError {
+                    Text(keychainErr)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .onDisappear {
+                controller.commitSigningKeyDraft()
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Default Route")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("X-Drop-Route")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                }
-                HStack(spacing: 6) {
-                    ForEach(DropRoute.allCases) { r in
-                        Button(r.label) {
-                            prefs.route = r
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(prefs.route == r ? Color.accentColor.opacity(0.24) : .white.opacity(0.05))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .strokeBorder(
-                                            prefs.route == r ? Color.accentColor.opacity(0.55) : .white.opacity(0.08),
-                                            lineWidth: 1
-                                        )
-                                )
-                        )
-                        .foregroundStyle(prefs.route == r ? .primary : .secondary)
+            MacGroupedCard {
+                HStack(spacing: 10) {
+                    Text("Route")
+                        .font(.system(size: 13))
+                        .foregroundStyle(PopoverTheme.textRow)
+                        .frame(width: 60, alignment: .leading)
+
+                    MacSegmentedControl(
+                        items: DropRoute.allCases,
+                        selection: $prefs.route,
+                        style: .control
+                    ) { r in
+                        Text(r.label)
                     }
                 }
+                .padding(.horizontal, 10)
+                .frame(height: 32)
             }
 
             HStack {
@@ -711,23 +951,28 @@ struct SettingsPopoverView: View {
                         }
                         Text(controller.testingHandshake ? "Testing…" : "Test Handshake")
                     }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(PopoverTheme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
                     .background(
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(.white.opacity(0.09))
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.white.opacity(0.12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                            )
                     )
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .disabled(controller.testingHandshake)
 
                 Spacer()
 
                 if let res = controller.handshakeStatus {
                     Text(res.message)
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(res.ok ? Color.green : Color.red)
                         .lineLimit(1)
                 }
@@ -735,365 +980,623 @@ struct SettingsPopoverView: View {
         }
     }
 
-    // MARK: - Recent Drops Pane
+    // MARK: - Drops Pane
 
     private var recentDropsPane: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        Group {
             if prefs.recentDrops.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "arrow.down.circle.dotted")
-                        .font(.system(size: 24))
-                        .foregroundStyle(.tertiary)
-                    Text("No drops yet")
-                        .font(.system(size: 12.5, weight: .medium))
-                    Text("Drag any file, folder, or image onto Mercury Well in the corner of your desktop.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 28)
-            } else {
-                ForEach(prefs.recentDrops) { drop in
-                    HStack(spacing: 9) {
-                        Text(drop.fileExtension.uppercased().prefix(4))
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 3)
-                            .background(RoundedRectangle(cornerRadius: 4.5).fill(badgeColor(for: drop.fileExtension)))
+                VStack(alignment: .leading, spacing: 0) {
+                    Spacer(minLength: 0)
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(drop.filename)
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
-                            HStack(spacing: 5) {
-                                Text(drop.formattedSize)
-                                Text("·")
-                                Text(drop.timestamp, style: .relative)
-                                if let detail = drop.statusDetail, drop.status == .failed {
-                                    Text("·")
-                                    Text(detail).foregroundStyle(.red)
+                    DropsEmptyIllustration()
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("No drops yet")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(PopoverTheme.textPrimary)
+                        Text("Drag any file, folder, or image onto OS Drop on your desktop. They'll show up here.")
+                            .font(.system(size: 12))
+                            .lineSpacing(2)
+                            .foregroundStyle(PopoverTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 18)
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, PopoverTheme.horizontalInset)
+                .padding(.bottom, 28)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        MacGroupedCard {
+                            VStack(spacing: 0) {
+                                ForEach(Array(prefs.recentDrops.enumerated()), id: \.element.id) { index, drop in
+                                    if index > 0 {
+                                        Rectangle()
+                                            .fill(PopoverTheme.hairline)
+                                            .frame(height: 0.5)
+                                            .padding(.horizontal, 10)
+                                    }
+                                    dropRow(drop)
                                 }
                             }
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
                         }
 
-                        Spacer()
-
-                        if drop.status == .failed, drop.sourcePath != nil {
-                            Button("Retry") {
-                                controller.onRetryDrop?(drop)
+                        HStack {
+                            Spacer()
+                            Button("Clear History") {
+                                prefs.recentDrops.removeAll()
                             }
                             .buttonStyle(.plain)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(.red.opacity(0.22)))
-                            .foregroundStyle(.red)
-                        } else if drop.status == .uploading {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(.green.opacity(0.88))
+                            .focusEffectDisabled()
+                            .font(.system(size: 11))
+                            .foregroundStyle(PopoverTheme.textSecondary)
                         }
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(.white.opacity(0.045))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.06), lineWidth: 1))
-                    )
+                    .padding(.horizontal, PopoverTheme.horizontalInset)
+                    .padding(.bottom, 12)
+                    .frame(width: PopoverTheme.width, alignment: .leading)
                 }
-
-                HStack {
-                    Spacer()
-                    Button("Clear History") {
-                        prefs.recentDrops.removeAll()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                }
-                .padding(.top, 4)
             }
         }
     }
 
-    // MARK: - Appearance & Backdrop Pane
+    private func dropRow(_ drop: DropRecord) -> some View {
+        HStack(spacing: 9) {
+            Text(drop.fileExtension.uppercased().prefix(4))
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 4.5).fill(badgeColor(for: drop.fileExtension)))
 
-    private var appearancePane: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Backdrop Capture")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(backdrop.status.label)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(backdrop.status == .permissionNeeded ? .orange : .green)
-                }
-
-                Picker("", selection: $prefs.backdropMode) {
-                    ForEach(BackdropMode.allCases) { m in
-                        Text(m.title).tag(m)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(drop.filename)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(PopoverTheme.textPrimary)
+                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(drop.formattedSize)
+                    Text("·")
+                    Text(drop.timestamp, style: .relative)
+                    if let detail = drop.statusDetail, drop.status == .failed {
+                        Text("·")
+                        Text(detail).foregroundStyle(.red)
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .onChange(of: prefs.backdropMode) { _, _ in
-                    controller.onBackdropModeChanged?()
-                }
-
-                Text(prefs.backdropMode.subtitle)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 8) {
-                    if !backdrop.hasPermission && prefs.backdropMode != .directWallpaper {
-                        Button("Grant Screen Recording") {
-                            backdrop.requestPermissionAndOpenSettings()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.22)))
-                        .foregroundStyle(.orange)
-                    }
-
-                    Button("Refresh Backdrop") {
-                        controller.onRefreshBackdrop?()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .medium))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(.white.opacity(0.08)))
-                }
+                .font(.system(size: 10.5))
+                .foregroundStyle(PopoverTheme.textSecondary)
+                .lineLimit(1)
             }
 
-            Divider().opacity(0.14)
+            Spacer()
 
-            HStack(alignment: .top, spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Corner")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-
-                    VStack(spacing: 4) {
-                        HStack(spacing: 4) {
-                            cornerButton(.topLeft)
-                            cornerButton(.topRight)
-                        }
-                        HStack(spacing: 4) {
-                            cornerButton(.bottomLeft)
-                            cornerButton(.bottomRight)
-                        }
-                    }
-                    .padding(5)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.06)))
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Window Layer")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-
-                    Picker("", selection: $prefs.windowLayer) {
-                        ForEach(WindowLayerMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .onChange(of: prefs.windowLayer) { _, _ in
-                        controller.onWindowLayerChanged?()
-                    }
-
-                    Text(prefs.windowLayer.subtitle)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            Divider().opacity(0.14)
-
-            VStack(spacing: 9) {
-                sliderRow(title: "Size", value: $prefs.widgetSize, range: 96...220, step: 4, format: "\(Int(prefs.widgetSize)) pt") {
-                    controller.onLayoutChanged?()
-                }
-                sliderRow(title: "Corner Inset", value: $prefs.cornerInset, range: 0...56, step: 4, format: "\(Int(prefs.cornerInset)) pt") {
-                    prefs.clearCustomOrigin()
-                    controller.onLayoutChanged?()
-                }
-                sliderRow(title: "Concave Pull", value: $prefs.gravity, range: 0.4...1.8, step: 0.05, format: String(format: "%.2f×", prefs.gravity)) {
-                    controller.onLayoutChanged?()
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("Show Menu Bar Icon", isOn: $prefs.showMenuBarIcon)
-                    .font(.system(size: 11.5))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .onChange(of: prefs.showMenuBarIcon) { _, _ in
-                        controller.onMenuBarVisibilityChanged?()
-                    }
-
-                Toggle("Launch at Login", isOn: Binding(
-                    get: { controller.launchAtLogin },
-                    set: { controller.setLaunchAtLogin($0) }
-                ))
-                .font(.system(size: 11.5))
-                .toggleStyle(.switch)
-                .controlSize(.small)
-            }
-
-            Divider().opacity(0.14)
-
-            updatesSection
-        }
-    }
-
-    private var updatesSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text("Updates")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-
-                Text("v\(controller.currentVersion)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-
-                if let info = controller.updateInfo, info.error == nil {
-                    Text(info.available ? "v\(info.newVersion ?? "") ready" : "Up to date")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule().fill(info.available ? Color.blue.opacity(0.22) : Color.white.opacity(0.08))
-                        )
-                        .foregroundStyle(info.available ? Color(red: 0.68, green: 0.84, blue: 1.0) : .secondary)
-                }
-
-                Spacer()
-
-                Button {
-                    controller.checkForUpdates()
-                } label: {
-                    Text(controller.checkingForUpdates ? "Checking…" : "Check")
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(.white.opacity(0.08)))
+            if drop.status == .failed, drop.sourcePath != nil {
+                Button("Retry") {
+                    controller.onRetryDrop?(drop)
                 }
                 .buttonStyle(.plain)
-                .disabled(controller.checkingForUpdates || controller.installingUpdate)
+                .focusEffectDisabled()
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(PopoverTheme.linkBlue)
+            } else if drop.status == .uploading {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.green.opacity(0.85))
             }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
 
-            if let error = controller.updateInfo?.error {
-                Text(error)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+    // MARK: - Appearance Pane
 
-            if let info = controller.updateInfo, info.available, let newVer = info.newVersion {
-                if let notes = info.releaseNotes, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ScrollView {
-                        Text(notes)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                    .frame(maxHeight: 84)
-                    .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(.black.opacity(0.22)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.08), lineWidth: 1))
+    private var appearancePane: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                AppearanceDesktopPreview(
+                    corner: prefs.corner,
+                    isCustomPosition: prefs.customOriginX != nil,
+                    widgetSize: prefs.widgetSize,
+                    cornerInset: prefs.cornerInset
+                ) { selectedCorner in
+                    prefs.corner = selectedCorner
+                    prefs.clearCustomOrigin()
+                    controller.onCornerChanged?()
                 }
 
-                if controller.installingUpdate {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(
-                                controller.updateProgress.map { "Downloading… \(Int(round($0.percent)))%" }
-                                    ?? "Preparing update…"
-                            )
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            Spacer()
-                            if let p = controller.updateProgress, let total = p.total, total > 0 {
-                                Text(String(format: "%.1f / %.1f MB", Double(p.downloaded) / 1_048_576, Double(total) / 1_048_576))
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.tertiary)
+                MacGroupedCard {
+                    VStack(spacing: 0) {
+                        // Backdrop row (+ help text & inline Screen Recording grant prompt when needed)
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 10) {
+                                Text("Backdrop")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(PopoverTheme.textRow)
+                                    .frame(width: 86, alignment: .leading)
+
+                                MacSegmentedControl(
+                                    items: BackdropMode.allCases,
+                                    selection: $prefs.backdropMode,
+                                    style: .control
+                                ) { mode in
+                                    Text(mode.title)
+                                }
+                                .onChange(of: prefs.backdropMode) { _, _ in
+                                    controller.onBackdropModeChanged?()
+                                }
+                            }
+                            .frame(height: 22)
+
+                            Text(prefs.backdropMode.subtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(PopoverTheme.textSubtle)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.leading, 96)
+                                .padding(.top, 4)
+
+                            if !backdrop.hasPermission && prefs.backdropMode != .directWallpaper {
+                                HStack(spacing: 6) {
+                                    Text("Needs Screen Recording")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(PopoverTheme.guideAmber.opacity(0.85))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Button("Grant…") {
+                                        backdrop.requestPermissionAndOpenSettings()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .focusEffectDisabled()
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(PopoverTheme.accentBlue)
+                                }
+                                .padding(.leading, 96)
+                                .padding(.top, 3)
                             }
                         }
-                        ProgressView(value: max(0.04, (controller.updateProgress?.percent ?? 0) / 100.0))
-                            .controlSize(.small)
-                    }
-                }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
 
-                HStack(spacing: 8) {
-                    Button {
-                        controller.installAvailableUpdate()
-                    } label: {
-                        Text(controller.installingUpdate ? "Installing…" : "Install v\(newVer) & Relaunch")
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.blue.opacity(0.32)))
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.blue.opacity(0.5), lineWidth: 1))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(controller.installingUpdate)
+                        rowDivider
 
-                    if info.dmgURL != nil {
-                        Button("Download DMG") {
-                            controller.openUpdateDMG()
+                        // Layer row (+ help text)
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 10) {
+                                Text("Layer")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(PopoverTheme.textRow)
+                                    .frame(width: 86, alignment: .leading)
+
+                                MacSegmentedControl(
+                                    items: WindowLayerMode.allCases,
+                                    selection: $prefs.windowLayer,
+                                    style: .control
+                                ) { mode in
+                                    Text(mode.title)
+                                }
+                                .onChange(of: prefs.windowLayer) { _, _ in
+                                    controller.onWindowLayerChanged?()
+                                }
+                            }
+                            .frame(height: 22)
+
+                            Text(prefs.windowLayer.subtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(PopoverTheme.textSubtle)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.leading, 96)
+                                .padding(.top, 4)
                         }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(.white.opacity(0.08)))
-                        .disabled(controller.installingUpdate)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+
+                        rowDivider
+
+                        // Size slider row
+                        sliderRow(
+                            title: "Size",
+                            value: $prefs.widgetSize,
+                            range: 96...220,
+                            step: 4,
+                            formatted: "\(Int(prefs.widgetSize)) pt"
+                        ) {
+                            controller.onLayoutChanged?()
+                        }
+
+                        rowDivider
+
+                        // Corner inset slider row
+                        sliderRow(
+                            title: "Corner inset",
+                            value: $prefs.cornerInset,
+                            range: 0...56,
+                            step: 4,
+                            formatted: "\(Int(prefs.cornerInset)) pt"
+                        ) {
+                            prefs.clearCustomOrigin()
+                            controller.onLayoutChanged?()
+                        }
+
+                        rowDivider
+
+                        // Concave pull slider row
+                        sliderRow(
+                            title: "Concave pull",
+                            value: $prefs.gravity,
+                            range: 0.4...1.8,
+                            step: 0.05,
+                            formatted: String(format: "%.2f×", prefs.gravity)
+                        ) {
+                            controller.onRendererSettingsChanged?()
+                        }
+                    }
+                }
+                .padding(.top, 14)
+
+                Text("Click a corner in the preview to move the well.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(PopoverTheme.textSecondary)
+                    .padding(.top, 8)
+
+                // System & Updates cards sit cleanly below the initial 510pt fold
+                MacGroupedCard {
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Show Menu Bar Icon")
+                                .font(.system(size: 13))
+                                .foregroundStyle(PopoverTheme.textRow)
+                            Spacer()
+                            Toggle("", isOn: $prefs.showMenuBarIcon)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .onChange(of: prefs.showMenuBarIcon) { _, _ in
+                                    controller.onMenuBarVisibilityChanged?()
+                                }
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+
+                        rowDivider
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Launch at Login")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(PopoverTheme.textRow)
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { controller.launchAtLogin },
+                                    set: { controller.setLaunchAtLogin($0) }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                            }
+                            .frame(height: 24)
+
+                            if let notice = controller.launchAtLoginNotice {
+                                Text(notice)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(PopoverTheme.guideAmber.opacity(0.9))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+
+                        rowDivider
+
+                        HStack {
+                            Text("Backdrop status")
+                                .font(.system(size: 13))
+                                .foregroundStyle(PopoverTheme.textRow)
+                            Spacer()
+                            Text(backdrop.status.label)
+                                .font(.system(size: 11))
+                                .foregroundStyle(PopoverTheme.textSecondary)
+                            Button("Refresh") {
+                                controller.onRefreshBackdrop?()
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(PopoverTheme.accentBlue)
+                            .padding(.leading, 6)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                    }
+                }
+                .padding(.top, 20)
+                .padding(.bottom, 14)
+            }
+            .padding(.horizontal, PopoverTheme.horizontalInset)
+            .frame(width: PopoverTheme.width, alignment: .leading)
+        }
+    }
+
+    // MARK: - Updates Pane
+
+    private var updatesPane: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 12) {
+                // Current version & update status card
+                MacGroupedCard {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                Circle()
+                                    .strokeBorder(Color.white.opacity(0.55), lineWidth: 1.75)
+                                    .frame(width: 30, height: 30)
+                                Circle()
+                                    .fill(Color(red: 12 / 255, green: 12 / 255, blue: 13 / 255))
+                                    .frame(width: 19, height: 19)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("OS Drop")
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(PopoverTheme.textPrimary)
+                                    Text("v\(controller.currentVersion)")
+                                        .font(.system(size: 11.5).monospacedDigit())
+                                        .foregroundStyle(PopoverTheme.textSecondary)
+                                }
+
+                                updateStatusSubtitle
+                            }
+
+                            Spacer(minLength: 4)
+
+                            Button {
+                                controller.checkForUpdates()
+                            } label: {
+                                Text(controller.checkingForUpdates ? "Checking…" : "Check")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(PopoverTheme.textPrimary)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 22)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .fill(Color.white.opacity(0.12))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 5)
+                                                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                                            )
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
+                            .disabled(controller.checkingForUpdates || controller.installingUpdate)
+                        }
+                        .padding(12)
+
+                        let activeInstallVersion = controller.installingVersion
+                            ?? ((controller.updateInfo?.available == true) ? controller.updateInfo?.newVersion : nil)
+                        if activeInstallVersion != nil || controller.installingUpdate || controller.updateInstallError != nil {
+                            let targetVer = activeInstallVersion ?? ""
+                            rowDivider
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                if controller.installingUpdate {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack {
+                                            Text(
+                                                controller.updateProgress.map {
+                                                    targetVer.isEmpty
+                                                        ? "Downloading update… \(Int(round($0.percent)))%"
+                                                        : "Downloading v\(targetVer)… \(Int(round($0.percent)))%"
+                                                } ?? "Preparing update…"
+                                            )
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(PopoverTheme.textPrimary)
+                                            Spacer()
+                                            if let p = controller.updateProgress, let total = p.total, total > 0 {
+                                                Text(
+                                                    String(
+                                                        format: "%.1f / %.1f MB",
+                                                        Double(p.downloaded) / 1_048_576,
+                                                        Double(total) / 1_048_576
+                                                    )
+                                                )
+                                                .font(.system(size: 10.5).monospacedDigit())
+                                                .foregroundStyle(PopoverTheme.textSecondary)
+                                            }
+                                        }
+                                        ProgressView(value: max(0.04, (controller.updateProgress?.percent ?? 0) / 100.0))
+                                            .controlSize(.small)
+                                    }
+                                }
+
+                                if !targetVer.isEmpty {
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            controller.installAvailableUpdate()
+                                        } label: {
+                                            Text(controller.installingUpdate ? "Installing…" : "Install v\(targetVer) & Relaunch")
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundStyle(.white)
+                                                .frame(maxWidth: .infinity)
+                                                .frame(height: 26)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 6)
+                                                        .fill(PopoverTheme.accentBlue)
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: 6)
+                                                                .fill(
+                                                                    LinearGradient(
+                                                                        colors: [.white.opacity(0.12), .clear],
+                                                                        startPoint: .top,
+                                                                        endPoint: .bottom
+                                                                    )
+                                                                )
+                                                        )
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .focusEffectDisabled()
+                                        .disabled(controller.installingUpdate)
+
+                                        if controller.updateInfo?.dmgURL != nil {
+                                            Button("DMG") {
+                                                controller.openUpdateDMG()
+                                            }
+                                            .buttonStyle(.plain)
+                                            .focusEffectDisabled()
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(PopoverTheme.linkBlue)
+                                            .disabled(controller.installingUpdate)
+                                        }
+                                    }
+                                }
+
+                                if let installErr = controller.updateInstallError {
+                                    Text(installErr)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.red)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .padding(12)
+                        }
                     }
                 }
 
-                if let installErr = controller.updateInstallError {
-                    Text(installErr)
-                        .font(.system(size: 10.5))
+                if let error = controller.updateInfo?.error {
+                    Text(error)
+                        .font(.system(size: 11))
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 2)
                 }
+
+                // Release notes card
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(releaseNotesHeading)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(PopoverTheme.textSecondary)
+                        Spacer()
+                        if let formattedDate = formattedReleaseDate(controller.updateInfo?.pubDate) {
+                            Text(formattedDate)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(PopoverTheme.textSubtle)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+
+                    MacGroupedCard {
+                        Group {
+                            if let notes = controller.updateInfo?.releaseNotes?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !notes.isEmpty {
+                                MarkdownReleaseNotesView(markdown: notes)
+                                    .padding(12)
+                            } else if controller.checkingForUpdates {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Fetching latest release from GitHub…")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(PopoverTheme.textSecondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                            } else {
+                                Text("Click Check to fetch release notes and check GitHub Releases for updates.")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(PopoverTheme.textSecondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(12)
+                            }
+                        }
+                    }
+                }
+
+                HStack {
+                    Text("Checks GitHub Releases automatically every 4 hours.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(PopoverTheme.textFooter)
+                    Spacer()
+                    Button("Releases ↗") {
+                        if let url = URL(string: "https://github.com/aarondfrancis/os-drop/releases") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .font(.system(size: 11))
+                    .foregroundStyle(PopoverTheme.linkBlue)
+                }
+                .padding(.horizontal, 2)
+                .padding(.bottom, 14)
+            }
+            .padding(.horizontal, PopoverTheme.horizontalInset)
+            .frame(width: PopoverTheme.width, alignment: .leading)
+        }
+        .onAppear {
+            if controller.updateInfo == nil && !controller.checkingForUpdates {
+                controller.checkForUpdates()
             }
         }
     }
 
-    private func cornerButton(_ corner: DropCorner) -> some View {
-        let active = prefs.corner == corner && prefs.customOriginX == nil
-        return Button {
-            prefs.corner = corner
-            prefs.clearCustomOrigin()
-            controller.onLayoutChanged?()
-        } label: {
-            RoundedRectangle(cornerRadius: 4)
-                .fill(active ? Color.white : Color.white.opacity(0.18))
-                .frame(width: 22, height: 16)
+    @ViewBuilder
+    private var updateStatusSubtitle: some View {
+        if controller.checkingForUpdates {
+            Text("Checking for updates…")
+                .font(.system(size: 11))
+                .foregroundStyle(PopoverTheme.textSecondary)
+        } else if let info = controller.updateInfo, info.error == nil {
+            if info.available, let newVer = info.newVersion {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(PopoverTheme.accentBlue)
+                        .frame(width: 6, height: 6)
+                    Text("v\(newVer) is available")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(PopoverTheme.linkBlue)
+                }
+            } else {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6, height: 6)
+                    Text("Up to date")
+                        .font(.system(size: 11))
+                        .foregroundStyle(PopoverTheme.textSecondary)
+                }
+            }
+        } else {
+            Text("Signed & notarized universal build")
+                .font(.system(size: 11))
+                .foregroundStyle(PopoverTheme.textSecondary)
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .help(corner.label)
+    }
+
+    private var releaseNotesHeading: String {
+        if let info = controller.updateInfo, info.available, let newVer = info.newVersion {
+            return "What's new in v\(newVer)"
+        }
+        return "Release notes"
+    }
+
+    private func formattedReleaseDate(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        guard let date = Self.isoFractionalFormatter.date(from: raw)
+            ?? Self.isoBasicFormatter.date(from: raw) else {
+            return nil
+        }
+        return Self.mediumDateFormatter.string(from: date)
+    }
+
+    private var rowDivider: some View {
+        Rectangle()
+            .fill(PopoverTheme.hairline)
+            .frame(height: 0.5)
+            .padding(.horizontal, 10)
     }
 
     private func sliderRow(
@@ -1101,40 +1604,51 @@ struct SettingsPopoverView: View {
         value: Binding<Double>,
         range: ClosedRange<Double>,
         step: Double,
-        format: String,
+        formatted: String,
         onChange: @escaping () -> Void
     ) -> some View {
-        VStack(spacing: 3) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(format)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.primary)
-            }
-            Slider(value: value, in: range, step: step)
-                .controlSize(.small)
-                .onChange(of: value.wrappedValue) { _, _ in onChange() }
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.system(size: 13))
+                .foregroundStyle(PopoverTheme.textRow)
+                .frame(width: 86, alignment: .leading)
+
+            MacSlider(value: value, range: range, step: step, onChange: onChange)
+
+            Text(formatted)
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(PopoverTheme.textValue)
+                .frame(width: 40, alignment: .trailing)
         }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
     }
 
+    // MARK: - Footer
+
     private var footer: some View {
-        HStack {
-            Text("Drag well to move · ⌥ free-place")
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-            Spacer()
-            Button("Quit") {
-                controller.onQuit?()
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(PopoverTheme.footerDivider)
+                .frame(height: 1)
+
+            HStack(spacing: 8) {
+                Text("Drag the well anywhere to move it")
+                    .font(.system(size: 11))
+                    .foregroundStyle(PopoverTheme.textFooter)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("Quit") {
+                    controller.onQuit?()
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(Color.white.opacity(0.75))
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.secondary)
+            .padding(.horizontal, PopoverTheme.horizontalInset)
+            .frame(height: 35)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
     }
 
     private func badgeColor(for ext: String) -> Color {
@@ -1146,5 +1660,654 @@ struct SettingsPopoverView: View {
         case "zip", "gz", "tar": return Color(red: 0.72, green: 0.50, blue: 0.20)
         default: return Color(red: 0.38, green: 0.42, blue: 0.52)
         }
+    }
+}
+
+// MARK: - Reusable Native macOS Controls
+
+private struct MacGroupedCard<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        content()
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(PopoverTheme.cardFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(PopoverTheme.cardBorder, lineWidth: 0.5)
+            )
+    }
+}
+
+private struct MacSegmentedControl<Item: Identifiable & Equatable, Label: View>: View {
+    enum Style {
+        case topBar
+        case control
+
+        var height: CGFloat { self == .topBar ? 24 : 22 }
+        var trackFill: Color { self == .topBar ? Color.white.opacity(0.07) : Color.black.opacity(0.22) }
+        var activeFill: Color { self == .topBar ? Color.white.opacity(0.20) : Color.white.opacity(0.22) }
+        var inactiveText: Color { self == .topBar ? Color.white.opacity(0.70) : Color.white.opacity(0.75) }
+        var showDividers: Bool { self == .control }
+    }
+
+    let items: [Item]
+    @Binding var selection: Item
+    let style: Style
+    @ViewBuilder let label: (Item) -> Label
+
+    var body: some View {
+        let selectedIndex = items.firstIndex(of: selection)
+        HStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                let isSelected = item == selection
+                let showLeadingDivider = style.showDividers
+                    && idx > 0
+                    && selectedIndex != idx
+                    && selectedIndex != idx - 1
+
+                ZStack(alignment: .leading) {
+                    if showLeadingDivider {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.15))
+                            .frame(width: 0.5)
+                            .padding(.vertical, 5)
+                    }
+
+                    Button {
+                        selection = item
+                    } label: {
+                        label(item)
+                            .font(.system(size: style == .topBar ? 11.5 : 12, weight: isSelected ? .medium : .regular))
+                            .foregroundStyle(isSelected ? .white : style.inactiveText)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(isSelected ? style.activeFill : .clear)
+                                    .shadow(
+                                        color: isSelected ? .black.opacity(style == .topBar ? 0.25 : 0.35) : .clear,
+                                        radius: 1,
+                                        x: 0,
+                                        y: style == .topBar ? 1 : 0.5
+                                    )
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                }
+            }
+        }
+        .padding(1)
+        .frame(height: style.height)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(style.trackFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+}
+
+private struct MacSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let onChange: () -> Void
+
+    private var fraction: CGFloat {
+        let span = range.upperBound - range.lowerBound
+        guard span > 0 else { return 0 }
+        return CGFloat(min(1, max(0, (value - range.lowerBound) / span)))
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let thumbDiameter: CGFloat = 16
+            let travel = max(1, w - thumbDiameter)
+            let thumbX = fraction * travel + thumbDiameter / 2
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.16))
+                    .frame(height: 4)
+
+                Capsule()
+                    .fill(PopoverTheme.accentBlue)
+                    .frame(width: max(4, thumbX), height: 4)
+
+                Circle()
+                    .fill(Color(red: 232 / 255, green: 232 / 255, blue: 234 / 255))
+                    .overlay(Circle().strokeBorder(Color.black.opacity(0.20), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.50), radius: 1.5, x: 0, y: 0.5)
+                    .frame(width: thumbDiameter, height: thumbDiameter)
+                    .offset(x: thumbX - thumbDiameter / 2)
+            }
+            .frame(height: 20)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        let rawFrac = Double(min(1, max(0, (gesture.location.x - thumbDiameter / 2) / travel)))
+                        let rawVal = range.lowerBound + rawFrac * (range.upperBound - range.lowerBound)
+                        let snapped = (rawVal / step).rounded() * step
+                        let clamped = min(range.upperBound, max(range.lowerBound, snapped))
+                        if abs(clamped - value) > 1e-6 {
+                            value = clamped
+                            onChange()
+                        }
+                    }
+            )
+        }
+        .frame(height: 20)
+    }
+}
+
+// MARK: - Empty Drops Illustration (frame:gnmrgj5cn2)
+
+private struct DropsEmptyIllustration: View {
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            PopoverTheme.heroSurface
+
+            // Mini macOS menu bar strip
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.white.opacity(0.14))
+                    .frame(width: 6, height: 6)
+                ForEach(0..<3, id: \.self) { _ in
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.white.opacity(0.14))
+                        .frame(width: 14, height: 3)
+                }
+                Spacer()
+                Circle()
+                    .fill(Color(red: 17 / 255, green: 17 / 255, blue: 17 / 255))
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color(red: 138 / 255, green: 138 / 255, blue: 138 / 255), lineWidth: 1.5)
+                    )
+                    .frame(width: 8, height: 8)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 14)
+            .background(Color.white.opacity(0.05))
+
+            // Dashed trajectory curve & arrowhead
+            Canvas { ctx, _ in
+                var curve = Path()
+                curve.move(to: CGPoint(x: 110, y: 92))
+                curve.addCurve(
+                    to: CGPoint(x: 270, y: 128),
+                    control1: CGPoint(x: 170, y: 70),
+                    control2: CGPoint(x: 240, y: 80)
+                )
+                ctx.stroke(
+                    curve,
+                    with: .color(Color.white.opacity(0.22)),
+                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [3, 5])
+                )
+
+                var head = Path()
+                head.move(to: CGPoint(x: 262, y: 122))
+                head.addLine(to: CGPoint(x: 271, y: 130))
+                head.addLine(to: CGPoint(x: 273, y: 118))
+                ctx.stroke(
+                    head,
+                    with: .color(Color.white.opacity(0.30)),
+                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+                )
+            }
+
+            // Concentric Mercury Well target in bottom-right
+            ZStack {
+                Circle()
+                    .fill(Color.white.opacity(0.025))
+                    .frame(width: 76, height: 76)
+                Circle()
+                    .fill(Color.white.opacity(0.04))
+                    .frame(width: 60, height: 60)
+                Circle()
+                    .fill(Color(red: 17 / 255, green: 17 / 255, blue: 17 / 255))
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color(red: 138 / 255, green: 138 / 255, blue: 138 / 255), lineWidth: 3)
+                    )
+                    .frame(width: 48, height: 48)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .padding(.trailing, 6)
+            .padding(.bottom, 4)
+
+            // "OS Drop" caption beside well
+            Text("OS Drop")
+                .font(.system(size: 10))
+                .tracking(0.2)
+                .foregroundStyle(PopoverTheme.textSubtle)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .padding(.trailing, 76)
+                .padding(.bottom, 32)
+
+            // Tilted dragged file card
+            VStack(alignment: .leading, spacing: 0) {
+                ZStack {
+                    Color(red: 74 / 255, green: 90 / 255, blue: 110 / 255)
+                    Canvas { ctx, _ in
+                        var peaks = Path()
+                        peaks.move(to: CGPoint(x: 0, y: 44))
+                        peaks.addLine(to: CGPoint(x: 18, y: 24))
+                        peaks.addLine(to: CGPoint(x: 30, y: 34))
+                        peaks.addLine(to: CGPoint(x: 40, y: 26))
+                        peaks.addLine(to: CGPoint(x: 58, y: 40))
+                        peaks.addLine(to: CGPoint(x: 58, y: 44))
+                        peaks.closeSubpath()
+                        ctx.fill(peaks, with: .color(Color(red: 107 / 255, green: 127 / 255, blue: 150 / 255)))
+
+                        let moon = Path(ellipseIn: CGRect(x: 39, y: 7, width: 10, height: 10))
+                        ctx.fill(moon, with: .color(Color(red: 201 / 255, green: 212 / 255, blue: 224 / 255)))
+                    }
+                }
+                .frame(width: 58, height: 44)
+
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color.white.opacity(0.35))
+                    .frame(width: 34, height: 3)
+                    .padding(.top, 8)
+                    .padding(.leading, 6)
+
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color.white.opacity(0.15))
+                    .frame(width: 20, height: 3)
+                    .padding(.top, 5)
+                    .padding(.leading, 6)
+
+                Spacer(minLength: 0)
+            }
+            .frame(width: 58, height: 72)
+            .background(Color(red: 58 / 255, green: 58 / 255, blue: 60 / 255))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.45), radius: 10, x: 0, y: 8)
+            .rotationEffect(.degrees(-8))
+            .offset(x: 52, y: 40)
+
+            // macOS arrow cursor
+            Canvas { ctx, _ in
+                var p = Path()
+                p.move(to: CGPoint(x: 1, y: 1))
+                p.addLine(to: CGPoint(x: 1, y: 14))
+                p.addLine(to: CGPoint(x: 4.5, y: 10.8))
+                p.addLine(to: CGPoint(x: 7, y: 16.5))
+                p.addLine(to: CGPoint(x: 9.2, y: 15.5))
+                p.addLine(to: CGPoint(x: 6.8, y: 10))
+                p.addLine(to: CGPoint(x: 11.5, y: 10))
+                p.closeSubpath()
+                ctx.fill(p, with: .color(.white))
+                ctx.stroke(p, with: .color(.black), style: StrokeStyle(lineWidth: 1, lineJoin: .round))
+            }
+            .frame(width: 14, height: 18)
+            .offset(x: 98, y: 96)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 168)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.white.opacity(0.07), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Interactive Appearance Desktop Preview (frame:wz9hd2qh46)
+
+private struct AppearanceDesktopPreview: View {
+    let corner: DropCorner
+    let isCustomPosition: Bool
+    let widgetSize: Double
+    let cornerInset: Double
+    let onSelectCorner: (DropCorner) -> Void
+
+    private let canvasHeight: CGFloat = 132
+    private let menuBarHeight: CGFloat = 10
+
+    var body: some View {
+        VStack(spacing: 0) {
+            GeometryReader { geo in
+                let w = geo.size.width
+                let h = geo.size.height
+
+                // Scale preview well smoothly around 48pt (for default 148pt)
+                let wellD: CGFloat = CGFloat(36 + ((widgetSize - 96) / 124.0) * 24)
+                // Scale inset smoothly around 12pt (for default 24pt)
+                let insetPx: CGFloat = CGFloat(max(4, min(22, 4 + (cornerInset / 56.0) * 18)))
+
+                let wellX: CGFloat = corner.isRight ? (w - insetPx - wellD) : insetPx
+                let wellY: CGFloat = corner.isTop ? (menuBarHeight + insetPx) : (h - insetPx - wellD)
+
+                ZStack(alignment: .topLeading) {
+                    // Desktop wallpaper gradient
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color(red: 58 / 255, green: 71 / 255, blue: 99 / 255), location: 0.0),
+                            .init(color: Color(red: 38 / 255, green: 46 / 255, blue: 64 / 255), location: 0.55),
+                            .init(color: Color(red: 28 / 255, green: 32 / 255, blue: 41 / 255), location: 1.0)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+
+                    // Mini menu bar
+                    HStack(spacing: 6) {
+                        RoundedRectangle(cornerRadius: 1.5).fill(Color.white.opacity(0.35)).frame(width: 8, height: 3)
+                        RoundedRectangle(cornerRadius: 1.5).fill(Color.white.opacity(0.21)).frame(width: 14, height: 3)
+                        RoundedRectangle(cornerRadius: 1.5).fill(Color.white.opacity(0.21)).frame(width: 12, height: 3)
+                        Spacer()
+                        RoundedRectangle(cornerRadius: 1.5).fill(Color.white.opacity(0.70)).frame(width: 6, height: 3)
+                        RoundedRectangle(cornerRadius: 1.5).fill(Color.white.opacity(0.21)).frame(width: 16, height: 3)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: menuBarHeight)
+                    .background(Color.black.opacity(0.28))
+
+                    // Mini app window silhouette
+                    ZStack(alignment: .topLeading) {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.white.opacity(0.07))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                            )
+                            .shadow(color: .black.opacity(0.25), radius: 7, x: 0, y: 6)
+
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.white.opacity(0.18))
+                            .frame(width: 18, height: 4)
+                            .offset(x: 6, y: 5)
+
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.white.opacity(0.12))
+                            .frame(width: 108, height: 3)
+                            .offset(x: 8, y: 18)
+
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.white.opacity(0.12))
+                            .frame(width: 78, height: 3)
+                            .offset(x: 8, y: 26)
+
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.white.opacity(0.12))
+                            .frame(width: 92, height: 3)
+                            .offset(x: 8, y: 34)
+                    }
+                    .frame(width: 156, height: 92)
+                    .offset(x: 44, y: 32)
+
+                    // Clickable dashed corner targets placed ABOVE decorative Canvas/labels so clicks always register
+                    Group {
+                        // Live amber dashed inset guides + inset label
+                        Canvas { ctx, _ in
+                            var vGuide = Path()
+                            if corner.isTop {
+                                vGuide.move(to: CGPoint(x: wellX + wellD / 2, y: menuBarHeight))
+                                vGuide.addLine(to: CGPoint(x: wellX + wellD / 2, y: wellY))
+                            } else {
+                                vGuide.move(to: CGPoint(x: wellX + wellD / 2, y: wellY + wellD))
+                                vGuide.addLine(to: CGPoint(x: wellX + wellD / 2, y: h))
+                            }
+
+                            var hGuide = Path()
+                            if corner.isRight {
+                                hGuide.move(to: CGPoint(x: wellX + wellD, y: wellY + wellD / 2))
+                                hGuide.addLine(to: CGPoint(x: w, y: wellY + wellD / 2))
+                            } else {
+                                hGuide.move(to: CGPoint(x: 0, y: wellY + wellD / 2))
+                                hGuide.addLine(to: CGPoint(x: wellX, y: wellY + wellD / 2))
+                            }
+
+                            let style = StrokeStyle(lineWidth: 1, dash: [3, 2])
+                            ctx.stroke(vGuide, with: .color(PopoverTheme.guideAmber.opacity(0.70)), style: style)
+                            ctx.stroke(hGuide, with: .color(PopoverTheme.guideAmber.opacity(0.70)), style: style)
+                        }
+
+                        // Amber corner inset readout
+                        Text("\(Int(cornerInset)) pt")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(PopoverTheme.guideAmber)
+                            .offset(
+                                x: corner.isRight ? max(10, wellX - 30) : min(w - 40, wellX + wellD + 6),
+                                y: corner.isTop ? max(12, wellY - 10) : min(h - 14, wellY + wellD - 2)
+                            )
+
+                        // Miniature Mercury Well preview
+                        ZStack {
+                            Circle()
+                                .fill(Color.white.opacity(0.05))
+                                .frame(width: wellD + 12, height: wellD + 12)
+                            Circle()
+                                .fill(
+                                    RadialGradient(
+                                        stops: [
+                                            .init(color: Color(red: 20 / 255, green: 24 / 255, blue: 33 / 255), location: 0.0),
+                                            .init(color: Color(red: 31 / 255, green: 38 / 255, blue: 54 / 255), location: 0.55),
+                                            .init(color: Color(red: 52 / 255, green: 64 / 255, blue: 90 / 255), location: 1.0)
+                                        ],
+                                        center: UnitPoint(x: 0.5, y: 0.45),
+                                        startRadius: 2,
+                                        endRadius: wellD * 0.52
+                                    )
+                                )
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(Color.white.opacity(0.70), lineWidth: 2)
+                                )
+                                .shadow(color: .black.opacity(0.35), radius: 6, x: 0, y: 4)
+                                .frame(width: wellD, height: wellD)
+                        }
+                        .offset(x: wellX - 6, y: wellY - 6)
+
+                        // Live well size readout
+                        Text("\(Int(widgetSize)) pt")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(Color.white.opacity(0.60))
+                            .offset(
+                                x: wellX + (wellD - 36) / 2,
+                                y: corner.isTop ? min(h - 16, wellY + wellD + 6) : max(14, wellY - 16)
+                            )
+                    }
+                    .allowsHitTesting(false)
+
+                    ForEach(DropCorner.allCases) { targetCorner in
+                        if targetCorner != corner || isCustomPosition {
+                            let cx: CGFloat = targetCorner.isRight ? (w - 12 - 9) : (12 + 9)
+                            let cy: CGFloat = targetCorner.isTop ? (22 + 9) : (h - 10 - 9)
+                            CornerTargetButton(label: targetCorner.sentenceLabel) {
+                                onSelectCorner(targetCorner)
+                            }
+                            .position(x: cx, y: cy)
+                        }
+                    }
+                }
+            }
+            .frame(height: canvasHeight)
+            .clipped()
+
+            // Clean position caption bar (Screen Recording prompt lives under Backdrop row)
+            HStack {
+                Text(isCustomPosition ? "Custom position" : corner.sentenceLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.85))
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+        }
+        .frame(height: 160)
+        .background(PopoverTheme.cardFill)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(PopoverTheme.cardBorder, lineWidth: 0.5)
+        )
+    }
+}
+
+private struct CornerTargetButton: View {
+    let label: String
+    let action: () -> Void
+    @State private var hovered = false
+    @State private var pushedCursor = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(Color.white.opacity(hovered ? 0.12 : 0.001))
+                    .frame(width: 24, height: 24)
+                Circle()
+                    .stroke(
+                        Color.white.opacity(hovered ? 0.72 : 0.32),
+                        style: StrokeStyle(lineWidth: hovered ? 1.25 : 1, dash: [3, 2.5])
+                    )
+                    .frame(width: 18, height: 18)
+            }
+            .frame(width: 36, height: 36)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { isHovering in
+            hovered = isHovering
+            if isHovering && !pushedCursor {
+                pushedCursor = true
+                NSCursor.pointingHand.push()
+            } else if !isHovering && pushedCursor {
+                pushedCursor = false
+                NSCursor.pop()
+            }
+        }
+        .onDisappear {
+            hovered = false
+            if pushedCursor {
+                pushedCursor = false
+                NSCursor.pop()
+            }
+        }
+        .help("Move to \(label)")
+    }
+}
+
+// MARK: - Rich Markdown Release Notes Renderer
+
+private struct MarkdownReleaseNotesView: View {
+    let markdown: String
+
+    private enum Block: Identifiable {
+        case heading(id: Int, text: String)
+        case bullet(id: Int, text: String)
+        case paragraph(id: Int, text: String)
+
+        var id: Int {
+            switch self {
+            case .heading(let id, _), .bullet(let id, _), .paragraph(let id, _): return id
+            }
+        }
+    }
+
+    private var blocks: [Block] {
+        var result: [Block] = []
+        var idx = 0
+        for rawLine in markdown.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("### ") {
+                result.append(.heading(id: idx, text: String(line.dropFirst(4))))
+            } else if line.hasPrefix("## ") {
+                result.append(.heading(id: idx, text: String(line.dropFirst(3))))
+            } else if line.hasPrefix("# ") {
+                result.append(.heading(id: idx, text: String(line.dropFirst(2))))
+            } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                result.append(.bullet(id: idx, text: String(line.dropFirst(2))))
+            } else {
+                result.append(.paragraph(id: idx, text: line))
+            }
+            idx += 1
+        }
+        return result
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(blocks) { block in
+                switch block {
+                case .heading(_, let text):
+                    inlineText(text)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(PopoverTheme.textPrimary)
+                        .padding(.top, 2)
+                case .bullet(_, let text):
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(PopoverTheme.textSubtle)
+                        inlineText(text)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(PopoverTheme.textRow)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                case .paragraph(_, let text):
+                    inlineText(text)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(PopoverTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tint(PopoverTheme.linkBlue)
+        .textSelection(.enabled)
+    }
+
+    private func inlineText(_ raw: String) -> Text {
+        // Turn bare https:// URLs into markdown links so AttributedString makes them clickable.
+        let linked = Self.autolinkBareURLs(in: raw)
+        if let attr = try? AttributedString(
+            markdown: linked,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr)
+        }
+        return Text(verbatim: raw)
+    }
+
+    private static let bareURLRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<!\]\()(https?://[^\s<>)]+)"#
+    )
+
+    private static func autolinkBareURLs(in text: String) -> String {
+        guard let regex = bareURLRegex else {
+            return text
+        }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+
+        var out = text
+        for match in matches.reversed() {
+            guard let range = Range(match.range(at: 1), in: out) else { continue }
+            let url = String(out[range])
+            let shortLabel = url
+                .replacingOccurrences(of: "https://github.com/aarondfrancis/os-drop/", with: "")
+            out.replaceSubrange(range, with: "[\(shortLabel)](\(url))")
+        }
+        return out
     }
 }

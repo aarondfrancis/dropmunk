@@ -20,8 +20,8 @@ if [[ "$#" -gt 1 ]]; then
   exit 2
 fi
 
-if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "::error::Release tag '$RELEASE_TAG' does not match the expected v1.2.3 format." >&2
+if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo "::error::Release tag '$RELEASE_TAG' does not match the expected canonical SemVer v1.2.3 format." >&2
   exit 1
 fi
 

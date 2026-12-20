@@ -79,9 +79,12 @@ final class OSDropCoreTests: XCTestCase {
     }
 
     func testBuildUploadRequestSetsExpectedHeaders() throws {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("receipt 2026.pdf")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("osdrop-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tmp = dir.appendingPathComponent("receipt 2026.pdf")
         try Data("%PDF-1.4\n".utf8).write(to: tmp)
-        defer { try? FileManager.default.removeItem(at: tmp) }
 
         let endpoint = URL(string: "http://127.0.0.1:8787/drops")!
         let (req, meta) = try DropUploader.buildUploadRequest(
@@ -143,6 +146,7 @@ final class OSDropCoreTests: XCTestCase {
         XCTAssertEqual(DropCorner.nearest(to: CGPoint(x: 900, y: 100), in: bounds), .bottomRight)
     }
 
+    @MainActor
     func testPreferencesPersistsSecretToStore() throws {
         let suiteName = "com.aarondfrancis.osdrop.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -166,8 +170,8 @@ final class OSDropCoreTests: XCTestCase {
         XCTAssertTrue(reloaded.showMenuBarIcon)
     }
 
-    func testPKCEPairMatchesRFC7636S256() {
-        let pair = PKCEPair.generate()
+    func testPKCEPairMatchesRFC7636S256() throws {
+        let pair = try PKCEPair.generate()
         XCTAssertEqual(pair.verifier.count, 43)
         XCTAssertEqual(pair.challenge, PKCEPair.sha256Base64URL(pair.verifier))
         XCTAssertFalse(pair.challenge.contains("+"))
@@ -178,6 +182,10 @@ final class OSDropCoreTests: XCTestCase {
             PKCEPair.sha256Base64URL("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         )
+
+        XCTAssertThrowsError(try PKCEPair.generate(randomGenerator: { _ in
+            throw OAuthClientError.randomGenerationFailed(-50)
+        }))
     }
 
     func testNormalizeBaseURL() {
@@ -188,9 +196,12 @@ final class OSDropCoreTests: XCTestCase {
     }
 
     func testBearerUploadRequestSetsAuthorizationWithoutHMACHeaders() throws {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("note.txt")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("osdrop-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tmp = dir.appendingPathComponent("note.txt")
         try Data("hello inbox".utf8).write(to: tmp)
-        defer { try? FileManager.default.removeItem(at: tmp) }
 
         let endpoint = URL(string: "https://os.home.example.com/api/drops")!
         let (req, _) = try DropUploader.buildUploadRequest(
@@ -206,6 +217,7 @@ final class OSDropCoreTests: XCTestCase {
         XCTAssertNil(req.value(forHTTPHeaderField: "Webhook-Signature"))
     }
 
+    @MainActor
     func testOAuthSessionPersistsTokenToKeychainStore() throws {
         let suiteName = "com.aarondfrancis.osdrop.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -213,10 +225,11 @@ final class OSDropCoreTests: XCTestCase {
 
         let store = InMemorySecretStore()
         let prefs = DropPreferences(defaults: defaults, keychain: store)
-        prefs.applyOAuthSignIn(OAuthSignInResult(
+        XCTAssertTrue(prefs.applyOAuthSignIn(OAuthSignInResult(
             baseURL: "https://os.example.com",
             accessToken: "osapp_token_xyz",
             revocationEndpoint: "https://os.example.com/oauth/revoke",
+            userinfoEndpoint: "https://os.example.com/api/v2/me",
             account: OSAccountSnapshot(
                 userName: "Aaron",
                 userEmail: "aaron@example.com",
@@ -224,7 +237,7 @@ final class OSDropCoreTests: XCTestCase {
                 dropsEndpoint: "https://os.example.com/api/drops",
                 destinations: [DropDestination(id: "inbox", label: "Inbox", isDefault: true)]
             )
-        ))
+        )))
 
         XCTAssertTrue(prefs.isConfigured)
         XCTAssertEqual(try store.readSecret(account: "oauth-access-token"), "osapp_token_xyz")
@@ -232,10 +245,12 @@ final class OSDropCoreTests: XCTestCase {
         let reloaded = DropPreferences(defaults: defaults, keychain: store)
         XCTAssertTrue(reloaded.isSignedInToOS)
         XCTAssertEqual(reloaded.accountEmail, "aaron@example.com")
+        XCTAssertEqual(reloaded.oauthUserinfoEndpoint, "https://os.example.com/api/v2/me")
         XCTAssertEqual(reloaded.activeEndpointURL, "https://os.example.com/api/drops")
 
-        reloaded.clearOAuthSession()
+        XCTAssertTrue(reloaded.clearOAuthSession())
         XCTAssertFalse(reloaded.isSignedInToOS)
+        XCTAssertEqual(reloaded.oauthUserinfoEndpoint, "")
         XCTAssertNil(try store.readSecret(account: "oauth-access-token"))
     }
 
@@ -310,5 +325,163 @@ final class OSDropCoreTests: XCTestCase {
         ])
         XCTAssertEqual(overrideRes.url, "http://127.0.0.1:9000/latest.json")
         XCTAssertTrue(overrideRes.allowLocalhostHTTP)
+    }
+
+    // MARK: - Audit Regression Tests
+
+    @MainActor
+    func testKeychainFailurePreventsCommitAndSurfacesError() {
+        final class FailingSecretStore: SecretStore, @unchecked Sendable {
+            func saveSecret(_ value: String, account: String) throws {
+                throw KeychainError.unexpectedStatus(-25293)
+            }
+            func readSecret(account: String) throws -> String? {
+                throw KeychainError.unexpectedStatus(-25308)
+            }
+            func deleteSecret(account: String) throws {
+                throw KeychainError.unexpectedStatus(-25293)
+            }
+        }
+
+        let suiteName = "com.aarondfrancis.osdrop.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = DropPreferences(defaults: defaults, keychain: FailingSecretStore())
+        XCTAssertNotNil(prefs.lastKeychainError)
+
+        let committed = prefs.applyOAuthSignIn(OAuthSignInResult(
+            baseURL: "https://os.example.com",
+            accessToken: "osapp_fail",
+            revocationEndpoint: "https://os.example.com/oauth/revoke",
+            account: OSAccountSnapshot(
+                userName: "Aaron",
+                userEmail: "aaron@example.com",
+                workspaceName: "Home OS",
+                dropsEndpoint: "https://os.example.com/api/drops",
+                destinations: [DropDestination(id: "inbox", label: "Inbox", isDefault: true)]
+            )
+        ))
+        XCTAssertFalse(committed)
+        XCTAssertFalse(prefs.isSignedInToOS)
+        XCTAssertEqual(prefs.accountEmail, "")
+        XCTAssertNotNil(prefs.lastKeychainError)
+    }
+
+    @MainActor
+    func testQueuedDropJobSnapshotsDestinationAndReconcilesInterruptedUploadsOnReload() throws {
+        let suiteName = "com.aarondfrancis.osdrop.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("osdrop-job-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("invoice.pdf")
+        try Data("pdf".utf8).write(to: file)
+
+        let store = InMemorySecretStore()
+        let prefs = DropPreferences(defaults: defaults, keychain: store)
+        prefs.authMode = .customWebhook
+        prefs.endpointURL = "http://127.0.0.1:8787/drops"
+        prefs.signingKey = "key1"
+        prefs.route = .receipts
+
+        let job = try XCTUnwrap(prefs.makeQueuedDropJob(for: file))
+        // Mutating preferences after snapshot must NOT affect the already-accepted job.
+        prefs.endpointURL = "https://other.example.com/drops"
+        prefs.route = .knowledge
+        XCTAssertEqual(job.endpointURL, "http://127.0.0.1:8787/drops")
+        XCTAssertEqual(job.routeHeader, "receipts")
+        XCTAssertEqual(job.auth, .hmacSecret("key1"))
+
+        let inFlight = DropRecord(
+            id: job.id,
+            filename: "invoice.pdf",
+            byteSize: 3,
+            fileExtension: "pdf",
+            routeLabel: "Receipts",
+            status: .uploading,
+            sourcePath: file.path,
+            endpointURL: job.endpointURL,
+            routeHeader: job.routeHeader,
+            authMode: .customWebhook
+        )
+        prefs.addOrUpdateDrop(inFlight)
+
+        // Simulate abrupt restart: .uploading record must persist and be reconciled to .failed.
+        let reloaded = DropPreferences(defaults: defaults, keychain: store)
+        XCTAssertEqual(reloaded.recentDrops.count, 1)
+        XCTAssertEqual(reloaded.recentDrops[0].status, .failed)
+        XCTAssertNotNil(reloaded.recentDrops[0].statusDetail)
+
+        // Retrying against a changed endpoint must refuse silent misrouting.
+        let retryChanged = reloaded.makeRetryJob(for: reloaded.recentDrops[0])
+        XCTAssertNil(retryChanged.job)
+        XCTAssertNotNil(retryChanged.error)
+    }
+
+    func testLoopbackServerDeliversCallbackArrivingBeforeWaiterRegisters() async throws {
+        let server = LoopbackCallbackServer()
+        let port = try await server.start(timeoutSeconds: 5)
+        defer { server.stop() }
+
+        // Trigger the HTTP callback BEFORE waitForCallback() is called (race condition test).
+        let callbackURL = URL(string: "http://127.0.0.1:\(port)/callback?code=early_code_123&state=early_state_456")!
+        let (_, response) = try await URLSession.shared.data(from: callbackURL)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 200)
+
+        let received = try await server.waitForCallback(timeoutSeconds: 5)
+        XCTAssertEqual(received.code, "early_code_123")
+        XCTAssertEqual(received.state, "early_state_456")
+        XCTAssertNil(received.error)
+    }
+
+    func testUpdaterRunProcessDrainsVerboseOutputWithoutDeadlock() throws {
+        // Emit >160 KiB across both stdout and stderr to exceed the macOS 64 KiB pipe buffer.
+        let res = try AppUpdater.runProcess(
+            "/bin/sh",
+            arguments: ["-c", "python3 -c 'import sys; sys.stdout.write(\"A\" * 100000); sys.stderr.write(\"B\" * 100000)'"],
+            timeoutSeconds: 10
+        )
+        XCTAssertEqual(res.status, 0)
+        XCTAssertEqual(res.stdout.count, 100_000)
+        XCTAssertEqual(res.stderr.count, 100_000)
+    }
+
+    func testUpdaterRunProcessEnforcesTimeout() {
+        XCTAssertThrowsError(try AppUpdater.runProcess(
+            "/bin/sleep",
+            arguments: ["10"],
+            timeoutSeconds: 0.3
+        )) { error in
+            guard case AppUpdaterError.processTimedOut = error else {
+                return XCTFail("Expected processTimedOut, got \(error)")
+            }
+        }
+    }
+
+    func testUpdaterAtomicSwapReplacesBundleAndReclaimsStaleLock() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("osdrop-swap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let oldApp = dir.appendingPathComponent("OS Drop.app", isDirectory: true)
+        let newApp = dir.appendingPathComponent("Extracted.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: oldApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: newApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try Data("v1".utf8).write(to: oldApp.appendingPathComponent("Contents/version.txt"))
+        try Data("v2".utf8).write(to: newApp.appendingPathComponent("Contents/version.txt"))
+
+        // Plant a stale lock with an unreachable dead PID to verify stale lock recovery.
+        let lockURL = dir.appendingPathComponent(".OS Drop.app.install.lock")
+        try "999999\n".write(to: lockURL, atomically: true, encoding: .utf8)
+
+        try AppUpdater.atomicSwapApp(extractedApp: newApp, destination: oldApp, verifySignature: false)
+
+        let content = try String(contentsOf: oldApp.appendingPathComponent("Contents/version.txt"), encoding: .utf8)
+        XCTAssertEqual(content, "v2")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lockURL.path))
     }
 }

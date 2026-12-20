@@ -1,5 +1,5 @@
 import CryptoKit
-import Foundation
+@preconcurrency import Foundation
 
 // MARK: - SemVer
 
@@ -236,6 +236,7 @@ public enum AppUpdaterError: LocalizedError, Equatable, Sendable {
     case teamIdentifierMismatch
     case installFailed(String)
     case relaunchFailed(String)
+    case processTimedOut(String)
 
     public var errorDescription: String? {
         switch self {
@@ -277,6 +278,8 @@ public enum AppUpdaterError: LocalizedError, Equatable, Sendable {
             return msg
         case .relaunchFailed(let msg):
             return msg
+        case .processTimedOut(let cmd):
+            return "Timed out waiting for \(cmd) while installing the update."
         }
     }
 }
@@ -294,6 +297,7 @@ public actor AppUpdater {
         "https://github.com/aarondfrancis/os-drop/releases/latest/download/latest.json"
     public static let updateURLEnvKey = "OS_DROP_UPDATE_URL"
     public static let expectedBundleID = "com.aarondfrancis.osdrop"
+    public static let maxManifestBytes: Int = 1024 * 1024
     public static let maxArchiveBytes: Int64 = 512 * 1024 * 1024
     public static let initialCheckDelaySeconds: TimeInterval = 15
     public static let checkIntervalSeconds: TimeInterval = 4 * 60 * 60
@@ -341,7 +345,8 @@ public actor AppUpdater {
         if let exe = Bundle.main.executableURL {
             return exe.resolvingSymlinksInPath()
         }
-        return URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let firstArg = ProcessInfo.processInfo.arguments.first ?? ""
+        return URL(fileURLWithPath: firstArg).resolvingSymlinksInPath()
     }
 
     public static func resolveManifestURL(env: [String: String] = ProcessInfo.processInfo.environment) -> (url: String, allowLocalhostHTTP: Bool) {
@@ -457,6 +462,9 @@ public actor AppUpdater {
                 info = UpdateInfo(
                     available: false,
                     currentVersion: current,
+                    pubDate: manifest.pubDate,
+                    releaseNotes: manifest.notes,
+                    dmgURL: manifest.dmgUrl,
                     error: nil
                 )
             }
@@ -541,10 +549,10 @@ public actor AppUpdater {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("OS-Drop/\(currentVersionProvider())", forHTTPHeaderField: "User-Agent")
 
-        let data: Data
+        let bytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: req)
+            (bytes, response) = try await session.bytes(for: req)
         } catch {
             throw AppUpdaterError.networkError("Could not reach GitHub Releases: \(error.localizedDescription)")
         }
@@ -554,6 +562,24 @@ public actor AppUpdater {
         }
         guard (200..<300).contains(http.statusCode) else {
             throw AppUpdaterError.httpError(http.statusCode)
+        }
+        if http.expectedContentLength > Int64(Self.maxManifestBytes) {
+            throw AppUpdaterError.networkError("Update manifest exceeds maximum allowed size.")
+        }
+
+        var data = Data()
+        data.reserveCapacity(min(Self.maxManifestBytes, max(4096, Int(max(0, http.expectedContentLength)))))
+        do {
+            for try await byte in bytes {
+                if data.count >= Self.maxManifestBytes {
+                    throw AppUpdaterError.networkError("Update manifest exceeds maximum allowed size.")
+                }
+                data.append(byte)
+            }
+        } catch let err as AppUpdaterError {
+            throw err
+        } catch {
+            throw AppUpdaterError.networkError("Could not read update manifest: \(error.localizedDescription)")
         }
 
         let manifest: UpdateManifest
@@ -609,7 +635,8 @@ public actor AppUpdater {
         var buffer = Data()
         buffer.reserveCapacity(65_536)
         var downloaded: Int64 = 0
-        var lastReported: Int64 = 0
+        var lastReportedPercent: Int = -1
+        var lastReportedTime: CFTimeInterval = 0
 
         for try await byte in bytes {
             buffer.append(byte)
@@ -622,13 +649,17 @@ public actor AppUpdater {
                 try handle.write(contentsOf: buffer)
                 buffer.removeAll(keepingCapacity: true)
 
-                if downloaded - lastReported >= 65_536 {
-                    lastReported = downloaded
-                    let pct: Double = if let total, total > 0 {
-                        min(100.0, (Double(downloaded) / Double(total)) * 100.0)
-                    } else {
-                        0.0
-                    }
+                let now = CFAbsoluteTimeGetCurrent()
+                let pct: Double = if let total, total > 0 {
+                    min(99.0, (Double(downloaded) / Double(total)) * 100.0)
+                } else {
+                    0.0
+                }
+                let intPct = Int(floor(pct))
+                if (intPct != lastReportedPercent && now - lastReportedTime >= 0.10)
+                    || (total == nil && now - lastReportedTime >= 0.15) {
+                    lastReportedPercent = intPct
+                    lastReportedTime = now
                     onProgress?(UpdateDownloadProgress(downloaded: downloaded, total: total, percent: pct))
                 }
             }
@@ -654,19 +685,92 @@ public actor AppUpdater {
 
     // MARK: - Local Bundle Verification & Atomic Swap
 
-    private static func runProcess(_ executable: String, arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
+    /// Runs a child process while concurrently draining stdout/stderr (bounded in memory)
+    /// and enforcing a timeout so verbose or wedged subprocesses can never deadlock the updater.
+    internal static func runProcess(
+        _ executable: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval = 120,
+        maxRetainedBytes: Int = 256 * 1024
+    ) throws -> (status: Int32, stdout: String, stderr: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
+
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+
+        final class LockedOutput: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            private let limit: Int
+
+            init(limit: Int) { self.limit = limit }
+
+            func append(_ chunk: Data) {
+                lock.lock()
+                let remaining = limit - data.count
+                if remaining > 0 {
+                    data.append(chunk.prefix(remaining))
+                }
+                lock.unlock()
+            }
+
+            func string() -> String {
+                lock.lock()
+                defer { lock.unlock() }
+                return String(data: data, encoding: .utf8) ?? ""
+            }
+        }
+
+        let outStore = LockedOutput(limit: maxRetainedBytes)
+        let errStore = LockedOutput(limit: maxRetainedBytes)
+        let exitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in
+            exitSem.signal()
+        }
+
+        let drainGroup = DispatchGroup()
+        let drainQueue = DispatchQueue.global(qos: .utility)
+
+        func startDrain(_ handle: FileHandle, into store: LockedOutput) {
+            drainGroup.enter()
+            drainQueue.async {
+                defer {
+                    try? handle.close()
+                    drainGroup.leave()
+                }
+                while true {
+                    let chunk = handle.availableData
+                    if chunk.isEmpty { break }
+                    store.append(chunk)
+                }
+            }
+        }
+
         try proc.run()
-        proc.waitUntilExit()
-        let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return (proc.terminationStatus, outStr, errStr)
+        // Close parent's write ends so EOF arrives reliably when child exits.
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+
+        startDrain(outPipe.fileHandleForReading, into: outStore)
+        startDrain(errPipe.fileHandleForReading, into: errStore)
+
+        let waitResult = exitSem.wait(timeout: .now() + timeoutSeconds)
+        if waitResult == .timedOut {
+            proc.terminate()
+            if exitSem.wait(timeout: .now() + 2.0) == .timedOut {
+                kill(proc.processIdentifier, SIGKILL)
+                _ = exitSem.wait(timeout: .now() + 2.0)
+            }
+            _ = drainGroup.wait(timeout: .now() + 2.0)
+            throw AppUpdaterError.processTimedOut(URL(fileURLWithPath: executable).lastPathComponent)
+        }
+
+        drainGroup.wait()
+        return (proc.terminationStatus, outStore.string(), errStore.string())
     }
 
     private static func extractArchive(_ archive: URL, to destination: URL) throws {
@@ -693,7 +797,7 @@ public actor AppUpdater {
         }
     }
 
-    private static func verifyExtractedApp(
+    internal static func verifyExtractedApp(
         _ extractedApp: URL,
         againstCurrentApp currentApp: URL,
         expectedBundleID: String,
@@ -714,9 +818,12 @@ public actor AppUpdater {
             throw AppUpdaterError.bundleIdentifierMismatch(expected: expectedBundleID, actual: bundleID)
         }
 
-        if let rawBundledVersion = dict["CFBundleShortVersionString"] as? String,
-           let bundledVer = try? SemVer.parse(rawBundledVersion),
-           bundledVer != expectedVersion {
+        guard let rawBundledVersion = dict["CFBundleShortVersionString"] as? String,
+              let bundledVer = try? SemVer.parse(rawBundledVersion) else {
+            let actual = (dict["CFBundleShortVersionString"] as? String) ?? "<missing>"
+            throw AppUpdaterError.versionMismatch(expected: expectedVersion.description, actual: actual)
+        }
+        guard bundledVer == expectedVersion else {
             throw AppUpdaterError.versionMismatch(expected: expectedVersion.description, actual: bundledVer.description)
         }
 
@@ -737,59 +844,120 @@ public actor AppUpdater {
         return parseTeamIdentifier(from: res.stderr)
     }
 
-    private static func atomicSwapApp(extractedApp: URL, destination: URL) throws {
+    private static func acquireInstallLock(at lockURL: URL) throws -> () -> Void {
+        let fm = FileManager.default
+        let myPID = ProcessInfo.processInfo.processIdentifier
+
+        for attempt in 0..<2 {
+            let fd = open(lockURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+            if fd >= 0 {
+                let payload = "\(myPID)\n"
+                _ = payload.withCString { ptr in
+                    write(fd, ptr, strlen(ptr))
+                }
+                close(fd)
+                return {
+                    try? fm.removeItem(at: lockURL)
+                }
+            }
+
+            if errno == EEXIST && attempt == 0 {
+                if let raw = try? String(contentsOf: lockURL, encoding: .utf8),
+                   let holderPID = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   holderPID > 0 {
+                    if kill(holderPID, 0) != 0 && errno == ESRCH {
+                        // Lock belongs to a dead process; reclaim it.
+                        try? fm.removeItem(at: lockURL)
+                        continue
+                    }
+                }
+            }
+
+            throw AppUpdaterError.installFailed(
+                "Another OS Drop installation is already in progress (\(lockURL.lastPathComponent))."
+            )
+        }
+
+        throw AppUpdaterError.installFailed("Could not acquire installation lock at \(lockURL.path).")
+    }
+
+    internal static func atomicSwapApp(
+        extractedApp: URL,
+        destination: URL,
+        verifySignature: Bool = true
+    ) throws {
         let fm = FileManager.default
         let parent = destination.deletingLastPathComponent()
         let name = destination.lastPathComponent
-        let staged = parent.appendingPathComponent(".\(name).updating")
-        let previous = parent.appendingPathComponent(".\(name).previous")
+        let lockURL = parent.appendingPathComponent(".\(name).install.lock")
+        let staged = parent.appendingPathComponent(".\(name).updating-\(UUID().uuidString)")
 
-        if fm.fileExists(atPath: staged.path) {
-            try? fm.removeItem(at: staged)
+        let releaseLock = try acquireInstallLock(at: lockURL)
+        defer {
+            releaseLock()
+            if fm.fileExists(atPath: staged.path) {
+                try? fm.removeItem(at: staged)
+            }
         }
 
         let copy = try runProcess("/usr/bin/ditto", arguments: [extractedApp.path, staged.path])
         guard copy.status == 0 else {
-            try? fm.removeItem(at: staged)
             throw AppUpdaterError.installFailed(
                 "Could not write to \(parent.path) — download the DMG to update manually."
             )
         }
 
-        let verifyStaged = try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", staged.path])
-        guard verifyStaged.status == 0 else {
-            try? fm.removeItem(at: staged)
-            throw AppUpdaterError.signatureInvalid("Staged update failed code signature verification.")
+        if verifySignature {
+            let verifyStaged = try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", staged.path])
+            guard verifyStaged.status == 0 else {
+                throw AppUpdaterError.signatureInvalid("Staged update failed code signature verification.")
+            }
         }
 
-        if fm.fileExists(atPath: previous.path) {
-            try? fm.removeItem(at: previous)
+        if fm.fileExists(atPath: destination.path) {
+            do {
+                _ = try fm.replaceItemAt(
+                    destination,
+                    withItemAt: staged,
+                    backupItemName: nil,
+                    options: [.usingNewMetadataOnly]
+                )
+            } catch {
+                throw AppUpdaterError.installFailed(
+                    "Could not replace \(destination.path): \(error.localizedDescription)"
+                )
+            }
+        } else {
+            do {
+                try fm.moveItem(at: staged, to: destination)
+            } catch {
+                throw AppUpdaterError.installFailed(
+                    "Could not install \(destination.path): \(error.localizedDescription)"
+                )
+            }
         }
 
-        do {
-            try fm.moveItem(at: destination, to: previous)
-        } catch {
-            try? fm.removeItem(at: staged)
-            throw AppUpdaterError.installFailed("Could not replace \(destination.path): \(error.localizedDescription)")
-        }
-
-        do {
-            try fm.moveItem(at: staged, to: destination)
-        } catch {
-            // Roll back if activating the updated bundle fails.
-            try? fm.moveItem(at: previous, to: destination)
-            try? fm.removeItem(at: staged)
-            throw AppUpdaterError.installFailed("Could not activate updated app: \(error.localizedDescription)")
-        }
-
-        try? fm.removeItem(at: previous)
         _ = try? runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", destination.path])
     }
 
     private static func spawnRelaunch(appBundle: URL) throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let script = """
+        OLD_PID="$1"
+        APP_PATH="$2"
+        i=0
+        while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 100 ]; do
+          sleep 0.1
+          i=$((i + 1))
+        done
+        /usr/bin/open -n "$APP_PATH"
+        """
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = ["-c", "sleep 0.5 && /usr/bin/open -n \"$1\"", "_", appBundle.path]
+        proc.arguments = ["-c", script, "_", String(pid), appBundle.path]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
         } catch {

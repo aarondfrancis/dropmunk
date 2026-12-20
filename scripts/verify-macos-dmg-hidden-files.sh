@@ -9,17 +9,32 @@ if [[ ! -f "$DMG_PATH" ]]; then
 fi
 
 MOUNT_POINT="$(mktemp -d)"
+MOUNT_DEV=""
+REQUIRE_STYLED_DMG="${REQUIRE_STYLED_DMG:-0}"
 
 cleanup() {
-  if [[ -d "${MOUNT_POINT:-}" ]]; then
-    hdiutil detach "$MOUNT_POINT" -quiet || true
+  local detached=1
+  if [[ -n "$MOUNT_DEV" || -d "${MOUNT_POINT:-}" ]]; then
+    local target="${MOUNT_DEV:-$MOUNT_POINT}"
+    if [[ -n "$MOUNT_DEV" ]] || mount | grep -Fq " on $MOUNT_POINT "; then
+      if ! hdiutil detach "$target" -quiet 2>/dev/null; then
+        sleep 1
+        if ! hdiutil detach "$target" -force -quiet 2>/dev/null; then
+          echo "warning: could not detach '$target'" >&2
+          detached=0
+        fi
+      fi
+    fi
+  fi
+  if [[ "$detached" == "1" && -d "${MOUNT_POINT:-}" ]]; then
     rm -rf "$MOUNT_POINT"
   fi
 }
 
 trap cleanup EXIT
 
-hdiutil attach "$DMG_PATH" -readonly -nobrowse -mountpoint "$MOUNT_POINT" >/dev/null
+ATTACH_OUT="$(hdiutil attach "$DMG_PATH" -readonly -nobrowse -mountpoint "$MOUNT_POINT")"
+MOUNT_DEV="$(echo "$ATTACH_OUT" | awk '$1 ~ /^\/dev\/disk/ {print $1; exit}')"
 
 for target in \
   "$MOUNT_POINT/.background" \
@@ -37,3 +52,8 @@ for target in \
     exit 1
   fi
 done
+
+if [[ "$REQUIRE_STYLED_DMG" == "1" && ! -s "$MOUNT_POINT/.DS_Store" ]]; then
+  echo "Expected non-empty Finder layout in $MOUNT_POINT/.DS_Store" >&2
+  exit 1
+fi

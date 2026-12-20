@@ -7,6 +7,9 @@ cd "$ROOT"
 echo "▸ Running Swift tests..."
 swift test
 
+echo "▸ Checking strict concurrency..."
+swift build -Xswiftc -strict-concurrency=complete
+
 echo "▸ Running release script tests..."
 node --test scripts/*.test.mjs
 

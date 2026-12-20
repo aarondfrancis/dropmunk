@@ -49,20 +49,31 @@ if [[ -z "$OUTPUT_DMG" ]]; then
 fi
 
 WORK_DIR="$(mktemp -d)"
-MOUNT_POINT="$WORK_DIR/mount"
+MOUNT_POINT=""
+MOUNT_DEV=""
 STAGING_DIR="$WORK_DIR/staging"
 RW_DMG="$WORK_DIR/working.dmg"
-MOUNTED=0
+REQUIRE_STYLED_DMG="${REQUIRE_STYLED_DMG:-0}"
 
 cleanup() {
-  if [[ "$MOUNTED" == "1" ]]; then
-    hdiutil detach "$MOUNT_POINT" -quiet 2>/dev/null || hdiutil detach "$MOUNT_POINT" -force -quiet 2>/dev/null || true
+  local detached=1
+  if [[ -n "$MOUNT_DEV" || -n "$MOUNT_POINT" ]]; then
+    local target="${MOUNT_DEV:-$MOUNT_POINT}"
+    if ! hdiutil detach "$target" -quiet 2>/dev/null; then
+      sleep 1
+      if ! hdiutil detach "$target" -force -quiet 2>/dev/null; then
+        echo "warning: could not detach disk image target '$target'" >&2
+        detached=0
+      fi
+    fi
   fi
-  rm -rf "$WORK_DIR"
+  if [[ "$detached" == "1" ]]; then
+    rm -rf "$WORK_DIR"
+  fi
 }
 trap cleanup EXIT
 
-mkdir -p "$STAGING_DIR/.background" "$MOUNT_POINT" "$(dirname "$OUTPUT_DMG")"
+mkdir -p "$STAGING_DIR/.background" "$(dirname "$OUTPUT_DMG")"
 
 echo "▸ Generating DMG background artwork..."
 swift "$ROOT/scripts/generate-dmg-background.swift" "$STAGING_DIR/.background/dmg-background.tiff"
@@ -90,12 +101,12 @@ hdiutil create \
 echo "▸ Mounting disk image to apply Finder layout..."
 # Do NOT pass -nobrowse here so Finder can open the volume and write .DS_Store layout.
 ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG")"
+MOUNT_DEV="$(echo "$ATTACH_OUT" | awk '$1 ~ /^\/dev\/disk/ {print $1; exit}')"
 MOUNT_POINT="$(echo "$ATTACH_OUT" | awk -F'\t' '/\/Volumes\// {print $NF; exit}')"
 if [[ -z "$MOUNT_POINT" || ! -d "$MOUNT_POINT" ]]; then
-  echo "error: failed to determine mounted volume path for $RW_DMG" >&2
+  echo "error: failed to determine mounted volume path for $RW_DMG (dev=${MOUNT_DEV:-unknown})" >&2
   exit 1
 fi
-MOUNTED=1
 VOL_NAME="$(basename "$MOUNT_POINT")"
 
 # Give Finder a moment to register the mounted volume, then apply layout.
@@ -127,8 +138,17 @@ APPLESCRIPT
 then
   echo "▸ Applied Finder DMG window layout."
 else
+  if [[ "$REQUIRE_STYLED_DMG" == "1" ]]; then
+    echo "error: Finder layout AppleScript failed while REQUIRE_STYLED_DMG=1" >&2
+    exit 1
+  fi
   echo "▸ Warning: Finder layout AppleScript skipped; creating empty .DS_Store placeholder." >&2
   touch "$MOUNT_POINT/.DS_Store"
+fi
+
+if [[ "$REQUIRE_STYLED_DMG" == "1" && ! -s "$MOUNT_POINT/.DS_Store" ]]; then
+  echo "error: expected non-empty .DS_Store layout file while REQUIRE_STYLED_DMG=1" >&2
+  exit 1
 fi
 
 # Install custom volume icon AFTER Finder finishes updating the window so Finder
@@ -141,8 +161,9 @@ fi
 sync
 sleep 1
 
-hdiutil detach "$MOUNT_POINT" -quiet
-MOUNTED=0
+hdiutil detach "${MOUNT_DEV:-$MOUNT_POINT}" -quiet
+MOUNT_DEV=""
+MOUNT_POINT=""
 
 echo "▸ Converting to compressed UDZO DMG..."
 rm -f "$OUTPUT_DMG"
