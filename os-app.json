@@ -1,0 +1,21 @@
+{
+  "$schema": "https://raw.githubusercontent.com/aarondfrancis/os-plugins/main/schemas/plugin.v1.json",
+  "schemaVersion": 1,
+  "id": "os-drop",
+  "name": "OS Drop",
+  "summary": "Drag files from your Mac straight into your Laravel OS Inbox.",
+  "description": "OS Drop puts a small drop zone on your desktop. Drop a file onto it and watch the ring fill as the file uploads. Drag the drop zone to move it, or right-click it to check recent uploads.\n\nDownload the universal DMG from GitHub Releases, open it, and drag OS Drop into Applications. Enter your workspace URL and sign in with Laravel OS. OS Drop runs on Apple silicon and Intel Macs with macOS 14 or later.",
+  "author": {
+    "name": "Aaron Francis",
+    "github": "aarondfrancis"
+  },
+  "category": "macOS 14+",
+  "keywords": ["desktop", "drag and drop", "files", "inbox"],
+  "icon": "assets/icon.png",
+  "screenshots": [
+    { "path": "store/drops-light.png", "alt": "OS Drop uploading a PDF alongside five completed uploads on a light desktop", "theme": "light" },
+    { "path": "store/drops-dark.png", "alt": "OS Drop uploading a PDF alongside five completed uploads on a dark desktop", "theme": "dark" },
+    { "path": "store/destination-light.png", "alt": "OS Drop connected to the Laravel OS Inbox on a light desktop", "theme": "light" },
+    { "path": "store/destination-dark.png", "alt": "OS Drop connected to the Laravel OS Inbox on a dark desktop", "theme": "dark" }
+  ]
+}
