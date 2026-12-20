@@ -1,85 +1,123 @@
 #!/bin/sh
-# Builds OS Drop and installs it atomically as /Applications/OS Drop.app.
-#
-#   sh scripts/install-app.sh
-#
-# Env overrides:
-#   INSTALL_DIR     Destination directory (default: /Applications)
-#   SKIP_BUILD=1    Install an already-built .app bundle without rebuilding
-#   INSTALL_BUNDLE  Explicit path to an OS Drop.app bundle
-#   UNIVERSAL=1     Build universal arm64 + x86_64 binary
-#   LAUNCH=1        Launch /Applications/OS Drop.app after installing (default: 0)
-#
-# The new copy is staged beside the destination, verified with codesign, then
-# swapped in with two renames so a failed build or copy leaves the installed
-# app untouched. OAuth tokens and settings live in Keychain and UserDefaults
-# so they survive reinstalls.
+# Build, verify and atomically install OS Drop. Set LAUNCH=1 to open it.
+# INSTALL_DIR, BUILD_DIR, INSTALL_BUNDLE, SKIP_BUILD and UNIVERSAL are optional.
 set -eu
 
 cd "$(dirname "$0")/.."
 APP="OS Drop.app"
 BUNDLE_ID="com.aarondfrancis.osdrop"
 DEST_DIR="${INSTALL_DIR:-/Applications}"
-
-if [ ! -w "$DEST_DIR" ]; then
-  echo "error: $DEST_DIR isn't writable by $(id -un)" >&2
-  exit 1
-fi
-
-dest="$DEST_DIR/$APP"
-staged="$DEST_DIR/.$APP.installing"
-old="$DEST_DIR/.$APP.previous"
-lock="$DEST_DIR/.$APP.install.lock"
-shlock -p "$$" -f "$lock" || { echo "error: couldn't acquire install lock at $lock" >&2; exit 1; }
-trap 'rm -f "$lock"' EXIT
-
-# Recover if a previous install stopped between the two renames.
-if [ ! -e "$dest" ] && [ -d "$old" ]; then
-  mv "$old" "$dest"
-fi
-
 BUILD_ROOT="${BUILD_DIR:-$PWD/build}"
 BUILT="${INSTALL_BUNDLE:-$BUILD_ROOT/$APP}"
+dest="$DEST_DIR/$APP"
+old="$DEST_DIR/.$APP.previous"
+lock="$DEST_DIR/.$APP.install.lock"
 
+[ -w "$DEST_DIR" ] || { echo "error: $DEST_DIR isn't writable by $(id -un)" >&2; exit 1; }
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
-  if [ "${UNIVERSAL:-0}" = 1 ]; then
-    BUILD_DIR="$BUILD_ROOT" bash scripts/build-app.sh --universal
-  else
-    BUILD_DIR="$BUILD_ROOT" bash scripts/build-app.sh
-  fi
+  BUILD_DIR="$BUILD_ROOT" UNIVERSAL="${UNIVERSAL:-0}" bash scripts/build-app.sh
 fi
 
+# Match UpdateInstallation.swift. File descriptor 9 stays open in this shell
+# across staging and launch, and the kernel releases its lock on process exit.
+exec 9<"$DEST_DIR"
+swift -e '
+import Foundation
+import Darwin
+guard flock(STDIN_FILENO, LOCK_EX | LOCK_NB) == 0 else { exit(1) }
+let marker = URL(fileURLWithPath: CommandLine.arguments[1])
+if FileManager.default.fileExists(atPath: marker.path) {
+    guard let raw = try? String(contentsOf: marker, encoding: .utf8),
+          let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+          pid > 0, kill(pid, 0) != 0, errno == ESRCH else { exit(1) }
+    try FileManager.default.removeItem(at: marker)
+}
+try Data((CommandLine.arguments[2] + "\n").utf8).write(to: marker, options: .withoutOverwriting)
+' "$lock" "$$" <&9 || { echo "error: couldn't acquire install lock at $lock" >&2; exit 1; }
+
+stage_dir=""
+keep_backup=0
+cleanup() {
+  if [ -n "$stage_dir" ] && [ "$keep_backup" = 0 ]; then
+    rm -rf "$stage_dir"
+  fi
+  rm -f "$lock"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+# Recover installations interrupted by older versions of the installer.
+if [ ! -e "$dest" ] && [ -d "$old" ]; then mv "$old" "$dest"; fi
 [ -d "$BUILT" ] || { echo "error: $BUILT wasn't built" >&2; exit 1; }
 codesign --verify --deep --strict "$BUILT"
+stage_dir=$(mktemp -d "$DEST_DIR/.$APP.installing.XXXXXXXX")
+staged="$stage_dir/$APP"
+ditto "$BUILT" "$staged"
+codesign --verify --deep --strict "$staged"
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$staged/Contents/Info.plist")
+bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$staged/Contents/Info.plist")
+[ "$bundle_id" = "$BUNDLE_ID" ] || { echo "error: unexpected bundle identity" >&2; exit 1; }
 
-# Quit a running copy cleanly so the swap doesn't pull files out from under it.
-if osascript -e "application id \"$BUNDLE_ID\" is running" 2>/dev/null | grep -q true; then
+running() {
+  osascript -e "application id \"$BUNDLE_ID\" is running" 2>/dev/null | grep -q true
+}
+
+exchange_apps() {
+  swift -e '
+import Darwin
+let args = CommandLine.arguments
+guard renamex_np(args[1], args[2], UInt32(RENAME_SWAP)) == 0 else {
+    perror("Could not exchange app bundles")
+    exit(1)
+}
+' "$staged" "$dest"
+}
+
+if running; then
   echo "Quitting OS Drop…"
   osascript -e "tell application id \"$BUNDLE_ID\" to quit" || true
   i=0
-  while osascript -e "application id \"$BUNDLE_ID\" is running" 2>/dev/null | grep -q true; do
+  while running; do
     i=$((i + 1))
-    [ $i -gt 20 ] && { echo "error: OS Drop didn't quit" >&2; exit 1; }
+    [ "$i" -le 20 ] || { echo "error: OS Drop didn't quit" >&2; exit 1; }
     sleep 0.5
   done
 fi
 
-rm -rf "$staged"
-ditto "$BUILT" "$staged"
-codesign --verify --deep --strict "$staged"
-if [ -d "$dest" ]; then
-  rm -rf "$old"
-  mv "$dest" "$old"
-fi
-if ! mv "$staged" "$dest"; then
-  if [ -d "$old" ]; then mv "$old" "$dest"; fi
+if [ -d "$dest" ] && [ ! -L "$dest" ]; then
+  keep_backup=1
+  if ! exchange_apps; then
+    keep_backup=0
+    exit 1
+  fi
+elif [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+  mv "$staged" "$dest"
+else
+  echo "error: refusing to replace unexpected item at $dest" >&2
   exit 1
 fi
-rm -rf "$old"
 
-version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$dest/Contents/Info.plist")
-echo "Installed OS Drop $version at $dest"
+launch_app() {
+  open "$dest" || return 1
+  i=0
+  until running; do
+    i=$((i + 1))
+    [ "$i" -le 40 ] || return 1
+    sleep 0.25
+  done
+}
 
-if [ "${LAUNCH:-0}" = 1 ]; then
-  open "$dest"
+if [ "${LAUNCH:-0}" = 1 ] && ! launch_app; then
+  echo "error: OS Drop failed to launch" >&2
+  if [ "$keep_backup" = 1 ]; then
+    if exchange_apps; then
+      keep_backup=0
+      echo "Restored the previous app." >&2
+    else
+      echo "Recover the previous app from $staged" >&2
+    fi
+  fi
+  exit 1
 fi
+keep_backup=0
+echo "Installed OS Drop $version at $dest"

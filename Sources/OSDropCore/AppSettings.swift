@@ -154,105 +154,20 @@ public enum DropRoute: String, CaseIterable, Codable, Identifiable, Sendable {
     }
 }
 
-public struct DropRecord: Identifiable, Codable, Equatable, Sendable {
-    public enum Status: String, Codable, Sendable {
-        case uploading
-        case delivered
-        case failed
-    }
-
-    public let id: UUID
-    public var filename: String
-    public var byteSize: Int64
-    public var fileExtension: String
-    public let routeLabel: String
-    public let timestamp: Date
-    public var status: Status
-    public var statusDetail: String?
-    public let sourcePath: String?
-    public let endpointURL: String?
-    public let routeHeader: String?
-    public let authMode: AuthMode?
-
-    public init(
-        id: UUID = UUID(),
-        filename: String,
-        byteSize: Int64,
-        fileExtension: String,
-        routeLabel: String,
-        timestamp: Date = Date(),
-        status: Status,
-        statusDetail: String? = nil,
-        sourcePath: String? = nil,
-        endpointURL: String? = nil,
-        routeHeader: String? = nil,
-        authMode: AuthMode? = nil
-    ) {
-        self.id = id
-        self.filename = filename
-        self.byteSize = byteSize
-        self.fileExtension = fileExtension
-        self.routeLabel = routeLabel
-        self.timestamp = timestamp
-        self.status = status
-        self.statusDetail = statusDetail
-        self.sourcePath = sourcePath
-        self.endpointURL = endpointURL
-        self.routeHeader = routeHeader
-        self.authMode = authMode
-    }
-
-    public var formattedSize: String {
-        ByteCountFormatter.string(fromByteCount: max(0, byteSize), countStyle: .file)
-    }
-}
-
-/// Immutable snapshot of an accepted drop's source and destination captured at drop time
-/// so later destination/account edits never misroute already-queued files.
-public struct QueuedDropJob: Identifiable, Sendable, Equatable {
-    public let id: UUID
-    public let sourceURL: URL
-    public let displayFilename: String
-    public let ownsTemporaryDirectory: URL?
-    public let endpointURL: String
-    public let auth: UploadAuth
-    public let routeHeader: String?
-    public let destinationLabel: String
-    public let hostLabel: String
-    public let authMode: AuthMode
-
-    public init(
-        id: UUID = UUID(),
-        sourceURL: URL,
-        displayFilename: String? = nil,
-        ownsTemporaryDirectory: URL? = nil,
-        endpointURL: String,
-        auth: UploadAuth,
-        routeHeader: String?,
-        destinationLabel: String,
-        hostLabel: String,
-        authMode: AuthMode
-    ) {
-        self.id = id
-        self.sourceURL = sourceURL
-        self.displayFilename = displayFilename ?? sourceURL.lastPathComponent
-        self.ownsTemporaryDirectory = ownsTemporaryDirectory
-        self.endpointURL = endpointURL
-        self.auth = auth
-        self.routeHeader = routeHeader
-        self.destinationLabel = destinationLabel
-        self.hostLabel = hostLabel
-        self.authMode = authMode
-    }
-}
-
 @MainActor
 public final class DropPreferences: ObservableObject {
     private let defaults: UserDefaults
     private let keychain: SecretStore
-    private var suppressSecretPersistence = false
+    private let history: DropHistory?
+    public private(set) var historyLoadFailed = false
+    @Published public private(set) var historyError: String?
 
-    @Published public var lastKeychainError: String?
+    @Published public private(set) var signingKeyAvailable = true
+    @Published private var keychainErrors: [String: String] = [:]
+
+    public var lastKeychainError: String? {
+        keychainErrors[authMode == .laravelOS ? Keys.oauthTokenAccount : Keys.signingKeyAccount]
+    }
 
     @Published public var authMode: AuthMode {
         didSet { defaults.set(authMode.rawValue, forKey: Keys.authMode) }
@@ -260,12 +175,7 @@ public final class DropPreferences: ObservableObject {
     @Published public var osBaseURL: String {
         didSet { defaults.set(osBaseURL, forKey: Keys.osBaseURL) }
     }
-    @Published public var oauthAccessToken: String {
-        didSet {
-            guard !suppressSecretPersistence else { return }
-            _ = writeSecretToKeychain(oauthAccessToken, account: Keys.oauthTokenAccount)
-        }
-    }
+    @Published public private(set) var oauthAccessToken: String
     @Published public var oauthRevocationEndpoint: String {
         didSet { defaults.set(oauthRevocationEndpoint, forKey: Keys.oauthRevocationEndpoint) }
     }
@@ -288,12 +198,7 @@ public final class DropPreferences: ObservableObject {
     @Published public var endpointURL: String {
         didSet { defaults.set(endpointURL, forKey: Keys.endpointURL) }
     }
-    @Published public var signingKey: String {
-        didSet {
-            guard !suppressSecretPersistence else { return }
-            _ = writeSecretToKeychain(signingKey, account: Keys.signingKeyAccount)
-        }
-    }
+    @Published public private(set) var signingKey: String
     @Published public var route: DropRoute {
         didSet { defaults.set(route.rawValue, forKey: Keys.route) }
     }
@@ -339,9 +244,7 @@ public final class DropPreferences: ObservableObject {
     @Published public var showMenuBarIcon: Bool {
         didSet { defaults.set(showMenuBarIcon, forKey: Keys.showMenuBarIcon) }
     }
-    @Published public var recentDrops: [DropRecord] {
-        didSet { persistRecentDrops() }
-    }
+    @Published public private(set) var recentDrops: [DropRecord] = []
 
     private enum Keys {
         static let authMode = "osdrop.authMode"
@@ -349,6 +252,8 @@ public final class DropPreferences: ObservableObject {
         static let oauthTokenAccount = "oauth-access-token"
         static let oauthRevocationEndpoint = "osdrop.oauthRevocationEndpoint"
         static let oauthClientID = "osdrop.oauthClientID"
+        static let userID = "osdrop.userID"
+        static let workspaceID = "osdrop.workspaceID"
         static let accountEmail = "osdrop.accountEmail"
         static let accountName = "osdrop.accountName"
         static let workspaceName = "osdrop.workspaceName"
@@ -360,6 +265,8 @@ public final class DropPreferences: ObservableObject {
         static let customX = "osdrop.customOriginX"
         static let customY = "osdrop.customOriginY"
         static let customDisplayID = "osdrop.customDisplayID"
+        static let displayOffsetX = "osdrop.displayOffsetX"
+        static let displayOffsetY = "osdrop.displayOffsetY"
         static let widgetSize = "osdrop.widgetSize"
         static let cornerInset = "osdrop.cornerInset"
         static let gravity = "osdrop.gravity"
@@ -370,18 +277,23 @@ public final class DropPreferences: ObservableObject {
         static let recentDrops = "osdrop.recentDrops"
     }
 
-    public init(defaults: UserDefaults = .standard, keychain: SecretStore = KeychainSecretStore()) {
+    public init(
+        defaults: UserDefaults = .standard,
+        keychain: SecretStore = KeychainSecretStore(),
+        historyDirectory: URL? = nil
+    ) {
+        self.history = historyDirectory.map(DropHistory.init)
         self.defaults = defaults
         self.keychain = keychain
 
         self.authMode = AuthMode(rawValue: defaults.string(forKey: Keys.authMode) ?? "") ?? .laravelOS
         self.osBaseURL = defaults.string(forKey: Keys.osBaseURL) ?? ""
-        var initialKeychainError: String?
+        var initialErrors: [String: String] = [:]
         do {
             self.oauthAccessToken = try keychain.readSecret(account: Keys.oauthTokenAccount) ?? ""
         } catch {
             self.oauthAccessToken = ""
-            initialKeychainError = error.localizedDescription
+            initialErrors[Keys.oauthTokenAccount] = error.localizedDescription
         }
         self.oauthRevocationEndpoint = defaults.string(forKey: Keys.oauthRevocationEndpoint) ?? ""
         self.oauthClientID = defaults.string(forKey: Keys.oauthClientID) ?? ""
@@ -395,9 +307,10 @@ public final class DropPreferences: ObservableObject {
             self.signingKey = try keychain.readSecret(account: Keys.signingKeyAccount) ?? ""
         } catch {
             self.signingKey = ""
-            initialKeychainError = initialKeychainError ?? error.localizedDescription
+            self.signingKeyAvailable = false
+            initialErrors[Keys.signingKeyAccount] = error.localizedDescription
         }
-        self.lastKeychainError = initialKeychainError
+        self.keychainErrors = initialErrors
         self.route = DropRoute(rawValue: defaults.string(forKey: Keys.route) ?? "") ?? .auto
         self.corner = DropCorner(rawValue: defaults.string(forKey: Keys.corner) ?? "") ?? .topRight
 
@@ -410,7 +323,7 @@ public final class DropPreferences: ObservableObject {
         }
         if defaults.object(forKey: Keys.customDisplayID) != nil {
             let storedID = defaults.integer(forKey: Keys.customDisplayID)
-            self.customDisplayID = storedID > 0 ? UInt32(storedID) : nil
+            self.customDisplayID = storedID > 0 ? UInt32(exactly: storedID) : nil
         } else {
             self.customDisplayID = nil
         }
@@ -433,24 +346,48 @@ public final class DropPreferences: ObservableObject {
         self.backdropMode = BackdropMode(rawValue: defaults.string(forKey: Keys.backdropMode) ?? "") ?? .snapshotAll
         self.showMenuBarIcon = defaults.bool(forKey: Keys.showMenuBarIcon)
 
-        if let data = defaults.data(forKey: Keys.recentDrops),
-           let decoded = try? JSONDecoder().decode([DropRecord].self, from: data) {
-            // Reconcile any uploads that were interrupted by an abrupt exit or crash.
-            let reconciled = decoded.map { rec -> DropRecord in
-                guard rec.status == .uploading else { return rec }
-                var copy = rec
-                copy.status = .failed
-                copy.statusDetail = "Interrupted before completion"
-                return copy
+        loadHistory()
+    }
+
+    /// Retry the original read first. Only undecodable JSON can be reset,
+    /// and only after the user requests recovery and a backup reads back.
+    public func recoverHistory() -> URL? {
+        guard historyLoadFailed else { return nil }
+        return loadHistory(allowBackup: true)
+    }
+
+    @discardableResult
+    private func loadHistory(allowBackup: Bool = false) -> URL? {
+        var backup: URL?
+        do {
+            let stored = try history?.read()
+            let data = stored ?? defaults.data(forKey: Keys.recentDrops)
+            let records: [DropRecord]
+            do {
+                records = try data.map { try JSONDecoder().decode([DropRecord].self, from: $0) } ?? []
+            } catch let error as DecodingError {
+                guard allowBackup, let history, let data else { throw error }
+                backup = try history.backUp(data)
+                records = []
             }
-            self.recentDrops = reconciled
-        } else {
-            self.recentDrops = []
+            historyLoadFailed = false
+            recentDrops = records
+            historyError = nil
+            if records.contains(where: { $0.status == .uploading }) {
+                markInFlightDropsInterrupted()
+            } else if history != nil, (stored == nil && data != nil) || backup != nil {
+                try saveHistory(records)
+            }
+        } catch {
+            historyLoadFailed = true
+            historyError = "Could not load Drops. \(error.localizedDescription)"
         }
+        return backup
     }
 
     public var isSignedInToOS: Bool {
-        !oauthAccessToken.isEmpty && !discoveredDropsEndpoint.isEmpty
+        guard !oauthAccessToken.isEmpty, let base = OAuthClient.normalizeBaseURL(osBaseURL) else { return false }
+        return OAuthClient.validateSameOriginEndpoint(discoveredDropsEndpoint, baseURL: base) != nil
     }
 
     public var activeEndpointURL: String {
@@ -483,9 +420,9 @@ public final class DropPreferences: ObservableObject {
     public var isConfigured: Bool {
         switch authMode {
         case .laravelOS:
-            return isSignedInToOS && WebhookSigner.validateEndpoint(discoveredDropsEndpoint) != nil
+            return isSignedInToOS
         case .customWebhook:
-            return WebhookSigner.validateEndpoint(endpointURL) != nil
+            return signingKeyAvailable && WebhookSigner.validateEndpoint(endpointURL) != nil
         }
     }
 
@@ -495,9 +432,7 @@ public final class DropPreferences: ObservableObject {
         guard writeSecretToKeychain(result.accessToken, account: Keys.oauthTokenAccount) else {
             return false
         }
-        suppressSecretPersistence = true
         oauthAccessToken = result.accessToken
-        suppressSecretPersistence = false
 
         authMode = .laravelOS
         osBaseURL = result.baseURL
@@ -512,13 +447,25 @@ public final class DropPreferences: ObservableObject {
         guard writeSecretToKeychain(newKey, account: Keys.signingKeyAccount) else {
             return false
         }
-        suppressSecretPersistence = true
+        signingKeyAvailable = true
         signingKey = newKey
-        suppressSecretPersistence = false
         return true
     }
 
+    public func reloadSigningKey() {
+        do {
+            signingKey = try keychain.readSecret(account: Keys.signingKeyAccount) ?? ""
+            signingKeyAvailable = true
+            keychainErrors[Keys.signingKeyAccount] = nil
+        } catch {
+            signingKeyAvailable = false
+            keychainErrors[Keys.signingKeyAccount] = error.localizedDescription
+        }
+    }
+
     public func applyAccountSnapshot(_ snapshot: OSAccountSnapshot) {
+        defaults.set(snapshot.userID, forKey: Keys.userID)
+        defaults.set(snapshot.workspaceID, forKey: Keys.workspaceID)
         accountName = snapshot.userName
         accountEmail = snapshot.userEmail
         workspaceName = snapshot.workspaceName
@@ -528,9 +475,9 @@ public final class DropPreferences: ObservableObject {
     @discardableResult
     public func clearOAuthSession() -> Bool {
         let deleted = writeSecretToKeychain("", account: Keys.oauthTokenAccount)
-        suppressSecretPersistence = true
         oauthAccessToken = ""
-        suppressSecretPersistence = false
+        defaults.removeObject(forKey: Keys.userID)
+        defaults.removeObject(forKey: Keys.workspaceID)
         oauthRevocationEndpoint = ""
         oauthClientID = ""
         accountEmail = ""
@@ -540,40 +487,80 @@ public final class DropPreferences: ObservableObject {
         return deleted
     }
 
-    /// Captures an immutable snapshot of the active destination & credentials for a drop job.
-    public func makeQueuedDropJob(
-        for sourceURL: URL,
-        displayFilename: String? = nil,
-        ownsTemporaryDirectory: URL? = nil
-    ) -> QueuedDropJob? {
-        guard isConfigured else { return nil }
-        let endpoint = activeEndpointURL
-        let auth: UploadAuth
-        let routeHeader: String?
-        switch authMode {
-        case .laravelOS:
-            auth = .bearer(oauthAccessToken)
-            routeHeader = nil
-        case .customWebhook:
-            auth = .hmacSecret(signingKey)
-            routeHeader = route.headerValue
-        }
-        return QueuedDropJob(
-            sourceURL: sourceURL,
-            displayFilename: displayFilename,
-            ownsTemporaryDirectory: ownsTemporaryDirectory,
-            endpointURL: endpoint,
-            auth: auth,
-            routeHeader: routeHeader,
-            destinationLabel: activeDestinationLabel,
-            hostLabel: endpointHostLabel,
-            authMode: authMode
+    private var currentAccount: DropAccount? {
+        guard authMode == .laravelOS else { return nil }
+        let userID = defaults.string(forKey: Keys.userID)
+        let workspaceID = defaults.string(forKey: Keys.workspaceID)
+        return DropAccount(
+            email: userID == nil ? accountEmail : "",
+            workspace: workspaceID == nil ? workspaceName : "",
+            registration: userID == nil && accountEmail.isEmpty ? oauthClientID : nil,
+            userID: userID, workspaceID: workspaceID
         )
     }
 
-    /// Creates a retry job targeting the drop's recorded destination when it matches the active auth mode.
+    public func makeQueuedDropJob(
+        for sourceURL: URL, displayFilename: String? = nil, id: UUID = UUID()
+    ) -> QueuedDropJob? {
+        guard isConfigured else { return nil }
+        return QueuedDropJob(
+            id: id, sourceURL: sourceURL, displayFilename: displayFilename, endpointURL: activeEndpointURL,
+            auth: authMode == .laravelOS ? .bearer(oauthAccessToken) : .hmacSecret(signingKey),
+            routeHeader: authMode == .laravelOS ? nil : route.headerValue,
+            destinationLabel: activeDestinationLabel, hostLabel: endpointHostLabel,
+            authMode: authMode, account: currentAccount
+        )
+    }
+
+    /// Routes stay pinned to the drop. Changes of account or credentials require a manual retry.
+    public func canStart(_ job: QueuedDropJob) -> Bool {
+        guard isConfigured, job.authMode == authMode, job.endpointURL == activeEndpointURL,
+              job.account == currentAccount else { return false }
+        switch job.auth {
+        case .bearer(let token): return token == oauthAccessToken
+        case .hmacSecret(let key): return key == signingKey
+        }
+    }
+
+    public func acceptDrops(_ items: [DroppedFileItem]) throws -> [QueuedDropJob] {
+        guard !historyLoadFailed else {
+            throw DropUploadError.transportFailure("Recover your drop history in Settings before adding files.")
+        }
+        guard isConfigured else { throw DropUploadError.invalidEndpoint }
+        var jobs: [QueuedDropJob] = []
+        do {
+            for item in items {
+                let id = UUID()
+                let source: URL
+                let name: String
+                switch item {
+                case .file(let url):
+                    source = url
+                    name = url.lastPathComponent
+                case .png(let data):
+                    guard let history, !data.isEmpty else {
+                        throw DropUploadError.transportFailure("Could not save the dropped image.")
+                    }
+                    source = try history.storeImage(data, id: id)
+                    name = "dropped-image-\(Date.now.formatted(.iso8601).replacingOccurrences(of: ":", with: ""))-\(id.uuidString.prefix(8)).png"
+                }
+                guard let job = makeQueuedDropJob(for: source, displayFilename: name, id: id) else {
+                    throw DropUploadError.invalidEndpoint
+                }
+                jobs.append(job)
+            }
+            try saveHistory(jobs.reversed().map(\.record) + recentDrops)
+            return jobs
+        } catch {
+            for job in jobs {
+                history?.discardImage(id: job.id, sourcePath: job.sourceURL.path)
+            }
+            throw error
+        }
+    }
+
     public func makeRetryJob(for record: DropRecord) -> (job: QueuedDropJob?, error: String?) {
-        guard let sourcePath = record.sourcePath else {
+        guard record.status == .failed, let sourcePath = record.sourcePath else {
             return (nil, "Original file path is unavailable.")
         }
         guard FileManager.default.fileExists(atPath: sourcePath) else {
@@ -582,63 +569,138 @@ public final class DropPreferences: ObservableObject {
         guard isConfigured else {
             return (nil, "Configure or sign in to a destination first.")
         }
-        if let recordedMode = record.authMode, recordedMode != authMode {
-            let expected = recordedMode == .laravelOS ? "Laravel OS" : "Custom Webhook"
-            return (nil, "This drop targeted \(expected) — switch back or re-drop the file.")
+        guard record.authMode == authMode, record.endpointURL == activeEndpointURL,
+              record.account == currentAccount else {
+            return (nil, "Return to the original account and endpoint or drop the file again.")
         }
-        if let recordedEndpoint = record.endpointURL, !recordedEndpoint.isEmpty, recordedEndpoint != activeEndpointURL {
-            return (nil, "Destination endpoint changed since this drop failed — re-drop to send to the new endpoint.")
-        }
-
-        let auth: UploadAuth
-        let routeHeader: String?
-        switch authMode {
-        case .laravelOS:
-            auth = .bearer(oauthAccessToken)
-            routeHeader = nil
-        case .customWebhook:
-            auth = .hmacSecret(signingKey)
-            routeHeader = record.routeHeader ?? route.headerValue
-        }
-
+        // A nil header is a recorded Auto route. Never fill it from current preferences.
         let job = QueuedDropJob(
-            sourceURL: URL(fileURLWithPath: sourcePath),
-            displayFilename: record.filename,
-            ownsTemporaryDirectory: nil,
-            endpointURL: record.endpointURL ?? activeEndpointURL,
-            auth: auth,
-            routeHeader: routeHeader,
-            destinationLabel: record.routeLabel,
-            hostLabel: endpointHostLabel,
-            authMode: record.authMode ?? authMode
+            id: record.id, sourceURL: URL(fileURLWithPath: sourcePath),
+            displayFilename: record.filename, endpointURL: activeEndpointURL,
+            auth: authMode == .laravelOS ? .bearer(oauthAccessToken) : .hmacSecret(signingKey),
+            routeHeader: record.routeHeader, destinationLabel: record.routeLabel,
+            hostLabel: endpointHostLabel, authMode: authMode, account: record.account
         )
         return (job, nil)
     }
 
+    public func acceptRetry(_ record: DropRecord) throws -> QueuedDropJob {
+        guard let index = recentDrops.firstIndex(where: { $0.id == record.id && $0.status == .failed }) else {
+            throw DropUploadError.transportFailure("This drop is no longer available to retry.")
+        }
+        let (job, message) = makeRetryJob(for: recentDrops[index])
+        guard let job else { throw DropUploadError.transportFailure(message ?? "Cannot retry drop.") }
+        var records = recentDrops
+        records[index].status = .uploading
+        records[index].statusDetail = nil
+        try saveHistory(records)
+        return job
+    }
+
+    public func savedRetryImage(for record: DropRecord) -> URL? {
+        guard record.status == .failed else { return nil }
+        return history?.savedImage(for: record)
+    }
+
+    /// Keep prepared metadata in the UI and persist it with the terminal state.
+    public func notePreparedPayload(id: UUID, filename: String, byteCount: Int64) {
+        guard let index = recentDrops.firstIndex(where: { $0.id == id && $0.status == .uploading }) else { return }
+        var record = recentDrops[index]
+        record.filename = filename
+        record.byteSize = byteCount
+        let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
+        record.fileExtension = ext.isEmpty ? "file" : ext
+        recentDrops[index] = record
+    }
+
     public func addOrUpdateDrop(_ record: DropRecord) {
-        if let idx = recentDrops.firstIndex(where: { $0.id == record.id }) {
-            recentDrops[idx] = record
+        var records = recentDrops
+        if let idx = records.firstIndex(where: { $0.id == record.id }) {
+            records[idx] = record
         } else {
-            recentDrops.insert(record, at: 0)
-            if recentDrops.count > 40 {
-                recentDrops = Array(recentDrops.prefix(40))
-            }
+            records.insert(record, at: 0)
+        }
+        persistChanges(records)
+        if record.status == .delivered, historyError == nil {
+            history?.discardImage(id: record.id, sourcePath: record.sourcePath)
         }
     }
 
-    public func markInFlightDropsInterrupted(reason: String = "Interrupted before completion") {
-        var changed = false
-        for i in recentDrops.indices where recentDrops[i].status == .uploading {
-            recentDrops[i].status = .failed
-            recentDrops[i].statusDetail = reason
-            changed = true
+    public func markInFlightDropsInterrupted(reason: String = "Interrupted. Check delivery before retrying.") {
+        var records = recentDrops
+        for i in records.indices where records[i].status == .uploading {
+            records[i].status = .failed
+            records[i].statusDetail = reason
         }
-        if changed {
-            persistRecentDrops()
+        if records != recentDrops { persistChanges(records) }
+    }
+
+    public func clearHistory() {
+        let cleared = recentDrops.filter { $0.status != .uploading }
+        do {
+            try saveHistory(recentDrops.filter { $0.status == .uploading })
+            for record in cleared {
+                history?.discardImage(id: record.id, sourcePath: record.sourcePath)
+            }
+        } catch {
+            historyError = error.localizedDescription
         }
+    }
+
+    private func persistChanges(_ records: [DropRecord]) {
+        do {
+            try saveHistory(records)
+        } catch {
+            // Delivery already happened. Reflect reality even if we can't save the result.
+            recentDrops = DropHistory.retained(records)
+            historyError = "Could not save Drops. \(error.localizedDescription)"
+        }
+    }
+
+    private func saveHistory(_ records: [DropRecord]) throws {
+        guard !historyLoadFailed else {
+            throw DropUploadError.transportFailure(historyError ?? "Could not load Drops.")
+        }
+        let retained = DropHistory.retained(records)
+        if let history {
+            try history.save(retained)
+            defaults.removeObject(forKey: Keys.recentDrops)
+        } else {
+            defaults.set(try JSONEncoder().encode(retained), forKey: Keys.recentDrops)
+        }
+        recentDrops = retained
+        historyError = nil
+    }
+
+    /// Retain global coordinates for older versions. Display-local offsets stay
+    /// valid when monitors are rearranged or use different backing scales.
+    public func saveCustomOrigin(_ origin: CGPoint, displayID: UInt32?, screenFrame: CGRect) {
+        customOriginX = origin.x
+        customOriginY = origin.y
+        customDisplayID = displayID
+        defaults.set(origin.x - screenFrame.minX, forKey: Keys.displayOffsetX)
+        defaults.set(origin.y - screenFrame.minY, forKey: Keys.displayOffsetY)
+    }
+
+    public func windowFrame(displayID: UInt32?, screenFrame: CGRect, visibleFrame: CGRect) -> CGRect {
+        let size = CGFloat(widgetSize)
+        guard var x = customOriginX, var y = customOriginY,
+              customDisplayID == nil || customDisplayID == displayID else {
+            return corner.windowFrame(size: size, inset: CGFloat(cornerInset), in: visibleFrame)
+        }
+        if customDisplayID != nil, defaults.object(forKey: Keys.displayOffsetX) != nil,
+           defaults.object(forKey: Keys.displayOffsetY) != nil {
+            x = screenFrame.minX + defaults.double(forKey: Keys.displayOffsetX)
+            y = screenFrame.minY + defaults.double(forKey: Keys.displayOffsetY)
+        }
+        let clampedX = max(visibleFrame.minX, min(visibleFrame.maxX - size, x))
+        let clampedY = max(visibleFrame.minY, min(visibleFrame.maxY - size, y))
+        return CGRect(x: round(clampedX), y: round(clampedY), width: round(size), height: round(size))
     }
 
     public func clearCustomOrigin() {
+        defaults.removeObject(forKey: Keys.displayOffsetX)
+        defaults.removeObject(forKey: Keys.displayOffsetY)
         customOriginX = nil
         customOriginY = nil
         customDisplayID = nil
@@ -651,17 +713,11 @@ public final class DropPreferences: ObservableObject {
             } else {
                 try keychain.saveSecret(value, account: account)
             }
-            lastKeychainError = nil
+            keychainErrors[account] = nil
             return true
         } catch {
-            lastKeychainError = error.localizedDescription
+            keychainErrors[account] = error.localizedDescription
             return false
-        }
-    }
-
-    private func persistRecentDrops() {
-        if let encoded = try? JSONEncoder().encode(Array(recentDrops.prefix(40))) {
-            defaults.set(encoded, forKey: Keys.recentDrops)
         }
     }
 }

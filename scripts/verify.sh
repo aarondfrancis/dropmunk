@@ -4,19 +4,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-echo "▸ Running Swift tests..."
-swift test
-
-echo "▸ Checking strict concurrency..."
-swift build -Xswiftc -strict-concurrency=complete
+echo "▸ Running Swift tests with strict concurrency checks..."
+swift test -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
 
 echo "▸ Running release script tests..."
 node --test scripts/*.test.mjs
+bash scripts/release-workflow.test.sh
 
 echo "▸ Running installer tests..."
 sh scripts/install-app.test.sh
 
-echo "▸ Checking release build..."
-swift build -c release
+echo "▸ Checking an isolated release bundle and both shader paths..."
+bash scripts/verify-packaged-app.sh
 
 echo "✓ All OS Drop checks passed."

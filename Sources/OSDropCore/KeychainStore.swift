@@ -26,7 +26,7 @@ public enum KeychainError: LocalizedError, Equatable, Sendable {
 /// Note: Legacy file-based login keychain items do not use `kSecAttrAccessible` (which Apple
 /// restricts to Data Protection / iCloud keychain queries); access control is governed by the
 /// signed app's designated requirement and macOS login keychain lock state.
-public final class KeychainSecretStore: SecretStore, @unchecked Sendable {
+public final class KeychainSecretStore: SecretStore {
     private let service: String
 
     public init(service: String = "com.aarondfrancis.osdrop") {
@@ -72,10 +72,11 @@ public final class KeychainSecretStore: SecretStore, @unchecked Sendable {
         if status == errSecItemNotFound {
             return nil
         }
-        guard status == errSecSuccess, let data = item as? Data else {
-            throw KeychainError.unexpectedStatus(status)
+        guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
+        guard let data = item as? Data, let value = String(data: data, encoding: .utf8) else {
+            throw KeychainError.unexpectedStatus(errSecDecode)
         }
-        return String(data: data, encoding: .utf8)
+        return value
     }
 
     public func deleteSecret(account: String) throws {

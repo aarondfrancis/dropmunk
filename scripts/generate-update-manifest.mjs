@@ -12,17 +12,25 @@
  *     --output path/to/latest.json
  */
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-const SEMVER_PATTERN =
-  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+import { validateVersion } from "./release-version.mjs";
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 
 export function sha256File(filePath) {
   const hash = createHash("sha256");
-  hash.update(readFileSync(filePath));
+  const fd = openSync(filePath, "r");
+  const buffer = Buffer.alloc(1024 * 1024);
+  try {
+    let bytes;
+    while ((bytes = readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+      hash.update(buffer.subarray(0, bytes));
+    }
+  } finally {
+    closeSync(fd);
+  }
   return hash.digest("hex");
 }
 
@@ -33,15 +41,13 @@ function assertHttpsUrl(value, label) {
   } catch {
     throw new Error(`${label} is not a valid URL: ${value}`);
   }
-  if (parsed.protocol !== "https:") {
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.hash) {
     throw new Error(`${label} must use https: ${value}`);
   }
 }
 
 export function buildUpdateManifest({ version, url, sha256, dmgUrl, notes, pubDate }) {
-  if (typeof version !== "string" || !SEMVER_PATTERN.test(version)) {
-    throw new Error(`Invalid SemVer version: ${version}`);
-  }
+  validateVersion(version);
   assertHttpsUrl(url, "url");
   if (dmgUrl !== undefined && dmgUrl !== "") {
     assertHttpsUrl(dmgUrl, "dmgUrl");
@@ -62,6 +68,9 @@ export function buildUpdateManifest({ version, url, sha256, dmgUrl, notes, pubDa
   }
   if (notes !== undefined && notes !== "") {
     manifest.notes = notes;
+  }
+  if (Buffer.byteLength(JSON.stringify(manifest, null, 2)) + 1 > 1024 * 1024) {
+    throw new Error("The manifest exceeds the updater’s 1 MiB limit.");
   }
   return manifest;
 }

@@ -20,10 +20,7 @@ if [[ "$#" -gt 1 ]]; then
   exit 2
 fi
 
-if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-  echo "::error::Release tag '$RELEASE_TAG' does not match the expected canonical SemVer v1.2.3 format." >&2
-  exit 1
-fi
+node "$(dirname "$0")/../../scripts/release-version.mjs" tag "$RELEASE_TAG"
 
 if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
   echo "::error::Target SHA '$TARGET_SHA' is not a full Git commit SHA." >&2

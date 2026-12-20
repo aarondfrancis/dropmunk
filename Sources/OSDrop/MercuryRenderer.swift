@@ -21,12 +21,6 @@ struct MercuryUniforms {
     var blend: Float = 1.0
 }
 
-struct DroppedFileItem {
-    let url: URL
-    let displayFilename: String
-    let ownsTemporaryDirectory: URL?
-}
-
 @MainActor
 protocol MercuryWellInteractionDelegate: AnyObject {
     @discardableResult
@@ -37,19 +31,13 @@ protocol MercuryWellInteractionDelegate: AnyObject {
     func mercuryViewDidEndDragMove()
     func mercuryViewDragEntered()
     func mercuryViewDragExited()
+    func mercuryViewDragEnded()
     func mercuryViewHoverChanged(_ hovered: Bool)
 }
 
 @MainActor
 final class MercuryWellView: MTKView, MTKViewDelegate {
     weak var interactionDelegate: MercuryWellInteractionDelegate?
-
-    private static let tempImageDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd-HHmmss-SSS"
-        return formatter
-    }()
 
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
@@ -63,7 +51,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private let inFlightTracker = TextureInFlightTracker()
 
     // Target physics state
-    var gravity: Float = 1.0
+    var gravity: Float = 1.0 { didSet { requestStaticFrame() } }
     var ambientSpeed: Float = 1.0
     private var targetBgLuma: Float = 0.3
     private var sBgLuma: Float = 0.3
@@ -88,6 +76,8 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var lastFrameTime: CFTimeInterval = CACurrentMediaTime()
     private var lastLiveBackdropTime: CFTimeInterval = 0
 
+    private var isPresented = false
+    private var reduceMotion = false
     private var trackingArea: NSTrackingArea?
     private var dragStartScreenPoint: CGPoint?
     private var dragStartWindowOrigin: CGPoint?
@@ -113,15 +103,15 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         colorPixelFormat = .bgra8Unorm
         framebufferOnly = true
         enableSetNeedsDisplay = false
-        isPaused = false
-        preferredFramesPerSecond = 24
+        isPaused = true
+        preferredFramesPerSecond = 15
         delegate = self
 
         registerForDraggedTypes([.fileURL, .tiff, .png])
         setupMetalPipeline()
     }
 
-    private func makePipelineState(device: MTLDevice, from library: MTLLibrary) -> MTLRenderPipelineState? {
+    private static func makePipelineState(device: MTLDevice, from library: MTLLibrary) -> MTLRenderPipelineState? {
         guard let vert = library.makeFunction(name: "mercury_vertex"),
               let frag = library.makeFunction(name: "mercury_fragment") else {
             return nil
@@ -130,7 +120,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vert
         desc.fragmentFunction = frag
-        desc.colorAttachments[0].pixelFormat = colorPixelFormat
+        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
         desc.colorAttachments[0].isBlendingEnabled = false
 
         do {
@@ -141,36 +131,47 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         }
     }
 
-    private func setupMetalPipeline() {
-        guard let device = self.device else { return }
-        self.commandQueue = device.makeCommandQueue()
+    /// The SwiftPM accessor traps if a packaged app lacks the generated
+    /// resource bundle. A shipped app always uses Contents/Resources.
+    private static var shaderSource: String? {
+        let bundle = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main : Bundle.module
+        guard let url = bundle.url(forResource: "MercuryWell", withExtension: "metal") else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }
 
-        // Try precompiled default.metallib first, then fall back to compiling bundled MercuryWell.metal
-        // at runtime (protects against host/SDK Metal version mismatches), then Bundle.module for `swift run`.
-        var builtPipeline: MTLRenderPipelineState?
-
-        if let defaultLib = try? device.makeDefaultLibrary(bundle: Bundle.main) {
-            builtPipeline = makePipelineState(device: device, from: defaultLib)
-        }
-
-        if builtPipeline == nil,
-           let bundledShaderURL = Bundle.main.url(forResource: "MercuryWell", withExtension: "metal"),
-           let src = try? String(contentsOf: bundledShaderURL, encoding: .utf8),
-           let compiled = try? device.makeLibrary(source: src, options: nil) {
-            builtPipeline = makePipelineState(device: device, from: compiled)
-        }
-
-        if builtPipeline == nil,
-           Bundle.main.bundleURL.pathExtension != "app",
-           let spmShaderURL = Bundle.module.url(forResource: "MercuryWell", withExtension: "metal"),
-           let src = try? String(contentsOf: spmShaderURL, encoding: .utf8),
-           let compiled = try? device.makeLibrary(source: src, options: nil) {
-            builtPipeline = makePipelineState(device: device, from: compiled)
-        }
-
-        if let builtPipeline {
-            pipelineState = builtPipeline
+    private static func pipeline(device: MTLDevice, fromSource: Bool) -> MTLRenderPipelineState? {
+        let library: MTLLibrary?
+        if fromSource {
+            guard let source = shaderSource else { return nil }
+            library = try? device.makeLibrary(source: source, options: nil)
         } else {
+            library = try? device.makeDefaultLibrary(bundle: Bundle.main)
+        }
+        guard let library else { return nil }
+        return makePipelineState(device: device, from: library)
+    }
+
+    static func checkPackagedShaders() -> Bool {
+        guard Bundle.main.bundleURL.pathExtension == "app", let source = shaderSource,
+              source.contains("mercury_vertex"), source.contains("mercury_fragment") else { return false }
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            print("No Metal device available. Verified packaged shader resources only.")
+            return true
+        }
+        guard pipeline(device: device, fromSource: true) != nil else { return false }
+        if Bundle.main.url(forResource: "default", withExtension: "metallib") != nil {
+            guard pipeline(device: device, fromSource: false) != nil else { return false }
+            print("Verified the precompiled Metal pipeline.")
+        }
+        print("Verified the bundled source pipeline.")
+        return true
+    }
+
+    private func setupMetalPipeline() {
+        guard let device else { return }
+        commandQueue = device.makeCommandQueue()
+        pipelineState = Self.pipeline(device: device, fromSource: false) ?? Self.pipeline(device: device, fromSource: true)
+        guard pipelineState != nil else {
             NSLog("OSDrop: Failed to create MercuryWell Metal render pipeline from all sources")
             return
         }
@@ -212,7 +213,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         let sameCaptureSize = captureRect.map {
             abs($0.width - frame.captureRect.width) < 1 && abs($0.height - frame.captureRect.height) < 1
         } ?? false
-        if let existing = backdropTexture, sameDisplay, sameCaptureSize, frame.crossfade {
+        if let existing = backdropTexture, existing !== frame.texture, sameDisplay, sameCaptureSize, frame.crossfade, !reduceMotion {
             prevBackdropTexture = existing
             prevCaptureRect = captureRect
             backdropBlend = 0.0
@@ -241,27 +242,52 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     func triggerSuccessPulse() {
-        pulseVal = 1.0
+        pulseVal = reduceMotion ? 0 : 1.0
         targetUpload = 0.0
         updateFrameRateMode()
     }
 
     func triggerErrorFlash() {
-        errorVal = 1.0
+        errorVal = reduceMotion ? 0 : 1.0
         targetUpload = 0.0
         updateFrameRateMode()
     }
 
-    private func updateFrameRateMode() {
-        let recentlyUpdatedLive = (CACurrentMediaTime() - lastLiveBackdropTime) < 0.35
-        let isActive = targetHover > 0.01 || targetDrag > 0.01 || targetUpload > 0.01
-            || pulseVal > 0.01 || errorVal > 0.01 || didDragWindow
-            || backdropBlend < 0.995 || recentlyUpdatedLive
-            || sHover > 0.02 || sDrag > 0.02 || sUpload > 0.02
-        let desired = isActive ? 120 : 24
-        if preferredFramesPerSecond != desired {
-            preferredFramesPerSecond = desired
+    func setPresentation(visible: Bool, reduceMotion: Bool) {
+        isPresented = visible && pipelineState != nil
+        self.reduceMotion = reduceMotion
+        isPaused = !isPresented || reduceMotion
+        enableSetNeedsDisplay = isPresented && reduceMotion
+        if !isPresented || reduceMotion {
+            prevBackdropTexture = nil
+            prevCaptureRect = nil
+            backdropBlend = 1
+            pulseVal = 0
+            errorVal = 0
+            sError = 0
         }
+        lastFrameTime = CACurrentMediaTime()
+        updateFrameRateMode()
+    }
+
+    func requestStaticFrame() {
+        if isPresented && reduceMotion { needsDisplay = true }
+    }
+
+    private func updateFrameRateMode() {
+        guard isPresented else { return }
+        if reduceMotion {
+            requestStaticFrame()
+            return
+        }
+        let recentLiveFrame = CACurrentMediaTime() - lastLiveBackdropTime < 0.25
+        let moving = abs(sHover - targetHover) > 0.01 || abs(sDrag - targetDrag) > 0.01
+            || abs(sUpload - targetUpload) > 0.01 || abs(sProgress - targetProgress) > 0.01 && targetUpload > 0
+            || simd_distance_squared(sCursor, cursorTarget) > 0.0001
+            || pulseVal > 0.01 || errorVal > 0.01 || didDragWindow || backdropBlend < 1 || recentLiveFrame
+        let active = targetHover > 0 || targetDrag > 0 || targetUpload > 0
+        let desired = moving ? 120 : (active ? 30 : 15)
+        if preferredFramesPerSecond != desired { preferredFramesPerSecond = desired }
     }
 
     // MARK: - Tracking Areas & Pointer Interaction
@@ -298,6 +324,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
     override func mouseMoved(with event: NSEvent) {
         updateCursor(fromWindowPoint: event.locationInWindow)
+        updateFrameRateMode()
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -358,7 +385,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     // MARK: - Native macOS Drag & Drop Destination
 
     private func hasSupportedDropContent(_ sender: NSDraggingInfo) -> Bool {
-        guard sender.draggingSourceOperationMask.contains(.copy) || sender.draggingSourceOperationMask == .every else {
+        guard sender.draggingSourceOperationMask.contains(.copy) else {
             return false
         }
         let pb = sender.draggingPasteboard
@@ -369,84 +396,58 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard hasSupportedDropContent(sender) else { return [] }
+        draggingUpdated(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard hasSupportedDropContent(sender) else {
+            endDropHover(ended: false)
+            return []
+        }
+        if targetDrag == 0 { interactionDelegate?.mercuryViewDragEntered() }
         targetDrag = 1.0
         updateCursor(fromWindowPoint: sender.draggingLocation)
-        interactionDelegate?.mercuryViewDragEntered()
         updateFrameRateMode()
         return .copy
     }
 
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard hasSupportedDropContent(sender) else { return [] }
-        targetDrag = 1.0
-        updateCursor(fromWindowPoint: sender.draggingLocation)
-        return .copy
-    }
-
-    override func draggingExited(_ sender: NSDraggingInfo?) {
-        targetDrag = 0.0
-        cursorTarget = SIMD2<Float>(0, 0)
+    private func endDropHover(ended: Bool) {
+        defer { if ended { interactionDelegate?.mercuryViewDragEnded() } }
+        guard targetDrag > 0 else { return }
+        targetDrag = 0
+        cursorTarget = .zero
         interactionDelegate?.mercuryViewDragExited()
         updateFrameRateMode()
     }
 
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        targetDrag = 0.0
-        cursorTarget = SIMD2<Float>(0, 0)
-        updateFrameRateMode()
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        endDropHover(ended: false)
+    }
 
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        endDropHover(ended: true)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        endDropHover(ended: true)
+        guard hasSupportedDropContent(sender) else { return false }
         let pb = sender.draggingPasteboard
         var items: [DroppedFileItem] = []
 
         if let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [
             .urlReadingFileURLsOnly: true
         ]) as? [URL], !fileURLs.isEmpty {
-            items = fileURLs.map {
-                DroppedFileItem(url: $0, displayFilename: $0.lastPathComponent, ownsTemporaryDirectory: nil)
-            }
-        } else if let pngData = pb.data(forType: .png) {
-            if let tmp = writeTempImage(pngData, ext: "png") {
-                items = [tmp]
-            }
-        } else if let tiffData = pb.data(forType: .tiff),
-                  let rep = NSBitmapImageRep(data: tiffData),
-                  let pngData = rep.representation(using: .png, properties: [:]) {
-            if let tmp = writeTempImage(pngData, ext: "png") {
-                items = [tmp]
-            }
+            items = fileURLs.map(DroppedFileItem.file)
+        } else if let data = pb.data(forType: .png) {
+            items = [.png(data)]
+        } else if let tiff = pb.data(forType: .tiff),
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) {
+            items = [.png(png)]
         }
 
-        guard !items.isEmpty else {
-            interactionDelegate?.mercuryViewDragExited()
-            return false
-        }
-
-        let accepted = interactionDelegate?.mercuryViewDidReceiveFiles(items) ?? false
-        if !accepted {
-            for item in items {
-                if let dir = item.ownsTemporaryDirectory {
-                    try? FileManager.default.removeItem(at: dir)
-                }
-            }
-            interactionDelegate?.mercuryViewDragExited()
-        }
-        return accepted
-    }
-
-    private func writeTempImage(_ data: Data, ext: String) -> DroppedFileItem? {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("osdrop-img-\(UUID().uuidString)", isDirectory: true)
-        let name = "dropped-image-\(Self.tempImageDateFormatter.string(from: Date())).\(ext)"
-        let url = dir.appendingPathComponent(name)
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
-            return DroppedFileItem(url: url, displayFilename: name, ownsTemporaryDirectory: dir)
-        } catch {
-            try? FileManager.default.removeItem(at: dir)
-            return nil
-        }
+        guard !items.isEmpty else { return false }
+        return interactionDelegate?.mercuryViewDidReceiveFiles(items) ?? false
     }
 
     // MARK: - MTKViewDelegate
@@ -460,13 +461,13 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     private func renderFrame() {
-        guard let pipelineState,
+        guard isPresented, let pipelineState,
               let commandQueue,
               let drawable = currentDrawable,
               let passDesc = currentRenderPassDescriptor else { return }
 
         let now = CACurrentMediaTime()
-        let dt = Float(min(0.05, max(0.001, now - lastFrameTime)))
+        let dt: Float = reduceMotion ? 0 : Float(min(0.1, max(0.001, now - lastFrameTime)))
         lastFrameTime = now
 
         simClock += dt * ambientSpeed
@@ -478,7 +479,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             errorVal = max(0, errorVal - dt * 0.45)
         }
 
-        let rate = 1.0 - exp(-dt * 10.5)
+        let rate: Float = reduceMotion ? 1 : 1.0 - exp(-dt * 10.5)
         sHover += (targetHover - sHover) * rate
         sDrag += (targetDrag - sDrag) * rate
         sUpload += (targetUpload - sUpload) * rate
@@ -497,7 +498,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         sBgLuma += (targetBgLuma - sBgLuma) * rate
 
         simPhase += dt * (0.55 + 0.9 * sHover + 2.4 * sDrag + 4.1 * sUpload) * ambientSpeed
-        updateFrameRateMode()
+        if !reduceMotion { updateFrameRateMode() }
 
         // Always track exact live window frame mapped cleanly into current & previous capture rects!
         var curNormRect = SIMD4<Float>(0, 0, 1, 1)

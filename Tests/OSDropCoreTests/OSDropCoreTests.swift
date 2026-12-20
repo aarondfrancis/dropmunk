@@ -8,6 +8,9 @@ final class OSDropCoreTests: XCTestCase {
         XCTAssertNotNil(WebhookSigner.validateEndpoint("https://os.home.example.com/api/drops"))
         XCTAssertNotNil(WebhookSigner.validateEndpoint("http://127.0.0.1:8787/drops"))
         XCTAssertNotNil(WebhookSigner.validateEndpoint("http://localhost:8080/api/drops"))
+        XCTAssertNotNil(WebhookSigner.validateEndpoint("http://[::1]:8787/drops"))
+        XCTAssertNil(WebhookSigner.validateEndpoint("https://user@example.com/drops"))
+        XCTAssertNil(WebhookSigner.validateEndpoint("https://example.com/drops#fragment"))
         XCTAssertNotNil(WebhookSigner.validateEndpoint("http://os.home.internal/api/drops"))
         XCTAssertNotNil(WebhookSigner.validateEndpoint("http://mac-mini.local:9000/drops"))
 
@@ -17,7 +20,7 @@ final class OSDropCoreTests: XCTestCase {
         XCTAssertNil(WebhookSigner.validateEndpoint("not a url"))
     }
 
-    func testWebhookSignatureMatchesStandardWebhooksSpec() {
+    func testWebhookSignatureMatchesLaravelOSHexFormat() {
         let body = Data("hello laravel os".utf8)
         let secret = "whsec_test_secret_123"
         let id = "00000000-0000-4000-8000-000000000001"
@@ -158,7 +161,7 @@ final class OSDropCoreTests: XCTestCase {
         XCTAssertFalse(prefs.showMenuBarIcon)
         XCTAssertEqual(prefs.windowLayer, .autoFloat)
         prefs.endpointURL = "https://os.home.internal/api/drops"
-        prefs.signingKey = "secret_abc_123"
+        XCTAssertTrue(prefs.updateSigningKey("secret_abc_123"))
         prefs.corner = .bottomRight
         prefs.showMenuBarIcon = true
 
@@ -388,7 +391,7 @@ final class OSDropCoreTests: XCTestCase {
         let prefs = DropPreferences(defaults: defaults, keychain: store)
         prefs.authMode = .customWebhook
         prefs.endpointURL = "http://127.0.0.1:8787/drops"
-        prefs.signingKey = "key1"
+        XCTAssertTrue(prefs.updateSigningKey("key1"))
         prefs.route = .receipts
 
         let job = try XCTUnwrap(prefs.makeQueuedDropJob(for: file))
@@ -466,7 +469,7 @@ final class OSDropCoreTests: XCTestCase {
         }
     }
 
-    func testUpdaterAtomicSwapReplacesBundleAndReclaimsStaleLock() throws {
+    func testUpdaterAtomicSwapReplacesBundleAndReclaimsStaleLock() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("osdrop-swap-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -482,7 +485,10 @@ final class OSDropCoreTests: XCTestCase {
         let lockURL = dir.appendingPathComponent(".OS Drop.app.install.lock")
         try "999999\n".write(to: lockURL, atomically: true, encoding: .utf8)
 
-        try AppUpdater.atomicSwapApp(extractedApp: newApp, destination: oldApp, verifySignature: false)
+        try await AppUpdater.atomicSwapApp(extractedApp: newApp, destination: oldApp, verifyStaged: { _ in }) { destination in
+            XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("Contents/version.txt"), encoding: .utf8), "v2")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: lockURL.path))
+        }
 
         let content = try String(contentsOf: oldApp.appendingPathComponent("Contents/version.txt"), encoding: .utf8)
         XCTAssertEqual(content, "v2")

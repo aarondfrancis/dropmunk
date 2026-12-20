@@ -40,7 +40,13 @@ let package = Package(
         .testTarget(
             name: "OSDropCoreTests",
             dependencies: ["OSDropCore"],
-            path: "Tests/OSDropCoreTests"
+            path: "Tests/OSDropCoreTests",
+            resources: [.process("Fixtures")]
+        ),
+        .testTarget(
+            name: "OSDropTests",
+            dependencies: ["OSDrop", "OSDropCore"],
+            path: "Tests/OSDropTests"
         )
     ]
 )

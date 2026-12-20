@@ -13,14 +13,22 @@ OS Drop checks GitHub Releases (`latest.json`) automatically in the background, 
 ## Features
 
 - **Liquid-Glass Metal Shader**: Concave meniscus refraction, inverted inner-wall silver catchlight, smooth 140ms backdrop crossfade, magnetic cursor tracking, dark mercury collapse on drag, orbital upload progress ring, and completion ripple.
-- **Zero Persistent Recording Indicator**: Uses macOS 14's one-shot `SCScreenshotManager.captureImage` cropped tightly around OS Drop at full 2× Retina sharpness (never a continuous `SCStream`), rasterized off the main thread into a reusable 3-slot Metal texture pool, with a clean transparent liquid-glass fallback before permission is granted.
-- **Laravel OS OAuth 2.1 + PKCE Sign-In**: Enter your Laravel OS URL and click **Sign in with Laravel OS** — uses RFC 7591 Dynamic Client Registration + RFC 8252 loopback callback (`127.0.0.1`), discovers drop destinations from `/api/me`, stores the revocable Bearer token in **macOS Keychain**, and streams dropped files directly into your **Inbox** (with custom HMAC-SHA256 webhook mode also available under *Use custom webhook*).
+- **Zero Persistent Recording Indicator**: Uses macOS 14's one-shot `SCScreenshotManager.captureImage` cropped tightly around OS Drop at full 2× Retina sharpness (never a continuous `SCStream`), with off-thread rasterization and a reusable pool of up to six Metal textures. Without permission, OS Drop shows transparent glass. It pauses drawing when hidden or asleep and draws on demand with Reduce Motion.
+- **Laravel OS OAuth 2.1 + PKCE Sign-In**: Enter your Laravel OS URL and click **Sign in with Laravel OS** — uses RFC 7591 Dynamic Client Registration + RFC 8252 loopback callback (`127.0.0.1`), confirms Inbox access through `/api/me`, stores the revocable Bearer token in the **macOS login keychain**, and streams dropped files directly into your **Inbox** (with custom HMAC-SHA256 webhook mode also available under *Use custom webhook*).
 - **Native macOS UX**: Zero Dock icon and zero menu bar icon by default (just the gravity well; optional menu bar icon toggle in **Appearance**), borderless non-activating `NSPanel`, drag-anywhere placement plus 4-corner snap presets in **Appearance**, **Float** modes (**Always / When dragging / Never**), **Blend** modes (**Screen / Wallpaper / File**), floating Settings popover, and Launch at Login (`SMAppService`).
-- **Signed Auto-Updater**: Checks `latest.json` on GitHub Releases, verifies SHA-256 checksum, macOS code signature (`codesign --verify --deep --strict`), bundle identifier (`com.aarondfrancis.osdrop`), and Apple Developer Team ID before atomically swapping the `.app` bundle and relaunching.
+- **Signed Auto-Updater**: Checks `latest.json` on GitHub Releases, verifies SHA-256 checksum, macOS code signature (`codesign --verify --deep --strict`), bundle identifier (`com.aarondfrancis.osdrop`), version, and Apple Developer Team ID before atomically swapping the `.app` bundle. OS Drop waits for the new app to launch and restores the previous copy if startup fails. Use the DMG for manual updates from an ad-hoc build.
+
+## Retrying a drop
+
+Open **Drops** after a failed transfer or restart. Check whether the receiver already got an interrupted upload before clicking **Retry**. OS Drop never resends interrupted work automatically. A retry uses the original route and requires the original destination and account. To send somewhere else, drop the item again.
+
+Keep the original file or folder in place until the upload finishes. OS Drop makes a temporary copy or ZIP when it prepares the transfer. Image-only drops are saved in `~/Library/Application Support/com.aarondfrancis.osdrop/Pending Images/` until delivery or **Clear History**. The history retains the last 40 deliveries and all unresolved drops. Clearing history keeps active uploads and removes saved copies of failed images.
+
+The app uses the Mac's login keychain for both the token and the optional webhook signing key. Existing items keep their access controls. If the saved key is unreadable, webhook uploads pause until the key is available again.
 
 ## Building from Source
 
-Requires macOS 14+, Xcode / Swift 5.10+, and Node.js 22+ (for release/manifest scripts).
+Requires macOS 14+, Xcode / Swift 5.10+, and Node.js 22+ for builds and verification.
 
 ```sh
 # Run the full verification suite (Swift tests, script tests, installer tests, release build)
@@ -44,7 +52,8 @@ Releases run through `.github/workflows/release.yml` (`workflow_dispatch` on `ma
 1. Preflights Apple notarization credentials (`xcrun notarytool history`).
 2. Verifies a passing CI run on the release commit, creates an immutable annotated tag, and opens a draft GitHub Release.
 3. Builds a universal (`arm64` + `x86_64`) Hardened Runtime `.app`, signs with Developer ID + timestamp, notarizes and staples `OS Drop.app`, builds + signs + notarizes + staples `OSDrop_<version>_universal.dmg`, archives `OSDrop_<version>_universal.app.tar.gz`, and publishes `latest.json`.
-4. Independently verifies the notarized DMG, hidden support files, universal architectures, and app code signature before publishing the release as `latest`.
+4. Checks the DMG layout, then extracts the update archive using the in-app installer. Verifies the manifest, digest, signatures, versions, architectures and notarization.
+5. Downloads the draft assets again and checks the bytes and release notes before publishing. Only a newer stable version becomes `latest`.
 
 Required GitHub Actions repository secrets (same set as [Fleet](https://github.com/aarondfrancis/fleet)):
 
@@ -62,11 +71,15 @@ Required GitHub Actions repository secrets (same set as [Fleet](https://github.c
 | Variable | Effect |
 | --- | --- |
 | `OS_DROP_UPDATE_URL` | Override the GitHub Releases `latest.json` manifest URL (allows `http://127.0.0.1` / `http://localhost` for testing). |
+| `BUILD_DIR` | Set the output directory for builds, packaging and installation. Relative paths start at the repository root. |
+| `REQUIRE_STYLED_DMG` | Set to `1` to fail packaging if Finder cannot apply the layout or the saved positions and artwork do not match. Releases always enable this. |
 | `SIGN_IDENTITY` | Override code signing identity for local `build-app.sh` / `package-dmg.sh` runs (set `-` for ad-hoc). |
 
 ## Local Webhook Test Receiver
 
-To verify signed Finder drops against a local receiver before connecting to Laravel OS:
+OS Drop uses Laravel OS's custom webhook format. It signs the UTF-8 prefix `{Webhook-Id}.{Webhook-Timestamp}.` followed by the raw body bytes, using the literal UTF-8 signing key. The `Webhook-Signature` header contains `v1,` followed by the lowercase hexadecimal HMAC-SHA256 digest.
+
+Run the local receiver to verify signed Finder drops before connecting to Laravel OS.
 
 ```sh
 DROP_SECRET=dev-secret node scripts/test-receiver.mjs

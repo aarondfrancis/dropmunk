@@ -52,14 +52,15 @@ final class SettingsController: ObservableObject {
     @Published var checkingForUpdates: Bool = false
     @Published var installingUpdate: Bool = false
     @Published var installingVersion: String?
-    @Published var updateProgress: UpdateDownloadProgress?
+    let updateProgress = UpdateProgressModel()
     @Published var updateInstallError: String?
 
     private var accountGeneration: UInt64 = 0
-    private var updateCheckGeneration: UInt64 = 0
     private var signInTask: Task<Void, Never>?
     private var handshakeTask: Task<Void, Never>?
-    private var manualUpdateTask: Task<Void, Never>?
+    private var updateCheckTask: Task<Void, Never>?
+    private var installTask: Task<Void, Never>?
+    private var pendingQuitReply: ((Bool) -> Void)?
     private var backgroundUpdateTask: Task<Void, Never>?
 
     var currentVersion: String { AppUpdater.bundleShortVersion() }
@@ -103,29 +104,28 @@ final class SettingsController: ObservableObject {
     deinit {
         signInTask?.cancel()
         handshakeTask?.cancel()
-        manualUpdateTask?.cancel()
+        updateCheckTask?.cancel()
         backgroundUpdateTask?.cancel()
+        installTask?.cancel()
     }
 
     func stopBackgroundTasks() {
-        signInTask?.cancel()
-        handshakeTask?.cancel()
-        manualUpdateTask?.cancel()
+        invalidateAccountOperations()
+        updateCheckTask?.cancel()
         backgroundUpdateTask?.cancel()
-        signInTask = nil
-        handshakeTask = nil
-        manualUpdateTask = nil
+        updateCheckTask = nil
+        checkingForUpdates = false
         backgroundUpdateTask = nil
+        installTask?.cancel()
+        installTask = nil
     }
 
     func refreshSystemStatuses() {
         let status = SMAppService.mainApp.status
         launchAtLogin = (status == .enabled)
-        if status == .requiresApproval {
-            launchAtLoginNotice = "Approve OS Drop in System Settings → General → Login Items."
-        } else if launchAtLoginNotice?.contains("Login Items") == true {
-            launchAtLoginNotice = nil
-        }
+        launchAtLoginNotice = status == .requiresApproval
+            ? "Approve OS Drop in System Settings → General → Login Items."
+            : nil
     }
 
     func invalidateAccountOperations() {
@@ -144,80 +144,96 @@ final class SettingsController: ObservableObject {
         guard preferences.authMode != mode else { return }
         if preferences.authMode == .customWebhook {
             commitSigningKeyDraft()
+            showKey = false
         }
         invalidateAccountOperations()
         preferences.authMode = mode
         if mode == .customWebhook {
-            signingKeyDraft = preferences.signingKey
+            if preferences.lastKeychainError == nil { signingKeyDraft = preferences.signingKey }
         }
     }
 
-    func commitSigningKeyDraft() {
-        guard signingKeyDraft != preferences.signingKey else { return }
-        _ = preferences.updateSigningKey(signingKeyDraft)
+    @discardableResult
+    func commitSigningKeyDraft() -> Bool {
+        guard signingKeyDraft != preferences.signingKey else { return preferences.signingKeyAvailable }
+        return preferences.updateSigningKey(signingKeyDraft)
     }
 
     func startBackgroundUpdateChecks() {
         guard AppUpdater.shouldRunBackgroundChecks() else { return }
         backgroundUpdateTask?.cancel()
         backgroundUpdateTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(AppUpdater.initialCheckDelaySeconds * 1_000_000_000))
-            while !Task.isCancelled {
-                guard let self else { return }
-                if !self.checkingForUpdates && !self.installingUpdate {
-                    let gen = self.updateCheckGeneration
-                    let info = await self.updater.checkNow()
-                    if !Task.isCancelled && gen == self.updateCheckGeneration && !self.checkingForUpdates && !self.installingUpdate {
-                        self.updateInfo = info
-                    }
-                }
-                try? await Task.sleep(nanoseconds: UInt64(AppUpdater.checkIntervalSeconds * 1_000_000_000))
+            try? await Task.sleep(for: .seconds(AppUpdater.initialCheckDelaySeconds))
+            while !Task.isCancelled, self != nil {
+                self?.checkForUpdates(automatic: true)
+                try? await Task.sleep(for: .seconds(AppUpdater.checkIntervalSeconds))
             }
         }
     }
 
-    func checkForUpdates() {
+    func checkForUpdates(automatic: Bool = false) {
         guard !checkingForUpdates, !installingUpdate else { return }
-        updateCheckGeneration &+= 1
-        let gen = updateCheckGeneration
         checkingForUpdates = true
-        updateInstallError = nil
-        manualUpdateTask?.cancel()
-        manualUpdateTask = Task { [weak self] in
-            guard let self else { return }
-            let info = await self.updater.checkNow()
-            guard !Task.isCancelled, gen == self.updateCheckGeneration else { return }
+        if !automatic { updateInstallError = nil }
+        updateCheckTask = Task { [weak self, updater] in
+            let info = await updater.checkNow()
+            guard let self, !Task.isCancelled else { return }
             self.updateInfo = info
             self.checkingForUpdates = false
+            self.updateCheckTask = nil
         }
     }
 
+    /// Downloading can be cancelled promptly. Once verification starts, keep
+    /// the process alive until the exchange has either committed or rolled back.
+    func deferQuitDuringInstall(reply: @escaping (Bool) -> Void) -> Bool {
+        guard installingUpdate, let installTask else { return false }
+        pendingQuitReply = reply
+        if (updateProgress.value?.percent ?? 0) < 100 { installTask.cancel() }
+        return true
+    }
+
     func installAvailableUpdate() {
-        guard !installingUpdate, let targetVersion = updateInfo?.newVersion else { return }
+        guard !checkingForUpdates, !installingUpdate, let targetVersion = updateInfo?.newVersion else { return }
         if hasActiveUploads?() == true {
             updateInstallError = "Wait for active drops to finish before installing v\(targetVersion)."
             return
         }
         installingUpdate = true
         installingVersion = targetVersion
-        updateProgress = nil
+        updateProgress.value = nil
         updateInstallError = nil
 
-        Task { [weak self] in
-            guard let self else { return }
+        installTask = Task { [weak self, updater] in
             do {
-                _ = try await self.updater.downloadAndInstall(expectedVersion: targetVersion) { [weak self] progress in
+                _ = try await updater.downloadAndInstall(
+                    expectedVersion: targetVersion,
+                    launch: { try await UpdateRelaunch().launch($0) }
+                ) { [weak self] progress in
                     Task { @MainActor [weak self] in
-                        guard let self, self.installingUpdate else { return }
-                        self.updateProgress = progress
+                        guard let self, self.installingVersion == targetVersion else { return }
+                        self.updateProgress.value = progress
                     }
                 }
-                NSApp.terminate(nil)
+                self?.installTask = nil
+                self?.installingUpdate = false
+                if let reply = self?.pendingQuitReply {
+                    self?.pendingQuitReply = nil
+                    reply(true)
+                } else {
+                    NSApp.terminate(nil)
+                }
             } catch {
+                guard let self else { return }
+                self.installTask = nil
                 self.installingUpdate = false
                 self.installingVersion = nil
-                self.updateProgress = nil
-                self.updateInstallError = error.localizedDescription
+                self.updateProgress.value = nil
+                self.updateInstallError = Task.isCancelled ? nil : error.localizedDescription
+                let reply = self.pendingQuitReply
+                self.pendingQuitReply = nil
+                // On installation failure leave the recovery message visible.
+                reply?(Task.isCancelled)
             }
         }
     }
@@ -312,7 +328,7 @@ final class SettingsController: ObservableObject {
         let gen = accountGeneration
         let clearedLocally = preferences.clearOAuthSession()
         if !clearedLocally {
-            signInError = preferences.lastKeychainError ?? "Signed out in memory, but Keychain token deletion failed."
+            signInError = "Signed out locally. Keychain could not remove the saved token. " + (preferences.lastKeychainError ?? "")
         }
         Task { [weak self] in
             guard let self else { return }
@@ -330,9 +346,8 @@ final class SettingsController: ObservableObject {
     }
 
     func runHandshake() {
-        if preferences.authMode == .customWebhook {
-            commitSigningKeyDraft()
-        }
+        guard !signingIn else { return }
+        if preferences.authMode == .customWebhook, !commitSigningKeyDraft() { return }
         handshakeTask?.cancel()
         accountGeneration &+= 1
         let gen = accountGeneration
@@ -429,11 +444,10 @@ struct SettingsPopoverView: View {
     @ObservedObject var prefs: DropPreferences
     @ObservedObject var backdrop: BackdropCaptureService
 
-    /// Forces the macOS blue focus ring on the Server URL field for static snapshot testing.
-    let previewFocusURLField: Bool
-
     @FocusState private var isURLFieldFocused: Bool
     @FocusState private var isSigningKeyFocused: Bool
+    @State private var confirmClearSavedImages = false
+    @State private var confirmHistoryRecovery = false
 
     private static let isoFractionalFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -454,17 +468,35 @@ struct SettingsPopoverView: View {
         return df
     }()
 
-    init(controller: SettingsController, previewFocusURLField: Bool = false) {
+    init(controller: SettingsController) {
         self.controller = controller
         self.prefs = controller.preferences
         self.backdrop = controller.backdrop
-        self.previewFocusURLField = previewFocusURLField
     }
 
     var body: some View {
         VStack(spacing: 0) {
             header
             tabBar
+            if let error = prefs.historyError {
+                HStack {
+                    Text(error).font(.caption).foregroundStyle(.red).lineLimit(3).help(error)
+                    if prefs.historyLoadFailed {
+                        Button("Recover…") { confirmHistoryRecovery = true }
+                            .alert("Recover drop history?", isPresented: $confirmHistoryRecovery) {
+                                Button("Cancel", role: .cancel) {}
+                                Button("Recover") {
+                                    if let backup = prefs.recoverHistory() {
+                                        NSWorkspace.shared.activateFileViewerSelecting([backup])
+                                    }
+                                }
+                            } message: {
+                                Text("OS Drop will try reading the history again. If it is damaged, OS Drop will save a backup and start a new history. Saved images will be kept.")
+                            }
+                    }
+                }
+                .padding(.horizontal, PopoverTheme.horizontalInset)
+            }
 
             Group {
                 switch controller.selectedTab {
@@ -582,7 +614,7 @@ struct SettingsPopoverView: View {
                     .padding(.top, 20)
                     .padding(.bottom, 5)
 
-                let focused = isURLFieldFocused || previewFocusURLField
+                let focused = isURLFieldFocused
                 ZStack(alignment: .leading) {
                     if prefs.osBaseURL.isEmpty {
                         Text(verbatim: "https://os.yourdomain.com")
@@ -900,7 +932,13 @@ struct SettingsPopoverView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5, design: .monospaced))
                     .foregroundStyle(PopoverTheme.textPrimary)
+                    .disabled(!prefs.signingKeyAvailable)
                     .focused($isSigningKeyFocused)
+                    .onChange(of: controller.signingKeyDraft) { _, _ in
+                        if controller.testingHandshake || controller.handshakeStatus != nil {
+                            controller.invalidateAccountOperations()
+                        }
+                    }
                     .onSubmit {
                         controller.commitSigningKeyDraft()
                     }
@@ -930,6 +968,12 @@ struct SettingsPopoverView: View {
                         )
                 )
 
+                if !prefs.signingKeyAvailable {
+                    Button("Retry Keychain access") {
+                        prefs.reloadSigningKey()
+                        if prefs.signingKeyAvailable { controller.signingKeyDraft = prefs.signingKey }
+                    }
+                }
                 if let keychainErr = prefs.lastKeychainError {
                     Text(keychainErr)
                         .font(.system(size: 11))
@@ -1029,9 +1073,9 @@ struct SettingsPopoverView: View {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 10) {
                         MacGroupedCard {
-                            VStack(spacing: 0) {
-                                ForEach(Array(prefs.recentDrops.enumerated()), id: \.element.id) { index, drop in
-                                    if index > 0 {
+                            LazyVStack(spacing: 0) {
+                                ForEach(prefs.recentDrops) { drop in
+                                    if drop.id != prefs.recentDrops.first?.id {
                                         Rectangle()
                                             .fill(PopoverTheme.hairline)
                                             .frame(height: 0.5)
@@ -1045,8 +1089,20 @@ struct SettingsPopoverView: View {
                         HStack {
                             Spacer()
                             Button("Clear History") {
-                                prefs.recentDrops.removeAll()
+                                if prefs.recentDrops.contains(where: { prefs.savedRetryImage(for: $0) != nil }) {
+                                    confirmClearSavedImages = true
+                                } else {
+                                    prefs.clearHistory()
+                                }
                             }
+                            .alert("Clear history and saved images?", isPresented: $confirmClearSavedImages) {
+                                Button("Cancel", role: .cancel) {}
+                                Button("Clear History", role: .destructive) { prefs.clearHistory() }
+                            } message: {
+                                Text("This deletes the local copies of failed image drops. Active drops and original files are kept.")
+                            }
+                            .disabled(!prefs.recentDrops.contains { $0.status != .uploading })
+                            .help("Clear completed and failed drops, including saved retry images")
                             .buttonStyle(.plain)
                             .focusEffectDisabled()
                             .font(.system(size: 11))
@@ -1091,14 +1147,22 @@ struct SettingsPopoverView: View {
 
             Spacer()
 
-            if drop.status == .failed, drop.sourcePath != nil {
-                Button("Retry") {
-                    controller.onRetryDrop?(drop)
+            if drop.status == .failed {
+                if drop.sourcePath != nil {
+                    Button("Retry") {
+                        controller.onRetryDrop?(drop)
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(PopoverTheme.linkBlue)
+                    .disabled(controller.installingUpdate)
+                    .help(drop.statusDetail ?? "Retry this drop")
+                } else {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(.red)
+                        .help(drop.statusDetail ?? "Drop failed")
                 }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(PopoverTheme.linkBlue)
             } else if drop.status == .uploading {
                 ProgressView().controlSize(.small)
             } else {
@@ -1109,6 +1173,13 @@ struct SettingsPopoverView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
+        .contextMenu {
+            if let image = prefs.savedRetryImage(for: drop) {
+                Button("Show Saved Image in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([image])
+                }
+            }
+        }
     }
 
     // MARK: - Appearance Pane
@@ -1298,7 +1369,8 @@ struct SettingsPopoverView: View {
                             .frame(height: 24)
 
                             if let notice = controller.launchAtLoginNotice {
-                                Text(notice)
+                                Button(notice) { SMAppService.openSystemSettingsLoginItems() }
+                                    .buttonStyle(.plain)
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(PopoverTheme.guideAmber.opacity(0.9))
                                     .fixedSize(horizontal: false, vertical: true)
@@ -1402,33 +1474,7 @@ struct SettingsPopoverView: View {
 
                             VStack(alignment: .leading, spacing: 10) {
                                 if controller.installingUpdate {
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        HStack {
-                                            Text(
-                                                controller.updateProgress.map {
-                                                    targetVer.isEmpty
-                                                        ? "Downloading update… \(Int(round($0.percent)))%"
-                                                        : "Downloading v\(targetVer)… \(Int(round($0.percent)))%"
-                                                } ?? "Preparing update…"
-                                            )
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(PopoverTheme.textPrimary)
-                                            Spacer()
-                                            if let p = controller.updateProgress, let total = p.total, total > 0 {
-                                                Text(
-                                                    String(
-                                                        format: "%.1f / %.1f MB",
-                                                        Double(p.downloaded) / 1_048_576,
-                                                        Double(total) / 1_048_576
-                                                    )
-                                                )
-                                                .font(.system(size: 10.5).monospacedDigit())
-                                                .foregroundStyle(PopoverTheme.textSecondary)
-                                            }
-                                        }
-                                        ProgressView(value: max(0.04, (controller.updateProgress?.percent ?? 0) / 100.0))
-                                            .controlSize(.small)
-                                    }
+                                    UpdateProgressView(model: controller.updateProgress, version: targetVer)
                                 }
 
                                 if !targetVer.isEmpty {
@@ -1458,7 +1504,7 @@ struct SettingsPopoverView: View {
                                         }
                                         .buttonStyle(.plain)
                                         .focusEffectDisabled()
-                                        .disabled(controller.installingUpdate)
+                                        .disabled(controller.installingUpdate || controller.checkingForUpdates)
 
                                         if controller.updateInfo?.dmgURL != nil {
                                             Button("DMG") {
@@ -1513,6 +1559,7 @@ struct SettingsPopoverView: View {
                             if let notes = controller.updateInfo?.releaseNotes?.trimmingCharacters(in: .whitespacesAndNewlines),
                                !notes.isEmpty {
                                 MarkdownReleaseNotesView(markdown: notes)
+                                    .equatable()
                                     .padding(12)
                             } else if controller.checkingForUpdates {
                                 HStack(spacing: 8) {
@@ -2275,7 +2322,7 @@ private struct CornerTargetButton: View {
 
 // MARK: - Rich Markdown Release Notes Renderer
 
-private struct MarkdownReleaseNotesView: View {
+private struct MarkdownReleaseNotesView: View, Equatable {
     let markdown: String
 
     private enum Block: Identifiable {
@@ -2377,5 +2424,40 @@ private struct MarkdownReleaseNotesView: View {
             out.replaceSubrange(range, with: "[\(shortLabel)](\(url))")
         }
         return out
+    }
+}
+
+@MainActor
+final class UpdateProgressModel: ObservableObject {
+    @Published var value: UpdateDownloadProgress?
+}
+
+private struct UpdateProgressView: View {
+    @ObservedObject var model: UpdateProgressModel
+    let version: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(status)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(PopoverTheme.textPrimary)
+                Spacer()
+                if let p = model.value, let total = p.total, total > 0 {
+                    Text(String(format: "%.1f / %.1f MB", Double(p.downloaded) / 1_048_576, Double(total) / 1_048_576))
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(PopoverTheme.textSecondary)
+                }
+            }
+            ProgressView(value: model.value?.total == nil ? nil : (model.value?.percent ?? 0) / 100)
+                .controlSize(.small)
+        }
+    }
+
+    private var status: String {
+        guard let value = model.value else { return "Preparing update…" }
+        if value.percent >= 100 { return "Installing v\(version)…" }
+        let suffix = value.total == nil ? "" : " \(Int(value.percent.rounded()))%"
+        return "Downloading v\(version)…\(suffix)"
     }
 }

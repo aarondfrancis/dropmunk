@@ -38,5 +38,4 @@ else
   echo "::error::Apple notarization preflight failed. Verify APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID, and Apple notarization service availability before dispatching another release." >&2
 fi
 
-tail -n 40 "$notary_output" >&2
 exit "$notary_status"

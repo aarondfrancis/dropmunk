@@ -75,7 +75,7 @@ public enum DropUploadError: LocalizedError, Sendable {
     }
 }
 
-public final class DropUploader: NSObject, @unchecked Sendable {
+public final class DropUploader: Sendable {
     private let session: URLSession
 
     public init(configuration: URLSessionConfiguration = .ephemeral) {
@@ -85,7 +85,6 @@ public final class DropUploader: NSObject, @unchecked Sendable {
         configuration.httpCookieAcceptPolicy = .never
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = URLSession(configuration: configuration)
-        super.init()
     }
 
     /// Builds an authenticated URLRequest for uploading a file (Bearer OAuth or OS Drop HMAC-SHA256 webhook).
@@ -132,6 +131,7 @@ public final class DropUploader: NSObject, @unchecked Sendable {
         endpointRaw: String,
         auth: UploadAuth,
         routeHeader: String?,
+        onPrepared: (@Sendable (String, Int64) async throws -> Void)? = nil,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> UploadResponse {
         guard let endpoint = WebhookSigner.validateEndpoint(endpointRaw) else {
@@ -153,11 +153,14 @@ public final class DropUploader: NSObject, @unchecked Sendable {
             routeHeader: routeHeader
         )
 
-        let delegate = UploadProgressDelegate(onProgress: onProgress)
+        try await onPrepared?(staged.displayName, meta.byteCount)
+        try Task.checkCancellation()
+        let delegate = UploadDelegate(snippetLimit: 240, onProgress: onProgress)
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.upload(for: request, fromFile: staged.payloadURL, delegate: delegate)
-        } catch is CancellationError {
+            let task = session.uploadTask(with: request, fromFile: staged.payloadURL)
+            (data, response) = try await delegate.send(task)
+        } catch where Task.isCancelled || error is CancellationError {
             throw DropUploadError.cancelled
         } catch {
             throw DropUploadError.transportFailure(error.localizedDescription)
@@ -173,18 +176,18 @@ public final class DropUploader: NSObject, @unchecked Sendable {
             throw DropUploadError.unauthorized(isOAuth: isOAuth)
         }
 
-        let snippet = String(data: data.prefix(240), encoding: .utf8)?
+        let snippet = String(decoding: data, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         if http.statusCode == 403, case .bearer = auth {
             let wwwAuth = http.value(forHTTPHeaderField: "WWW-Authenticate")?.lowercased() ?? ""
-            if wwwAuth.contains("insufficient_scope") || (snippet ?? "").contains("insufficient_scope") {
+            if wwwAuth.contains("insufficient_scope") || snippet.contains("insufficient_scope") {
                 throw DropUploadError.insufficientScope
             }
         }
 
         guard (200...299).contains(http.statusCode) else {
-            throw DropUploadError.httpFailure(http.statusCode, snippet ?? "")
+            throw DropUploadError.httpFailure(http.statusCode, snippet)
         }
 
         return UploadResponse(
@@ -229,9 +232,9 @@ public final class DropUploader: NSObject, @unchecked Sendable {
         }
 
         let started = CFAbsoluteTimeGetCurrent()
-        let noRedirectDelegate = UploadProgressDelegate(onProgress: { _ in })
+        let delegate = UploadDelegate(snippetLimit: 120, onProgress: { _ in })
         do {
-            let (data, response) = try await session.data(for: request, delegate: noRedirectDelegate)
+            let (data, response) = try await delegate.send(session.dataTask(with: request))
             let ms = max(1, Int(round((CFAbsoluteTimeGetCurrent() - started) * 1000)))
             guard let http = response as? HTTPURLResponse else {
                 return HandshakeResult(ok: false, statusCode: nil, latencyMs: ms, message: "Invalid HTTP response")
@@ -244,8 +247,8 @@ public final class DropUploader: NSObject, @unchecked Sendable {
                     message: "\(http.statusCode) OK · \(ms)ms"
                 )
             }
-            let body = String(data: data.prefix(120), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let body = String(decoding: data, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             return HandshakeResult(
                 ok: false,
                 statusCode: http.statusCode,
@@ -263,7 +266,7 @@ public final class DropUploader: NSObject, @unchecked Sendable {
         }
     }
 
-    private struct StagedPayload: Sendable {
+    struct StagedPayload: Sendable {
         let payloadURL: URL
         let displayName: String
         let stagingDir: URL
@@ -271,10 +274,11 @@ public final class DropUploader: NSObject, @unchecked Sendable {
 
     /// Stages an immutable snapshot (APFS copy-on-write clone for files, or cancellation-aware zip for folders)
     /// so hashing/signing and URLSession upload always read the exact same bytes.
-    private func prepareImmutablePayload(
+    func prepareImmutablePayload(
         for url: URL,
         displayFilenameOverride: String?
     ) async throws -> StagedPayload {
+        try Task.checkCancellation()
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
             throw WebhookSignerError.unreadableFile(url)
@@ -282,23 +286,35 @@ public final class DropUploader: NSObject, @unchecked Sendable {
 
         let stagingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("osdrop-stage-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: stagingDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        var handedOff = false
+        defer {
+            if !handedOff { try? FileManager.default.removeItem(at: stagingDir) }
+        }
 
         if !isDir.boolValue {
             let displayName = displayFilenameOverride ?? url.lastPathComponent
             let snapshotURL = stagingDir.appendingPathComponent(url.lastPathComponent)
             do {
-                try FileManager.default.copyItem(at: url, to: snapshotURL)
+                // Copy the file contents even when Finder supplied a symbolic link.
+                let original = url.resolvingSymlinksInPath()
+                guard try original.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    throw WebhookSignerError.unreadableFile(url)
+                }
+                try FileManager.default.copyItem(at: original, to: snapshotURL)
             } catch {
-                try? FileManager.default.removeItem(at: stagingDir)
                 throw WebhookSignerError.unreadableFile(url)
             }
+            try Task.checkCancellation()
+            handedOff = true
             return StagedPayload(payloadURL: snapshotURL, displayName: displayName, stagingDir: stagingDir)
         }
 
         let baseName = displayFilenameOverride ?? url.lastPathComponent
         let zipName = baseName.hasSuffix(".zip") ? baseName : "\(baseName).zip"
-        let tempZip = stagingDir.appendingPathComponent(zipName)
+        let tempZip = stagingDir.appendingPathComponent("payload.zip")
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
@@ -307,12 +323,15 @@ public final class DropUploader: NSObject, @unchecked Sendable {
         proc.standardError = FileHandle.nullDevice
 
         let exitStatus: Int32 = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { cont in
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { cont in
                 proc.terminationHandler = { process in
                     cont.resume(returning: process.terminationStatus)
                 }
                 do {
                     try proc.run()
+                    // Cancellation can arrive after the check but before the process starts.
+                    if Task.isCancelled && proc.isRunning { proc.terminate() }
                 } catch {
                     proc.terminationHandler = nil
                     cont.resume(throwing: error)
@@ -324,27 +343,61 @@ public final class DropUploader: NSObject, @unchecked Sendable {
             }
         }
 
-        if Task.isCancelled {
-            try? FileManager.default.removeItem(at: stagingDir)
-            throw DropUploadError.cancelled
-        }
-
-        guard exitStatus == 0 else {
-            try? FileManager.default.removeItem(at: stagingDir)
-            throw DropUploadError.archiveFailed(url.lastPathComponent)
-        }
+        try Task.checkCancellation()
+        guard exitStatus == 0 else { throw DropUploadError.archiveFailed(url.lastPathComponent) }
+        handedOff = true
         return StagedPayload(payloadURL: tempZip, displayName: zipName, stagingDir: stagingDir)
     }
 }
 
-private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+/// URLSession's async upload convenience collects the entire response. Use a
+/// per-task delegate to keep only the diagnostic prefix, including for pings.
+/// Delegate callbacks run on the session's serial queue after send() resumes the task.
+private final class UploadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let snippetLimit: Int
+    private var snippet = Data()
+    private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
     private let onProgress: @Sendable (Double) -> Void
     private let lock = NSLock()
+    private var started = false
     private var lastReportedPercent: Int = -1
     private var lastReportedTime: CFTimeInterval = 0
 
-    init(onProgress: @escaping @Sendable (Double) -> Void) {
+    init(snippetLimit: Int, onProgress: @escaping @Sendable (Double) -> Void) {
+        self.snippetLimit = snippetLimit
         self.onProgress = onProgress
+    }
+
+    func send(_ task: URLSessionTask) async throws -> (Data, URLResponse) {
+        defer { withExtendedLifetime(self) {} }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                task.delegate = self
+                task.resume()
+                lock.withLock { started = true }
+                if Task.isCancelled { task.cancel() }
+            }
+        } onCancel: {
+            // A task may already be cancelled before registration. Don't let its
+            // completion race ahead of the delegate and continuation above.
+            if self.lock.withLock({ self.started }) { task.cancel() }
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        snippet.append(data.prefix(snippetLimit - snippet.count))
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        defer { continuation = nil }
+        if let error {
+            continuation?.resume(throwing: error)
+        } else if let response = task.response {
+            continuation?.resume(returning: (snippet, response))
+        } else {
+            continuation?.resume(throwing: DropUploadError.transportFailure("Missing server response"))
+        }
     }
 
     func urlSession(

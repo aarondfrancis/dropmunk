@@ -44,6 +44,11 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: node scripts/release-version.mjs tag "$RELEASE_TAG"
+
       - name: Verify Apple notarization access
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -60,23 +65,7 @@ jobs:
     outputs:
       tag: ${{ inputs.tag }}
       release_sha: ${{ github.sha }}
-      release_notes: ${{ steps.notes.outputs.body }}
     steps:
-      - name: Validate release ref and tag format
-        env:
-          RELEASE_REF: ${{ github.ref }}
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [[ "$RELEASE_REF" != "refs/heads/main" ]]; then
-            echo "::error::Releases must be dispatched from refs/heads/main; received '$RELEASE_REF'."
-            exit 1
-          fi
-          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Tag '$RELEASE_TAG' does not match expected canonical SemVer format (v1.2.3)."
-            exit 1
-          fi
-
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -122,48 +111,14 @@ jobs:
           TARGET_SHA: ${{ github.sha }}
         run: bash .github/scripts/ensure-release-tag.sh
 
-      - name: Prepare release notes
-        id: notes
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.tag }}
-          REPOSITORY: ${{ github.repository }}
-          CUSTOM_NOTES: ${{ inputs.notes }}
-        run: |
-          set -euo pipefail
-          if [[ -n "$CUSTOM_NOTES" ]]; then
-            BODY="$CUSTOM_NOTES"
-          else
-            BODY="$(gh api "repos/$REPOSITORY/releases/generate-notes" \
-              --method POST \
-              -f tag_name="$RELEASE_TAG" \
-              --jq '.body' 2>/dev/null || echo "Release $RELEASE_TAG")"
-          fi
-          DELIM="EOF_$(openssl rand -hex 12)"
-          {
-            echo "body<<${DELIM}"
-            echo "$BODY"
-            echo "${DELIM}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Ensure draft GitHub Release
+      - name: Create draft or update explicitly supplied release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag }}
           REPOSITORY: ${{ github.repository }}
           TARGET_SHA: ${{ github.sha }}
-          RELEASE_BODY: ${{ steps.notes.outputs.body }}
-        run: |
-          set -euo pipefail
-          state="$(bash .github/scripts/ensure-draft-release.sh --allow-missing)"
-          if [[ "$state" == "missing" ]]; then
-            gh release create "$RELEASE_TAG" \
-              --repo "$REPOSITORY" \
-              --target "$TARGET_SHA" \
-              --title "OS Drop $RELEASE_TAG" \
-              --notes "$RELEASE_BODY" \
-              --draft
-          fi
+          CUSTOM_NOTES: ${{ inputs.notes }}
+        run: bash .github/scripts/prepare-draft-release.sh
 
   build-macos:
     needs: [ci-gate]
@@ -189,115 +144,63 @@ jobs:
       - name: Stamp version from release tag
         run: node .github/scripts/stamp-release-version.mjs "$RELEASE_TAG"
 
-      - name: Import Developer ID signing certificate
+      - name: Verify target tag and draft
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: |
-          set -euo pipefail
-          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
-            if [[ -z "${!var:-}" ]]; then
-              echo "::error::Missing required signing secret: $var"
-              exit 1
-            fi
-          done
-
-          KEYCHAIN_PATH="$RUNNER_TEMP/os-drop-signing.keychain-db"
-          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
-          CERT_PATH="$RUNNER_TEMP/signing-cert.p12"
-
-          # Export KEYCHAIN_PATH before creation and always remove temporary P12 on exit.
-          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-          trap 'rm -f "$CERT_PATH"' EXIT
-
-          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
-
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" \
-            -P "$APPLE_CERTIFICATE_PASSWORD" \
-            -A -t cert -f pkcs12 \
-            -k "$KEYCHAIN_PATH" \
-            -T /usr/bin/codesign \
-            -T /usr/bin/security
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-
-          EXISTING_KEYCHAINS=()
-          while IFS= read -r kc; do
-            kc="${kc//\"/}"
-            kc="$(echo "$kc" | xargs)"
-            [[ -n "$kc" ]] && EXISTING_KEYCHAINS+=("$kc")
-          done < <(security list-keychains -d user)
-          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
-
-          rm -f "$CERT_PATH"
-
-          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
-
-      - name: Build, sign, notarize, and staple universal OS Drop.app
-        env:
-          SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           bash .github/scripts/ensure-release-tag.sh --verify-only
           bash .github/scripts/ensure-draft-release.sh
 
-          bash scripts/build-app.sh --universal
+      - name: Import Developer ID signing certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: bash .github/scripts/signing-keychain.sh import
 
-          APP_BUNDLE="build/OS Drop.app"
-          codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
-          codesign -dv --verbose=4 "$APP_BUNDLE" 2>&1 | grep -Eq 'flags=.*runtime'
-
-          APP_ZIP="$RUNNER_TEMP/OSDrop-app-notarize.zip"
-          ditto -c -k --keepParent "$APP_BUNDLE" "$APP_ZIP"
-
-          xcrun notarytool submit "$APP_ZIP" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait
-          rm -f "$APP_ZIP"
-
-          xcrun stapler staple "$APP_BUNDLE"
-          xcrun stapler validate "$APP_BUNDLE"
-
-      - name: Package, sign, notarize, and staple universal DMG
+      - name: Build and sign universal OS Drop.app
         env:
           SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          bash scripts/build-app.sh --universal
+          APP_BUNDLE="build/OS Drop.app"
+          codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+          codesign -dv --verbose=4 "$APP_BUNDLE" 2>&1 | grep -E 'flags=.*runtime' >/dev/null
+          ditto -c -k --keepParent "$APP_BUNDLE" "$RUNNER_TEMP/OSDrop-app-notarize.zip"
+
+      - name: Notarize and staple OS Drop.app
+        env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/notarize.sh "$RUNNER_TEMP/OSDrop-app-notarize.zip" "build/OS Drop.app"
+
+      - name: Package and sign universal DMG
+        env:
+          SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
-          VERSION="${RELEASE_TAG#v}"
           mkdir -p release-artifacts
-          DMG_PATH="release-artifacts/OSDrop_${VERSION}_universal.dmg"
-
           REQUIRE_STYLED_DMG=1 bash scripts/package-dmg.sh \
             --app "build/OS Drop.app" \
-            --output "$DMG_PATH" \
-            --sign-identity "$SIGN_IDENTITY"
+            --output "release-artifacts/OSDrop_${RELEASE_TAG#v}_universal.dmg"
 
-          bash .github/scripts/ensure-release-tag.sh --verify-only
-          xcrun notarytool submit "$DMG_PATH" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait
-          xcrun stapler staple "$DMG_PATH"
-          xcrun stapler validate "$DMG_PATH"
+      - name: Clean up ephemeral signing keychain
+        if: always()
+        run: bash .github/scripts/signing-keychain.sh cleanup
+
+      - name: Notarize and staple DMG
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash .github/scripts/notarize.sh "release-artifacts/OSDrop_${RELEASE_TAG#v}_universal.dmg"
 
       - name: Package updater archive, generate latest.json, and upload assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_NOTES: ${{ needs.ci-gate.outputs.release_notes }}
         run: |
           set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
@@ -315,6 +218,7 @@ jobs:
           ARCHIVE_URL="https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}/${ARCHIVE_NAME}"
           DMG_URL="https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}/${DMG_NAME}"
 
+          RELEASE_NOTES="$(gh release view "$RELEASE_TAG" --repo "$REPOSITORY" --json body --jq '.body')"
           node scripts/generate-update-manifest.mjs \
             --version "$VERSION" \
             --archive "$ARCHIVE_PATH" \
@@ -322,8 +226,6 @@ jobs:
             --dmg-url "$DMG_URL" \
             --notes "$RELEASE_NOTES" \
             --output release-artifacts/latest.json
-
-          cat release-artifacts/latest.json
 
           bash .github/scripts/ensure-draft-release.sh
           bash .github/scripts/ensure-release-tag.sh --verify-only
@@ -344,17 +246,11 @@ jobs:
             release-artifacts/latest.json
           if-no-files-found: error
 
-      - name: Clean up ephemeral signing keychain
-        if: always()
-        run: |
-          if [[ -n "${KEYCHAIN_PATH:-}" && -f "$KEYCHAIN_PATH" ]]; then
-            security delete-keychain "$KEYCHAIN_PATH" || true
-          fi
-          rm -f "$RUNNER_TEMP/signing-cert.p12"
-
   verify-dmg:
     needs: [ci-gate, build-macos]
     runs-on: macos-15
+    outputs:
+      assets_sha: ${{ steps.verify.outputs.assets_sha }}
     env:
       RELEASE_TAG: ${{ needs.ci-gate.outputs.tag }}
     steps:
@@ -375,6 +271,9 @@ jobs:
           name: release-macos-artifacts
 
       - name: Verify notarized DMG, updater tarball, and latest.json round-trip
+        id: verify
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
@@ -392,19 +291,11 @@ jobs:
           xcrun stapler validate "$DMG_FILE"
           REQUIRE_STYLED_DMG=1 bash scripts/verify-macos-dmg-hidden-files.sh "$DMG_FILE"
 
-          MOUNT_POINT="$(mktemp -d)"
+          source scripts/dmg-mount.sh
           EXTRACT_DIR="$(mktemp -d)"
-          MOUNT_DEV=""
           cleanup() {
-            local detached=1
-            if [[ -n "$MOUNT_DEV" ]] || mount | grep -Fq " on $MOUNT_POINT "; then
-              if ! hdiutil detach "${MOUNT_DEV:-$MOUNT_POINT}" -quiet 2>/dev/null; then
-                sleep 1
-                hdiutil detach "${MOUNT_DEV:-$MOUNT_POINT}" -force -quiet 2>/dev/null || detached=0
-              fi
-            fi
-            [[ "$detached" == "1" ]] && rm -rf "$MOUNT_POINT"
             rm -rf "$EXTRACT_DIR"
+            detach_dmg || exit 1
           }
           trap cleanup EXIT
 
@@ -416,8 +307,8 @@ jobs:
               exit 1
             fi
             codesign --verify --deep --strict --verbose=2 "$app"
-            codesign -dvv "$app"
-            codesign -dv --verbose=4 "$app" 2>&1 | grep -Eq 'flags=.*runtime'
+            codesign -dvv "$app" 2>&1 | grep -Fx "TeamIdentifier=$APPLE_TEAM_ID" >/dev/null
+            codesign -dv --verbose=4 "$app" 2>&1 | grep -E 'flags=.*runtime' >/dev/null
             xcrun stapler validate "$app"
 
             local bundle_id bundle_ver
@@ -439,16 +330,7 @@ jobs:
               echo "::error::Precompiled default.metallib missing from Resources in $label"
               exit 1
             fi
-            node -e '
-              const fs = require("fs");
-              const buf = fs.readFileSync(process.argv[1]);
-              const magic = buf.subarray(0, 4).toString("ascii");
-              const osMajor = buf.readUInt16LE(12);
-              const osMinor = buf.readUInt16LE(14);
-              if (magic !== "MTLB") throw new Error(`Invalid metallib magic: ${magic}`);
-              if (osMajor > 14) throw new Error(`default.metallib targets macOS ${osMajor}.${osMinor} (> 14.0 LSMinimumSystemVersion)`);
-              console.log(`Verified default.metallib targets macOS ${osMajor}.${osMinor} (${process.argv[2]})`);
-            ' "$app/Contents/Resources/default.metallib" "$label"
+            node .github/scripts/check-metallib.mjs "$app/Contents/Resources/default.metallib"
 
             local archs
             archs="$(lipo -archs "$app/Contents/MacOS/OSDrop")"
@@ -462,32 +344,18 @@ jobs:
           }
 
           # 1. Verify DMG contents
-          ATTACH_OUT="$(hdiutil attach "$DMG_FILE" -readonly -nobrowse -mountpoint "$MOUNT_POINT")"
-          MOUNT_DEV="$(echo "$ATTACH_OUT" | awk '$1 ~ /^\/dev\/disk/ {print $1; exit}')"
-          verify_app_bundle "$MOUNT_POINT/OS Drop.app" "DMG"
+          attach_dmg "$DMG_FILE" read
+          verify_app_bundle "$DMG_MOUNT_POINT/OS Drop.app" "DMG"
+          detach_dmg
 
-          # 2. Verify latest.json manifest matches updater tarball digest & metadata
-          ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_FILE" | awk '{print $1}')"
-          node -e '
-            const fs = require("fs");
-            const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-            const expectedVer = process.argv[2];
-            const expectedSha = process.argv[3];
-            const expectedArchive = process.argv[4];
-            if (m.version !== expectedVer) throw new Error(`manifest version ${m.version} != ${expectedVer}`);
-            if (m.sha256 !== expectedSha) throw new Error(`manifest sha256 ${m.sha256} != ${expectedSha}`);
-            if (!m.url.endsWith("/" + expectedArchive)) throw new Error(`manifest url mismatch: ${m.url}`);
-            console.log("Verified latest.json version and SHA-256 match updater archive.");
-          ' "$MANIFEST_FILE" "$VERSION" "$ACTUAL_SHA" "$ARCHIVE_FILE"
-
-          # 3. Round-trip extract updater archive and verify single top-level app bundle
-          tar -xzf "$ARCHIVE_FILE" -C "$EXTRACT_DIR"
-          APP_COUNT="$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 -type d -name '*.app' | wc -l | tr -d ' ')"
-          if [[ "$APP_COUNT" != "1" ]]; then
-            echo "::error::Expected exactly 1 top-level .app in updater archive, found $APP_COUNT"
-            exit 1
-          fi
-          verify_app_bundle "$EXTRACT_DIR/OS Drop.app" "updater archive"
+          # Run the same validation and archive extraction as the in-app installer.
+          export UPDATE_STAGING="$EXTRACT_DIR/verified"
+          export ARCHIVE_SHA
+          ARCHIVE_SHA="$(shasum -a 256 "$ARCHIVE_FILE" | awk '{print $1}')"
+          swift test -Xswiftc -DRELEASE_VERIFICATION --filter testSignedReleaseAssets
+          verify_app_bundle "$UPDATE_STAGING/OS Drop.app" "updater archive"
+          digest="$(shasum -a 256 "$DMG_FILE" "$ARCHIVE_FILE" "$MANIFEST_FILE" | shasum -a 256 | awk '{print $1}')"
+          echo "assets_sha=$digest" >> "$GITHUB_OUTPUT"
 
   publish-release:
     needs: [ci-gate, build-macos, verify-dmg]
@@ -498,7 +366,6 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       RELEASE_TAG: ${{ needs.ci-gate.outputs.tag }}
       REPOSITORY: ${{ github.repository }}
       TARGET_SHA: ${{ needs.ci-gate.outputs.release_sha }}
@@ -514,41 +381,36 @@ jobs:
         with:
           node-version: 22
 
-      - name: Verify required release assets and publish
+      - name: Verify draft bytes and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_SHA: ${{ needs.verify-dmg.outputs.assets_sha }}
         run: |
           set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
           bash .github/scripts/ensure-release-tag.sh --verify-only
           bash .github/scripts/ensure-draft-release.sh
-
-          assets="$(gh release view "$RELEASE_TAG" --repo "$REPOSITORY" --json assets --jq '.assets[].name')"
-          for required in \
-            "OSDrop_${VERSION}_universal.dmg" \
-            "OSDrop_${VERSION}_universal.app.tar.gz" \
-            "latest.json"; do
-            if ! grep -Fxq "$required" <<<"$assets"; then
-              echo "::error::Missing required release asset: $required"
-              exit 1
-            fi
-          done
-
-          CURRENT_LATEST="$(gh api "repos/$REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
-          MARK_LATEST="true"
-          if [[ -n "$CURRENT_LATEST" && "$CURRENT_LATEST" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            CUR_VER="${CURRENT_LATEST#v}"
-            IS_NEWER="$(node -e '
-              const parse = (v) => v.split(".").map(Number);
-              const [a1, a2, a3] = parse(process.argv[1]);
-              const [b1, b2, b3] = parse(process.argv[2]);
-              const cmp = (a1 - b1) || (a2 - b2) || (a3 - b3);
-              process.stdout.write(cmp >= 0 ? "true" : "false");
-            ' "$VERSION" "$CUR_VER")"
-            if [[ "$IS_NEWER" != "true" ]]; then
-              MARK_LATEST="false"
-              echo "Current latest release is $CURRENT_LATEST (>= $RELEASE_TAG); publishing without moving latest pointer."
-            fi
+          DMG_FILE="OSDrop_${VERSION}_universal.dmg"
+          ARCHIVE_FILE="OSDrop_${VERSION}_universal.app.tar.gz"
+          gh release download "$RELEASE_TAG" --repo "$REPOSITORY" \
+            --pattern "$DMG_FILE" --pattern "$ARCHIVE_FILE" --pattern latest.json
+          actual="$(sha256sum "$DMG_FILE" "$ARCHIVE_FILE" latest.json | sha256sum | awk '{print $1}')"
+          if [[ "$actual" != "$EXPECTED_SHA" ]]; then
+            echo "::error::The draft assets differ from the verified release artifacts."
+            exit 1
           fi
+          notes="$(gh release view "$RELEASE_TAG" --repo "$REPOSITORY" --json body --jq '.body')"
+          [[ "$notes" == "$(jq -r '.notes // ""' latest.json)" ]] || {
+            echo "::error::The draft release notes have changed. Rebuild before publishing."
+            exit 1
+          }
 
+          # Treat an empty repository separately from a failed GitHub API call.
+          MARK_LATEST="$(gh api "repos/$REPOSITORY/releases?per_page=100" --paginate \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            | node scripts/release-version.mjs latest "$RELEASE_TAG")"
+          bash .github/scripts/ensure-release-tag.sh --verify-only
+          bash .github/scripts/ensure-draft-release.sh
           gh release edit "$RELEASE_TAG" \
             --repo "$REPOSITORY" \
             --draft=false \

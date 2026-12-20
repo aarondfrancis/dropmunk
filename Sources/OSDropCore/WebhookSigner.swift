@@ -42,6 +42,7 @@ public enum WebhookSigner {
               let scheme = components.scheme?.lowercased(),
               let host = components.host?.lowercased(),
               !host.isEmpty,
+              components.user == nil, components.password == nil, components.fragment == nil,
               let url = components.url else {
             return nil
         }
@@ -52,7 +53,7 @@ public enum WebhookSigner {
         if scheme == "http" {
             if host == "localhost"
                 || host == "127.0.0.1"
-                || host == "::1"
+                || host == "::1" || host == "[::1]"
                 || host.hasSuffix(".local")
                 || host.hasSuffix(".internal")
                 || host.hasSuffix(".test") {

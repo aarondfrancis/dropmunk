@@ -36,12 +36,11 @@ public struct SemVer: Comparable, Sendable, Equatable, CustomStringConvertible {
     }
 
     public static func parse(_ raw: String) throws -> SemVer {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        guard !raw.isEmpty else {
             throw AppUpdaterError.invalidVersion(raw)
         }
 
-        let buildSplit = trimmed.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)
+        let buildSplit = raw.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)
         if buildSplit.count == 2 && buildSplit[1].isEmpty {
             throw AppUpdaterError.invalidVersion(raw)
         }
@@ -103,18 +102,12 @@ public struct SemVer: Comparable, Sendable, Equatable, CustomStringConvertible {
             let a = lhs.prerelease[idx]
             let b = rhs.prerelease[idx]
             if a == b { continue }
-            let aNum = Int(a)
-            let bNum = Int(b)
-            switch (aNum, bNum) {
-            case let (x?, y?):
-                return x < y
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            case (nil, nil):
-                return a < b
-            }
+            // Numeric prerelease identifiers are unbounded and have no leading zeros.
+            let aNumeric = a.allSatisfy(\.isNumber)
+            let bNumeric = b.allSatisfy(\.isNumber)
+            if aNumeric != bNumeric { return aNumeric }
+            if aNumeric && a.count != b.count { return a.count < b.count }
+            return a < b
         }
         return lhs.prerelease.count < rhs.prerelease.count
     }
@@ -315,19 +308,24 @@ public actor AppUpdater {
         currentVersionProvider: @escaping @Sendable () -> String = { AppUpdater.bundleShortVersion() },
         currentExecutableProvider: @escaping @Sendable () -> URL = { AppUpdater.currentExecutableURL() },
         manifestURLProvider: @escaping @Sendable () -> (url: String, allowLocalhostHTTP: Bool) = { AppUpdater.resolveManifestURL() },
-        expectedBundleID: String = AppUpdater.expectedBundleID
+        expectedBundleID: String = AppUpdater.expectedBundleID,
+        configuration: URLSessionConfiguration = .ephemeral
     ) {
         self.currentVersionProvider = currentVersionProvider
         self.currentExecutableProvider = currentExecutableProvider
         self.manifestURLProvider = manifestURLProvider
         self.expectedBundleID = expectedBundleID
 
-        let config = URLSessionConfiguration.ephemeral
+        let config = configuration
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 300
         config.waitsForConnectivity = false
-        self.session = URLSession(configuration: config)
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        self.session = URLSession(configuration: config, delegate: UpdateRedirectPolicy(), delegateQueue: nil)
     }
+
+    deinit { session.invalidateAndCancel() }
 
     public func latestCached() -> UpdateInfo? {
         cachedInfo
@@ -369,7 +367,8 @@ public actor AppUpdater {
     // MARK: - Pure Validation Helpers (Unit-Testable)
 
     public static func isAllowedURL(_ raw: String, allowLocalhostHTTP: Bool) -> Bool {
-        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else {
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(),
+              url.user == nil, url.password == nil, url.fragment == nil else {
             return false
         }
         if scheme == "https" && !host.isEmpty {
@@ -479,12 +478,14 @@ public actor AppUpdater {
         return info
     }
 
-    /// Downloads, verifies, atomically swaps the `.app` bundle, and spawns relaunch.
+    /// Downloads, verifies, atomically swaps the `.app` bundle, and waits for a confirmed launch.
     /// Returns the installed app bundle URL so the caller can terminate the running app cleanly.
     public func downloadAndInstall(
         expectedVersion: String? = nil,
+        launch: @escaping @Sendable (URL) async throws -> Void,
         onProgress: (@Sendable (UpdateDownloadProgress) -> Void)? = nil
     ) async throws -> URL {
+        try Task.checkCancellation()
         guard !installing else {
             throw AppUpdaterError.alreadyInstalling
         }
@@ -495,6 +496,9 @@ public actor AppUpdater {
             throw AppUpdaterError.notRunningFromAppBundle
         }
 
+        guard let team = Self.readTeamIdentifier(at: currentApp) else {
+            throw AppUpdaterError.installFailed("Could not verify this installation’s Apple Developer team. Use the DMG to update manually.")
+        }
         let (manifest, candidate, expectedSHA256) = try await fetchManifest()
         let current = currentVersionProvider()
         guard try Self.isNewer(current: current, candidate: candidate) else {
@@ -508,7 +512,7 @@ public actor AppUpdater {
 
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("os-drop-update-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: workDir) }
 
         let archivePath = workDir.appendingPathComponent("update.app.tar.gz")
@@ -520,18 +524,17 @@ public actor AppUpdater {
         )
 
         let extractDir = workDir.appendingPathComponent("extracted", isDirectory: true)
-        try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
-
-        try Self.extractArchive(archivePath, to: extractDir)
-        let extractedApp = try Self.findSingleAppBundle(in: extractDir)
-        try Self.verifyExtractedApp(
-            extractedApp,
-            againstCurrentApp: currentApp,
-            expectedBundleID: expectedBundleID,
-            expectedVersion: candidate
+        let extractedApp = try Self.extractArchive(archivePath, to: extractDir)
+        let bundleID = expectedBundleID
+        let verify: @Sendable (URL) throws -> Void = { app in
+            try Self.verifyExtractedApp(
+                app, expectedTeamID: team, expectedBundleID: bundleID, expectedVersion: candidate
+            )
+        }
+        try verify(extractedApp)
+        try await Self.atomicSwapApp(
+            extractedApp: extractedApp, destination: currentApp, verifyStaged: verify, launch: launch
         )
-        try Self.atomicSwapApp(extractedApp: extractedApp, destination: currentApp)
-        try Self.spawnRelaunch(appBundle: currentApp)
         return currentApp
     }
 
@@ -557,6 +560,7 @@ public actor AppUpdater {
             throw AppUpdaterError.networkError("Could not reach GitHub Releases: \(error.localizedDescription)")
         }
 
+        defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else {
             throw AppUpdaterError.networkError("Invalid response from GitHub Releases.")
         }
@@ -615,6 +619,7 @@ public actor AppUpdater {
             throw AppUpdaterError.networkError("Could not download update archive: \(error.localizedDescription)")
         }
 
+        defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else {
             throw AppUpdaterError.networkError("Invalid download response.")
         }
@@ -641,6 +646,7 @@ public actor AppUpdater {
         for try await byte in bytes {
             buffer.append(byte)
             if buffer.count >= 65_536 {
+                try Task.checkCancellation()
                 downloaded += Int64(buffer.count)
                 if downloaded > Self.maxArchiveBytes {
                     throw AppUpdaterError.archiveTooLarge
@@ -675,135 +681,22 @@ public actor AppUpdater {
         }
         try handle.synchronize()
 
-        onProgress?(UpdateDownloadProgress(downloaded: downloaded, total: total ?? downloaded, percent: 100.0))
-
         let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         guard actual == expectedSHA256 else {
             throw AppUpdaterError.checksumMismatch
         }
+        onProgress?(UpdateDownloadProgress(downloaded: downloaded, total: total ?? downloaded, percent: 100.0))
     }
 
     // MARK: - Local Bundle Verification & Atomic Swap
 
-    /// Runs a child process while concurrently draining stdout/stderr (bounded in memory)
-    /// and enforcing a timeout so verbose or wedged subprocesses can never deadlock the updater.
-    internal static func runProcess(
-        _ executable: String,
-        arguments: [String],
-        timeoutSeconds: TimeInterval = 120,
-        maxRetainedBytes: Int = 256 * 1024
-    ) throws -> (status: Int32, stdout: String, stderr: String) {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: executable)
-        proc.arguments = arguments
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        final class LockedOutput: @unchecked Sendable {
-            private let lock = NSLock()
-            private var data = Data()
-            private let limit: Int
-
-            init(limit: Int) { self.limit = limit }
-
-            func append(_ chunk: Data) {
-                lock.lock()
-                let remaining = limit - data.count
-                if remaining > 0 {
-                    data.append(chunk.prefix(remaining))
-                }
-                lock.unlock()
-            }
-
-            func string() -> String {
-                lock.lock()
-                defer { lock.unlock() }
-                return String(data: data, encoding: .utf8) ?? ""
-            }
-        }
-
-        let outStore = LockedOutput(limit: maxRetainedBytes)
-        let errStore = LockedOutput(limit: maxRetainedBytes)
-        let exitSem = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in
-            exitSem.signal()
-        }
-
-        let drainGroup = DispatchGroup()
-        let drainQueue = DispatchQueue.global(qos: .utility)
-
-        func startDrain(_ handle: FileHandle, into store: LockedOutput) {
-            drainGroup.enter()
-            drainQueue.async {
-                defer {
-                    try? handle.close()
-                    drainGroup.leave()
-                }
-                while true {
-                    let chunk = handle.availableData
-                    if chunk.isEmpty { break }
-                    store.append(chunk)
-                }
-            }
-        }
-
-        try proc.run()
-        // Close parent's write ends so EOF arrives reliably when child exits.
-        try? outPipe.fileHandleForWriting.close()
-        try? errPipe.fileHandleForWriting.close()
-
-        startDrain(outPipe.fileHandleForReading, into: outStore)
-        startDrain(errPipe.fileHandleForReading, into: errStore)
-
-        let waitResult = exitSem.wait(timeout: .now() + timeoutSeconds)
-        if waitResult == .timedOut {
-            proc.terminate()
-            if exitSem.wait(timeout: .now() + 2.0) == .timedOut {
-                kill(proc.processIdentifier, SIGKILL)
-                _ = exitSem.wait(timeout: .now() + 2.0)
-            }
-            _ = drainGroup.wait(timeout: .now() + 2.0)
-            throw AppUpdaterError.processTimedOut(URL(fileURLWithPath: executable).lastPathComponent)
-        }
-
-        drainGroup.wait()
-        return (proc.terminationStatus, outStore.string(), errStore.string())
-    }
-
-    private static func extractArchive(_ archive: URL, to destination: URL) throws {
-        let res = try runProcess("/usr/bin/tar", arguments: ["-xzf", archive.path, "-C", destination.path])
-        guard res.status == 0 else {
-            throw AppUpdaterError.extractionFailed(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-    }
-
-    private static func findSingleAppBundle(in directory: URL) throws -> URL {
-        let entries = try FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        )
-        let apps = entries.filter { url in
-            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            return isDir && url.pathExtension == "app"
-        }
-        switch apps.count {
-        case 1: return apps[0]
-        case 0: throw AppUpdaterError.missingAppBundle
-        default: throw AppUpdaterError.multipleAppBundles
-        }
-    }
-
     internal static func verifyExtractedApp(
         _ extractedApp: URL,
-        againstCurrentApp currentApp: URL,
+        expectedTeamID: String,
         expectedBundleID: String,
         expectedVersion: SemVer
     ) throws {
-        let verify = try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", extractedApp.path])
+        let verify = try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", "-R=anchor apple generic", extractedApp.path])
         guard verify.status == 0 else {
             throw AppUpdaterError.signatureInvalid(verify.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
         }
@@ -823,147 +716,37 @@ public actor AppUpdater {
             let actual = (dict["CFBundleShortVersionString"] as? String) ?? "<missing>"
             throw AppUpdaterError.versionMismatch(expected: expectedVersion.description, actual: actual)
         }
-        guard bundledVer == expectedVersion else {
+        guard bundledVer.description == expectedVersion.description else {
             throw AppUpdaterError.versionMismatch(expected: expectedVersion.description, actual: bundledVer.description)
         }
 
-        // If the running copy has a Developer ID TeamIdentifier, require the update
-        // to be signed by the exact same Apple Developer team.
-        if let currentTeam = readTeamIdentifier(at: currentApp) {
-            let newTeam = readTeamIdentifier(at: extractedApp)
-            guard newTeam == currentTeam else {
-                throw AppUpdaterError.teamIdentifierMismatch
-            }
+        guard !expectedTeamID.isEmpty, readTeamIdentifier(at: extractedApp) == expectedTeamID else {
+            throw AppUpdaterError.teamIdentifierMismatch
         }
     }
 
     private static func readTeamIdentifier(at appURL: URL) -> String? {
-        guard let res = try? runProcess("/usr/bin/codesign", arguments: ["-dvv", appURL.path]) else {
+        guard let res = try? runProcess("/usr/bin/codesign", arguments: ["-dvv", appURL.path]),
+              res.status == 0, !res.truncated else {
             return nil
         }
         return parseTeamIdentifier(from: res.stderr)
     }
 
-    private static func acquireInstallLock(at lockURL: URL) throws -> () -> Void {
-        let fm = FileManager.default
-        let myPID = ProcessInfo.processInfo.processIdentifier
+}
 
-        for attempt in 0..<2 {
-            let fd = open(lockURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
-            if fd >= 0 {
-                let payload = "\(myPID)\n"
-                _ = payload.withCString { ptr in
-                    write(fd, ptr, strlen(ptr))
-                }
-                close(fd)
-                return {
-                    try? fm.removeItem(at: lockURL)
-                }
-            }
-
-            if errno == EEXIST && attempt == 0 {
-                if let raw = try? String(contentsOf: lockURL, encoding: .utf8),
-                   let holderPID = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-                   holderPID > 0 {
-                    if kill(holderPID, 0) != 0 && errno == ESRCH {
-                        // Lock belongs to a dead process; reclaim it.
-                        try? fm.removeItem(at: lockURL)
-                        continue
-                    }
-                }
-            }
-
-            throw AppUpdaterError.installFailed(
-                "Another OS Drop installation is already in progress (\(lockURL.lastPathComponent))."
-            )
+/// GitHub Releases redirects through its asset service. Apply the same URL rules at each hop.
+private final class UpdateRedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let local = task.originalRequest?.url?.scheme == "http" && response.url?.scheme == "http"
+        guard let url = request.url, AppUpdater.isAllowedURL(url.absoluteString, allowLocalhostHTTP: local) else {
+            completionHandler(nil)
+            return
         }
-
-        throw AppUpdaterError.installFailed("Could not acquire installation lock at \(lockURL.path).")
-    }
-
-    internal static func atomicSwapApp(
-        extractedApp: URL,
-        destination: URL,
-        verifySignature: Bool = true
-    ) throws {
-        let fm = FileManager.default
-        let parent = destination.deletingLastPathComponent()
-        let name = destination.lastPathComponent
-        let lockURL = parent.appendingPathComponent(".\(name).install.lock")
-        let staged = parent.appendingPathComponent(".\(name).updating-\(UUID().uuidString)")
-
-        let releaseLock = try acquireInstallLock(at: lockURL)
-        defer {
-            releaseLock()
-            if fm.fileExists(atPath: staged.path) {
-                try? fm.removeItem(at: staged)
-            }
-        }
-
-        let copy = try runProcess("/usr/bin/ditto", arguments: [extractedApp.path, staged.path])
-        guard copy.status == 0 else {
-            throw AppUpdaterError.installFailed(
-                "Could not write to \(parent.path) — download the DMG to update manually."
-            )
-        }
-
-        if verifySignature {
-            let verifyStaged = try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", staged.path])
-            guard verifyStaged.status == 0 else {
-                throw AppUpdaterError.signatureInvalid("Staged update failed code signature verification.")
-            }
-        }
-
-        if fm.fileExists(atPath: destination.path) {
-            do {
-                _ = try fm.replaceItemAt(
-                    destination,
-                    withItemAt: staged,
-                    backupItemName: nil,
-                    options: [.usingNewMetadataOnly]
-                )
-            } catch {
-                throw AppUpdaterError.installFailed(
-                    "Could not replace \(destination.path): \(error.localizedDescription)"
-                )
-            }
-        } else {
-            do {
-                try fm.moveItem(at: staged, to: destination)
-            } catch {
-                throw AppUpdaterError.installFailed(
-                    "Could not install \(destination.path): \(error.localizedDescription)"
-                )
-            }
-        }
-
-        _ = try? runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", destination.path])
-    }
-
-    private static func spawnRelaunch(appBundle: URL) throws {
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let script = """
-        OLD_PID="$1"
-        APP_PATH="$2"
-        i=0
-        while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 100 ]; do
-          sleep 0.1
-          i=$((i + 1))
-        done
-        /usr/bin/open -n "$APP_PATH"
-        """
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = ["-c", script, "_", String(pid), appBundle.path]
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-        } catch {
-            throw AppUpdaterError.relaunchFailed(
-                "Update installed, but could not relaunch automatically: \(error.localizedDescription)"
-            )
-        }
+        completionHandler(request)
     }
 }

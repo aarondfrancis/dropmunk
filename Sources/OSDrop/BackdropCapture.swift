@@ -81,10 +81,15 @@ final class TextureInFlightTracker: @unchecked Sendable {
     }
 }
 
+protocol ScreenshotCapturing: Actor {
+    func invalidate()
+    func capture(displayID: CGDirectDisplayID?, captureRect: CGRect, backingScale: CGFloat, wallpaperOnly: Bool) async -> CGImage?
+}
+
 /// Actor isolating ScreenCaptureKit's non-Sendable `SCContentFilter` and caching it briefly
 /// for Screen-blend (`wallpaperOnly == false`) so live window-drag frames skip `SCShareableContent` IPC.
 /// Wallpaper-only captures never cache filters (so newly opened windows are always excluded).
-private actor ScreenshotFilterSession {
+private actor ScreenshotFilterSession: ScreenshotCapturing {
     private struct CachedFilter {
         let displayID: CGDirectDisplayID
         let filter: SCContentFilter
@@ -142,14 +147,16 @@ private actor ScreenshotFilterSession {
             if let img = try? await SCScreenshotManager.captureImage(contentFilter: entry.filter, configuration: cfg) {
                 return img
             }
-            cached = nil
+            if cached?.filter === entry.filter { cached = nil }
         }
 
+        guard !Task.isCancelled else { return nil }
         let buildEpoch = invalidationEpoch
         guard let freshFilter = await buildFilter(displayID: displayID, wallpaperOnly: false) else {
             return nil
         }
         // Guard against actor reentrancy: only cache if invalidate() did not run while awaiting shareable content.
+        guard !Task.isCancelled else { return nil }
         if invalidationEpoch == buildEpoch {
             cached = CachedFilter(
                 displayID: displayID,
@@ -161,7 +168,7 @@ private actor ScreenshotFilterSession {
         do {
             return try await SCScreenshotManager.captureImage(contentFilter: freshFilter, configuration: cfg)
         } catch {
-            if invalidationEpoch == buildEpoch {
+            if invalidationEpoch == buildEpoch, cached?.filter === freshFilter {
                 cached = nil
             }
             NSLog("OSDrop: Snapshot capture failed: \(error.localizedDescription)")
@@ -203,10 +210,12 @@ private actor ScreenshotFilterSession {
 @MainActor
 final class BackdropCaptureService: ObservableObject {
     @Published private(set) var status: BackdropSourceStatus = .directWallpaperFallback
-    @Published private(set) var hasPermission: Bool = CGPreflightScreenCaptureAccess()
+    @Published private(set) var hasPermission: Bool
 
     private let device: MTLDevice?
-    private let screenshotSession = ScreenshotFilterSession()
+    private let screenshotSession: any ScreenshotCapturing
+    private let checkPermission: () -> Bool
+    private let wallpaperURL: (NSScreen) -> URL?
 
     private var discreteTask: Task<Void, Never>?
     private var liveTask: Task<Void, Never>?
@@ -220,7 +229,6 @@ final class BackdropCaptureService: ObservableObject {
         let displayID: CGDirectDisplayID?
         let backingScale: CGFloat
         let windowFrame: CGRect
-        let mode: BackdropMode
         let generation: UInt64
     }
     private var isLiveCaptureInFlight = false
@@ -236,6 +244,7 @@ final class BackdropCaptureService: ObservableObject {
         let displayID: CGDirectDisplayID?
         let screenWidth: Int
         let screenHeight: Int
+        let backingScale: CGFloat
         let modificationDate: Date?
     }
     private var cachedDirectKey: DirectWallpaperCacheKey?
@@ -246,13 +255,26 @@ final class BackdropCaptureService: ObservableObject {
     /// Hook wired to `MercuryWellView.isTextureInUse(_:)` to prevent overwriting GPU-active or crossfade textures.
     var isTextureBusy: ((MTLTexture) -> Bool)?
 
-    init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
+    init(
+        device: MTLDevice? = MTLCreateSystemDefaultDevice(),
+        screenshotSession: any ScreenshotCapturing = ScreenshotFilterSession(),
+        checkPermission: @escaping () -> Bool = CGPreflightScreenCaptureAccess,
+        wallpaperURL: @escaping (NSScreen) -> URL? = { NSWorkspace.shared.desktopImageURL(for: $0) }
+    ) {
         self.device = device
-        self.hasPermission = CGPreflightScreenCaptureAccess()
+        self.screenshotSession = screenshotSession
+        self.checkPermission = checkPermission
+        self.wallpaperURL = wallpaperURL
+        self.hasPermission = checkPermission()
     }
 
     func refreshPermissionState() {
-        hasPermission = CGPreflightScreenCaptureAccess()
+        let allowed = checkPermission()
+        if hasPermission != allowed { hasPermission = allowed }
+    }
+
+    private func setStatus(_ value: BackdropSourceStatus) {
+        if status != value { status = value }
     }
 
     func invalidateDirectWallpaperCache() {
@@ -295,7 +317,6 @@ final class BackdropCaptureService: ObservableObject {
             displayID: screen.displayID,
             backingScale: min(screen.backingScaleFactor, 2.0),
             windowFrame: windowFrame,
-            mode: mode,
             generation: captureGeneration
         )
 
@@ -357,13 +378,13 @@ final class BackdropCaptureService: ObservableObject {
             if !hasPermission {
                 pendingLiveRequest = nil
                 consecutiveLiveFailures = 0
-                status = .permissionNeeded
+                setStatus(.permissionNeeded)
                 onBackdropUpdated?(nil)
             } else {
                 consecutiveLiveFailures += 1
                 if consecutiveLiveFailures >= 3 {
                     pendingLiveRequest = nil
-                    status = .unavailable
+                    setStatus(.unavailable)
                     onBackdropUpdated?(nil)
                 }
             }
@@ -383,8 +404,8 @@ final class BackdropCaptureService: ObservableObject {
         }.value
 
         guard !Task.isCancelled, loopID == activeLiveLoopID, req.generation == captureGeneration else { return }
-        if let bitmap, let tex = uploadReusableTexture(bitmap: bitmap) {
-            status = .snapshotBehindWindow
+        if let bitmap, let tex = uploadReusableTexture(bitmap: bitmap, live: true) {
+            setStatus(.snapshotBehindWindow)
             onBackdropUpdated?(BackdropFrame(
                 texture: tex,
                 captureRect: captureRect,
@@ -393,6 +414,18 @@ final class BackdropCaptureService: ObservableObject {
                 crossfade: false
             ))
         }
+    }
+
+    func cancelPendingCaptures() {
+        discreteTask?.cancel()
+        discreteTask = nil
+        liveTask?.cancel()
+        liveTask = nil
+        activeLiveLoopID &+= 1
+        captureGeneration &+= 1
+        isLiveCaptureInFlight = false
+        pendingLiveRequest = nil
+        consecutiveLiveFailures = 0
     }
 
     /// Coalesced one-shot backdrop refresh for discrete transitions (Space/app switch, corner jump, drag start/end).
@@ -407,15 +440,7 @@ final class BackdropCaptureService: ObservableObject {
         probePermission: Bool = false,
         crossfade: Bool = true
     ) {
-        discreteTask?.cancel()
-        liveTask?.cancel()
-        liveTask = nil
-        activeLiveLoopID &+= 1
-        isLiveCaptureInFlight = false
-        pendingLiveRequest = nil
-        consecutiveLiveFailures = 0
-
-        captureGeneration &+= 1
+        cancelPendingCaptures()
         let gen = captureGeneration
         discreteTask = Task { [weak self] in
             if debounceMs > 0 {
@@ -456,7 +481,6 @@ final class BackdropCaptureService: ObservableObject {
                 for: screen,
                 windowFrame: windowFrame,
                 displayID: displayID,
-                newStatus: .directWallpaperFallback,
                 crossfade: crossfade,
                 generation: generation
             )
@@ -466,7 +490,7 @@ final class BackdropCaptureService: ObservableObject {
         // If preflight reports denied and we aren't explicitly probing, stay in clean transparent glass mode
         // rather than pasting an opaque wallpaper cutout over windows.
         if !hasPermission && !probePermission {
-            status = .permissionNeeded
+            setStatus(.permissionNeeded)
             onBackdropUpdated?(nil)
             return
         }
@@ -490,7 +514,7 @@ final class BackdropCaptureService: ObservableObject {
             wallpaperOnly: mode == .snapshotWallpaper
         ) {
             guard !Task.isCancelled, generation == captureGeneration else { return }
-            hasPermission = true
+            if !hasPermission { hasPermission = true }
             let normInCapture = DropCorner.normalizedRect(
                 windowFrame: windowFrame,
                 screenFrame: screenFrame,
@@ -503,7 +527,7 @@ final class BackdropCaptureService: ObservableObject {
 
             guard !Task.isCancelled, generation == captureGeneration else { return }
             if let bitmap, let tex = uploadReusableTexture(bitmap: bitmap) {
-                status = mode == .snapshotWallpaper ? .snapshotWallpaperOnly : .snapshotBehindWindow
+                setStatus(mode == .snapshotWallpaper ? .snapshotWallpaperOnly : .snapshotBehindWindow)
                 onBackdropUpdated?(BackdropFrame(
                     texture: tex,
                     captureRect: captureRect,
@@ -518,7 +542,7 @@ final class BackdropCaptureService: ObservableObject {
         guard !Task.isCancelled, generation == captureGeneration else { return }
         // Graceful fallback to transparent glass if snapshot failed or permission was denied
         refreshPermissionState()
-        status = hasPermission ? .unavailable : .permissionNeeded
+        setStatus(hasPermission ? .unavailable : .permissionNeeded)
         onBackdropUpdated?(nil)
     }
 
@@ -526,13 +550,12 @@ final class BackdropCaptureService: ObservableObject {
         for screen: NSScreen,
         windowFrame: CGRect,
         displayID: CGDirectDisplayID?,
-        newStatus: BackdropSourceStatus,
         crossfade: Bool,
         generation: UInt64
     ) async {
         guard !Task.isCancelled, generation == captureGeneration else { return }
-        guard let url = NSWorkspace.shared.desktopImageURL(for: screen) else {
-            status = newStatus == .permissionNeeded ? .permissionNeeded : .unavailable
+        guard let url = wallpaperURL(screen) else {
+            setStatus(.unavailable)
             onBackdropUpdated?(nil)
             return
         }
@@ -547,6 +570,7 @@ final class BackdropCaptureService: ObservableObject {
             displayID: displayID,
             screenWidth: Int(round(screenFrame.width)),
             screenHeight: Int(round(screenFrame.height)),
+            backingScale: scale,
             modificationDate: modDate
         )
 
@@ -558,7 +582,7 @@ final class BackdropCaptureService: ObservableObject {
                 bytesPerRow: cachedBitmap.bytesPerRow,
                 normRect: norm
             )
-            status = newStatus
+            setStatus(.directWallpaperFallback)
             onBackdropUpdated?(BackdropFrame(
                 texture: cachedTex,
                 captureRect: fullDisplayRect,
@@ -575,14 +599,14 @@ final class BackdropCaptureService: ObservableObject {
 
         guard !Task.isCancelled, generation == captureGeneration else { return }
         guard let decoded, let tex = makeDedicatedTexture(bitmap: decoded) else {
-            status = newStatus == .permissionNeeded ? .permissionNeeded : .unavailable
+            setStatus(.unavailable)
             onBackdropUpdated?(nil)
             return
         }
         cachedDirectKey = key
         cachedDirectBitmap = decoded
         cachedDirectTexture = tex
-        status = newStatus
+        setStatus(.directWallpaperFallback)
         onBackdropUpdated?(BackdropFrame(
             texture: tex,
             captureRect: fullDisplayRect,
@@ -594,7 +618,7 @@ final class BackdropCaptureService: ObservableObject {
 
     /// Reuses an idle `MTLTexture` from the pool ONLY when it is neither currently bound on screen
     /// (current or crossfade previous) nor in-flight on any uncompleted GPU command buffer.
-    private func uploadReusableTexture(bitmap: RenderedBitmap) -> MTLTexture? {
+    private func uploadReusableTexture(bitmap: RenderedBitmap, live: Bool = false) -> MTLTexture? {
         guard device != nil else { return nil }
         let w = bitmap.width
         let h = bitmap.height
@@ -612,6 +636,9 @@ final class BackdropCaptureService: ObservableObject {
             return reusable
         }
 
+        // Skip an intermediate live frame under GPU pressure. A final still
+        // must be displayed even if the previous buffers have not retired yet.
+        if live && texturePool.count >= maxPooledTextures { return nil }
         guard let created = makeDedicatedTexture(bitmap: bitmap) else { return nil }
         if texturePool.count < maxPooledTextures {
             texturePool.append(created)
@@ -718,8 +745,9 @@ final class BackdropCaptureService: ObservableObject {
             return nil
         }
 
-        let targetW = min(Int(round(screenSize.width * scale)), 1920)
-        let targetH = max(64, Int(round(Double(targetW) * Double(screenSize.height / max(1, screenSize.width)))))
+        let pixelScale = min(scale, 1920 / max(1, screenSize.width, screenSize.height))
+        let targetW = max(64, Int(round(screenSize.width * pixelScale)))
+        let targetH = max(64, Int(round(screenSize.height * pixelScale)))
         let bytesPerRow = targetW * 4
         var rawData = Data(count: bytesPerRow * targetH)
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }

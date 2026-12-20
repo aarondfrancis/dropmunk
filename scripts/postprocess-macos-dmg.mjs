@@ -1,8 +1,10 @@
 #!/usr/bin/env node
-import { copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
-import os from "node:os";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+
+const script = fileURLToPath(import.meta.url);
 
 function run(command, args, options = {}) {
   return execFileSync(command, args, {
@@ -34,18 +36,14 @@ function collectDmgPaths(inputPath, output) {
     return;
   }
 
-  const discoveredPaths = run("find", [inputPath, "-type", "f", "-name", "*.dmg"]);
-  for (const discoveredPath of discoveredPaths.split(/\r?\n/)) {
-    if (discoveredPath) {
-      output.add(path.resolve(discoveredPath));
-    }
+  for (const name of readdirSync(inputPath)) {
+    collectDmgPaths(path.join(inputPath, name), output);
   }
 }
 
 function readDmgFormat(dmgPath) {
-  const imageInfo = run("hdiutil", ["imageinfo", dmgPath]);
-  const formatMatch = imageInfo.match(/^Format:\s+(\S+)$/m);
-  return formatMatch?.[1] ?? "UDZO";
+  const info = run("hdiutil", ["imageinfo", "-plist", dmgPath]);
+  return run("plutil", ["-extract", "Format", "raw", "-o", "-", "-"], { input: info }).trim();
 }
 
 function markInvisible(targetPath) {
@@ -53,6 +51,7 @@ function markInvisible(targetPath) {
     return;
   }
 
+  if (lstatSync(targetPath).isSymbolicLink()) throw new Error("Expected a regular DMG support file");
   runLogged("xcrun", ["SetFile", "-a", "V", targetPath]);
 
   try {
@@ -78,59 +77,24 @@ function markInvisibleRecursive(targetPath) {
 }
 
 function postprocessDmg(dmgPath) {
-  const absoluteDmgPath = path.resolve(dmgPath);
-  const tempDir = mkdtempSync(path.join(os.tmpdir(), "os-drop-dmg-postprocess-"));
-  const readWriteDmgPath = path.join(tempDir, "working.dmg");
-  const fixedDmgPath = path.join(tempDir, "fixed.dmg");
-  const mountPoint = path.join(tempDir, "mount");
-  const originalFormat = readDmgFormat(absoluteDmgPath);
-  let mounted = false;
-
+  const originalFormat = readDmgFormat(dmgPath);
+  const tempDir = mkdtempSync(path.join(path.dirname(dmgPath), ".os-drop-dmg-"));
+  const working = path.join(tempDir, "working.dmg");
+  const fixed = path.join(tempDir, "fixed.dmg");
+  let detached = true;
   try {
-    console.log(`Post-processing DMG metadata: ${absoluteDmgPath}`);
-    runLogged("hdiutil", ["convert", absoluteDmgPath, "-format", "UDRW", "-ov", "-o", readWriteDmgPath]);
-
-    runLogged("mkdir", ["-p", mountPoint]);
-    runLogged("hdiutil", [
-      "attach",
-      readWriteDmgPath,
-      "-readwrite",
-      "-noverify",
-      "-noautoopen",
-      "-nobrowse",
-      "-mountpoint",
-      mountPoint,
+    console.log(`Post-processing DMG metadata: ${dmgPath}`);
+    runLogged("hdiutil", ["convert", dmgPath, "-format", "UDRW", "-ov", "-o", working]);
+    detached = false;
+    runLogged("bash", [
+      path.join(path.dirname(script), "dmg-mount.sh"), working, "write", process.execPath, script, "--mounted",
     ]);
-    mounted = true;
-
-    markInvisibleRecursive(path.join(mountPoint, ".background"));
-    markInvisible(path.join(mountPoint, ".VolumeIcon.icns"));
-    markInvisible(path.join(mountPoint, ".DS_Store"));
-
-    runLogged("hdiutil", ["detach", mountPoint, "-quiet"]);
-    mounted = false;
-
-    runLogged("hdiutil", [
-      "convert",
-      readWriteDmgPath,
-      "-format",
-      originalFormat,
-      "-ov",
-      "-o",
-      fixedDmgPath,
-    ]);
-
-    copyFileSync(fixedDmgPath, absoluteDmgPath);
+    detached = true;
+    runLogged("hdiutil", ["convert", working, "-format", originalFormat, "-ov", "-o", fixed]);
+    renameSync(fixed, dmgPath);
   } finally {
-    if (mounted) {
-      try {
-        runLogged("hdiutil", ["detach", mountPoint, "-quiet"]);
-      } catch {
-        // Best-effort cleanup for a partially processed image.
-      }
-    }
-
-    rmSync(tempDir, { recursive: true, force: true });
+    if (detached) rmSync(tempDir, { recursive: true, force: true });
+    else console.error(`Mount step failed. Preserving the working image at ${working}`);
   }
 }
 
@@ -140,7 +104,18 @@ if (process.platform !== "darwin") {
 }
 
 const requestedPaths = process.argv.slice(2);
-const searchRoots = requestedPaths.length > 0 ? requestedPaths : [path.join(process.cwd(), "build")];
+if (requestedPaths[0] === "--mounted") {
+  const mountPoint = requestedPaths[1];
+  if (!mountPoint || !existsSync(path.join(mountPoint, "OS Drop.app"))) {
+    throw new Error("Expected a mounted OS Drop disk image");
+  }
+  markInvisibleRecursive(path.join(mountPoint, ".background"));
+  markInvisible(path.join(mountPoint, ".VolumeIcon.icns"));
+  markInvisible(path.join(mountPoint, ".DS_Store"));
+  process.exit(0);
+}
+const buildDir = path.resolve(path.dirname(script), "..", process.env.BUILD_DIR || "build");
+const searchRoots = requestedPaths.length > 0 ? requestedPaths : [buildDir];
 const dmgPaths = new Set();
 
 for (const searchRoot of searchRoots) {

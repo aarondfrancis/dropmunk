@@ -6,7 +6,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_BUNDLE="$ROOT/build/OS Drop.app"
+# shellcheck source=scripts/dmg-mount.sh
+source "$ROOT/scripts/dmg-mount.sh"
+BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
+if [[ "$BUILD_DIR" != /* ]]; then BUILD_DIR="$ROOT/$BUILD_DIR"; fi
+APP_BUNDLE="$BUILD_DIR/OS Drop.app"
 OUTPUT_DMG=""
 SIGN_IDENTITY="${SIGN_IDENTITY:-${APPLE_SIGNING_IDENTITY:-}}"
 
@@ -45,30 +49,21 @@ else
 fi
 
 if [[ -z "$OUTPUT_DMG" ]]; then
-  OUTPUT_DMG="$ROOT/build/OSDrop_${APP_VERSION}_${ARCH_SUFFIX}.dmg"
+  OUTPUT_DMG="$BUILD_DIR/OSDrop_${APP_VERSION}_${ARCH_SUFFIX}.dmg"
 fi
 
 WORK_DIR="$(mktemp -d)"
-MOUNT_POINT=""
-MOUNT_DEV=""
 STAGING_DIR="$WORK_DIR/staging"
 RW_DMG="$WORK_DIR/working.dmg"
 REQUIRE_STYLED_DMG="${REQUIRE_STYLED_DMG:-0}"
 
 cleanup() {
-  local detached=1
-  if [[ -n "$MOUNT_DEV" || -n "$MOUNT_POINT" ]]; then
-    local target="${MOUNT_DEV:-$MOUNT_POINT}"
-    if ! hdiutil detach "$target" -quiet 2>/dev/null; then
-      sleep 1
-      if ! hdiutil detach "$target" -force -quiet 2>/dev/null; then
-        echo "warning: could not detach disk image target '$target'" >&2
-        detached=0
-      fi
-    fi
-  fi
-  if [[ "$detached" == "1" ]]; then
+  local status=$?
+  if [[ "$status" != 72 ]] && detach_dmg; then
     rm -rf "$WORK_DIR"
+  else
+    echo "Disk image preserved in $WORK_DIR" >&2
+    exit 72
   fi
 }
 trap cleanup EXIT
@@ -99,39 +94,40 @@ hdiutil create \
   "$RW_DMG" >/dev/null
 
 echo "▸ Mounting disk image to apply Finder layout..."
-# Do NOT pass -nobrowse here so Finder can open the volume and write .DS_Store layout.
-ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG")"
-MOUNT_DEV="$(echo "$ATTACH_OUT" | awk '$1 ~ /^\/dev\/disk/ {print $1; exit}')"
-MOUNT_POINT="$(echo "$ATTACH_OUT" | awk -F'\t' '/\/Volumes\// {print $NF; exit}')"
-if [[ -z "$MOUNT_POINT" || ! -d "$MOUNT_POINT" ]]; then
-  echo "error: failed to determine mounted volume path for $RW_DMG (dev=${MOUNT_DEV:-unknown})" >&2
-  exit 1
-fi
-VOL_NAME="$(basename "$MOUNT_POINT")"
+attach_dmg "$RW_DMG" layout
+MOUNT_POINT="$DMG_MOUNT_POINT"
 
-# Give Finder a moment to register the mounted volume, then apply layout.
+# Identify the precise mounted disk even if another OS Drop volume is open.
 sleep 1
-if osascript - "$VOL_NAME" <<'APPLESCRIPT'
+if osascript - "$MOUNT_POINT" <<'APPLESCRIPT'
 on run argv
-    set volName to item 1 of argv
+    set mountedFolder to POSIX file (item 1 of argv) as alias
+    set artwork to POSIX file ((item 1 of argv) & "/.background/dmg-background.tiff") as alias
+    set expectedPath to (item 1 of argv) & "/"
     tell application "Finder"
-        tell disk volName
-            open
-            set current view of container window to icon view
-            set toolbar visible of container window to false
-            set statusbar visible of container window to false
-            set the bounds of container window to {160, 120, 820, 548}
-            set viewOptions to the icon view options of container window
+        set layoutWindow to make new Finder window to mountedFolder
+        try
+            set actualPath to POSIX path of (target of layoutWindow as alias)
+            if actualPath is not expectedPath then error "Unexpected mounted volume " & actualPath & " (expected " & expectedPath & ")"
+            set current view of layoutWindow to icon view
+            set toolbar visible of layoutWindow to false
+            set statusbar visible of layoutWindow to false
+            set the bounds of layoutWindow to {160, 120, 820, 548}
+            set viewOptions to the icon view options of layoutWindow
             set arrangement of viewOptions to not arranged
             set icon size of viewOptions to 128
             set text size of viewOptions to 13
-            set background picture of viewOptions to file ".background:dmg-background.tiff"
-            set position of item "OS Drop.app" of container window to {180, 182}
-            set position of item "Applications" of container window to {480, 182}
-            update without registering applications
+            set background picture of viewOptions to artwork
+            set position of item "OS Drop.app" of layoutWindow to {180, 182}
+            set position of item "Applications" of layoutWindow to {480, 182}
             delay 1
-            close
-        end tell
+            update mountedFolder without registering applications
+            delay 1
+        on error reason number code
+            close layoutWindow
+            error reason number code
+        end try
+        close layoutWindow
     end tell
 end run
 APPLESCRIPT
@@ -146,11 +142,8 @@ else
   touch "$MOUNT_POINT/.DS_Store"
 fi
 
-if [[ "$REQUIRE_STYLED_DMG" == "1" && ! -s "$MOUNT_POINT/.DS_Store" ]]; then
-  echo "error: expected non-empty .DS_Store layout file while REQUIRE_STYLED_DMG=1" >&2
-  exit 1
-fi
-
+# Finder can defer its .DS_Store records until the volume is detached.
+# Check the saved layout on the final compressed image below.
 # Install custom volume icon AFTER Finder finishes updating the window so Finder
 # doesn't strip .VolumeIcon.icns during `update without registering applications`.
 if [[ -f "$ICON_SRC" ]]; then
@@ -158,22 +151,18 @@ if [[ -f "$ICON_SRC" ]]; then
   xcrun SetFile -a C "$MOUNT_POINT"
 fi
 
+echo "▸ Marking DMG support files hidden..."
+node "$ROOT/scripts/postprocess-macos-dmg.mjs" --mounted "$MOUNT_POINT"
 sync
 sleep 1
-
-hdiutil detach "${MOUNT_DEV:-$MOUNT_POINT}" -quiet
-MOUNT_DEV=""
-MOUNT_POINT=""
+detach_dmg
 
 echo "▸ Converting to compressed UDZO DMG..."
-rm -f "$OUTPUT_DMG"
-hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$OUTPUT_DMG" >/dev/null
+CANDIDATE="$WORK_DIR/OS Drop.dmg"
+hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$CANDIDATE" >/dev/null
 
-echo "▸ Post-processing hidden DMG metadata..."
-node "$ROOT/scripts/postprocess-macos-dmg.mjs" "$OUTPUT_DMG"
-
-echo "▸ Verifying hidden DMG support files..."
-bash "$ROOT/scripts/verify-macos-dmg-hidden-files.sh" "$OUTPUT_DMG"
+echo "▸ Verifying Finder metadata and artwork..."
+REQUIRE_STYLED_DMG="$REQUIRE_STYLED_DMG" bash "$ROOT/scripts/verify-macos-dmg-hidden-files.sh" "$CANDIDATE"
 
 if [[ -z "$SIGN_IDENTITY" ]]; then
   DETECTED_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' | head -n 1 || true)"
@@ -182,8 +171,9 @@ fi
 
 if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
   echo "▸ Signing DMG ($SIGN_IDENTITY)..."
-  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$OUTPUT_DMG" >/dev/null
-  codesign --verify --verbose=2 "$OUTPUT_DMG"
+  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$CANDIDATE" >/dev/null
+  codesign --verify --verbose=2 "$CANDIDATE"
 fi
 
+mv -f "$CANDIDATE" "$OUTPUT_DMG"
 echo "✓ Packaged: $OUTPUT_DMG"

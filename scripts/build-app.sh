@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
+if [[ "$BUILD_DIR" != /* ]]; then BUILD_DIR="$ROOT/$BUILD_DIR"; fi
 APP_BUNDLE="$BUILD_DIR/OS Drop.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
@@ -20,10 +21,11 @@ for arg in "$@"; do
   esac
 done
 
-APP_VERSION="${APP_VERSION:-$(tr -d '[:space:]' < "$ROOT/VERSION")}"
-APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-$APP_VERSION}"
-if [[ ! "$APP_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)([+-].+)?$ ]]; then
-  echo "error: invalid APP_VERSION '$APP_VERSION'" >&2
+APP_VERSION="${APP_VERSION:-$(<"$ROOT/VERSION")}"
+node "$ROOT/scripts/release-version.mjs" version "$APP_VERSION"
+APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-${APP_VERSION%%[-+]*}}"
+if [[ ! "$APP_BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+  echo "error: expected a numeric build number" >&2
   exit 1
 fi
 
@@ -50,12 +52,6 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 cp "$BIN_PATH" "$MACOS_DIR/OSDrop"
 chmod +x "$MACOS_DIR/OSDrop"
-
-# Copy SwiftPM resource bundle if generated
-SPM_BUNDLE="$BIN_DIR/OSDrop_OSDrop.bundle"
-if [[ -d "$SPM_BUNDLE" ]]; then
-  cp -R "$SPM_BUNDLE" "$RES_DIR/"
-fi
 
 # Precompile MercuryWell.metal into default.metallib targeting LSMinimumSystemVersion (macOS 14.0)
 METAL_SRC="$ROOT/Sources/OSDrop/Resources/MercuryWell.metal"

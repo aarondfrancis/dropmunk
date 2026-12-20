@@ -1,52 +1,98 @@
 #!/bin/sh
-# Exercises scripts/install-app.sh against temporary bundles and mocked codesign/mv.
+# Use disposable bundles, real filesystem exchanges and mocked app interaction.
 set -eu
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 app="OS Drop.app"
 unset INSTALL_BUNDLE UNIVERSAL LAUNCH
-export INSTALL_DIR="$root/apps" SKIP_BUILD=1
-built="$root/build/$app"
+export INSTALL_DIR="$root/apps with spaces" SKIP_BUILD=1 BUILD_DIR="$root/build products"
+built="$BUILD_DIR/$app"
 mkdir -p "$root/scripts" "$root/bin" "$INSTALL_DIR/.$app.previous" "$built/Contents"
 cp "$(dirname "$0")/install-app.sh" "$root/scripts/"
-touch "$INSTALL_DIR/.$app.previous/original" "$built/replacement"
-/usr/libexec/PlistBuddy -c 'Add :CFBundleShortVersionString string 0.1.0' "$built/Contents/Info.plist" >/dev/null
+mkdir -p "$root/build/$app/Contents"
+touch "$INSTALL_DIR/.$app.previous/original" "$built/replacement" "$root/build/$app/stale"
+plist="$built/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleShortVersionString string 0.1.0' "$plist" >/dev/null
+/usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string com.aarondfrancis.osdrop' "$plist"
+cp "$plist" "$root/build/$app/Contents/"
 export PATH="$root/bin:$PATH"
-printf '#!/bin/sh\nexit 1\n' > "$root/bin/osascript"
-printf '#!/bin/sh\nexit "${SIGN_STATUS:-0}"\n' > "$root/bin/codesign"
-cat > "$root/bin/mv" <<'MOCK'
+cat > "$root/bin/osascript" <<'MOCK'
 #!/bin/sh
-case "$1" in
-  *.installing) [ "${FAIL_PUBLISH:-0}" = 0 ] || exit 1 ;;
+[ -f "$INSTALL_DIR/running" ] && echo true
+MOCK
+cat > "$root/bin/open" <<'MOCK'
+#!/bin/sh
+[ "$1" = "$INSTALL_DIR/OS Drop.app" ] || exit 1
+touch "$INSTALL_DIR/attempted"
+[ "${ALLOW_LAUNCH:-0}" = 1 ] || exit 1
+touch "$INSTALL_DIR/running"
+MOCK
+cat > "$root/bin/codesign" <<'MOCK'
+#!/bin/sh
+exit "${SIGN_STATUS:-0}"
+MOCK
+cat > "$root/bin/swift" <<'MOCK'
+#!/bin/sh
+case "$2" in
+  *RENAME_SWAP*)
+    [ "${FAIL_PUBLISH:-0}" = 0 ] || exit 1
+    if [ "${FAIL_RESTORE:-0}" = 1 ] && [ -f "$INSTALL_DIR/attempted" ]; then exit 1; fi
+    ;;
 esac
-exec /bin/mv "$@"
+exec /usr/bin/swift "$@"
 MOCK
 chmod +x "$root/bin/"*
 installer="$root/scripts/install-app.sh"
+lock="$INSTALL_DIR/.$app.install.lock"
 
 # A retry recovers the sole remaining copy even when verification fails.
 if SIGN_STATUS=1 sh "$installer"; then exit 1; fi
 test -f "$INSTALL_DIR/$app/original"
 
-# A failed second rename restores the previous installation.
 if FAIL_PUBLISH=1 sh "$installer"; then exit 1; fi
 test -f "$INSTALL_DIR/$app/original"
+if LAUNCH=1 sh "$installer" 2>"$root/error"; then exit 1; fi
+grep -q "Restored the previous app" "$root/error"
+test -f "$INSTALL_DIR/$app/original"
+test ! -e "$lock"
 
-# A live lock protects staging and the installed bundle.
-lock="$INSTALL_DIR/.$app.install.lock"
+# A live legacy installer or an in-app update blocks installation.
 shlock -p "$$" -f "$lock"
-if sh "$installer"; then exit 1; fi
+if sh "$installer" 2>"$root/error"; then exit 1; fi
+grep -q "acquire install lock" "$root/error"
 test -f "$INSTALL_DIR/$app/original"
 rm "$lock"
+(
+  exec 8<"$INSTALL_DIR"
+  /usr/bin/swift -e 'import Darwin; exit(flock(0, LOCK_EX | LOCK_NB))' <&8
+  if sh "$installer" 2>"$root/error"; then exit 1; fi
+  grep -q "acquire install lock" "$root/error"
+  test -f "$INSTALL_DIR/$app/original"
+)
 
-# Successful swap installs the new bundle and cleans up backup/lock.
+# Successful swap reclaims a stale marker and cleans up staging.
+printf '999999\n' > "$lock"
 sh "$installer"
 test -f "$INSTALL_DIR/$app/replacement"
 test ! -e "$INSTALL_DIR/.$app.previous"
 test ! -e "$lock"
+test -z "$(find "$INSTALL_DIR" -name '*.installing.*' -print)"
 
-# SKIP_BUILD fails closed if the bundle is missing.
-if INSTALL_BUNDLE="$root/missing/$app" sh "$installer"; then exit 1; fi
+if INSTALL_BUNDLE="$root/missing/$app" sh "$installer" 2>"$root/error"; then exit 1; fi
+grep -q "wasn't built" "$root/error"
 test -f "$INSTALL_DIR/$app/replacement"
-
+mkdir "$root/first install"
+INSTALL_DIR="$root/first install" BUILD_DIR="build products" LAUNCH=1 ALLOW_LAUNCH=1 sh "$installer"
+test -f "$root/first install/running"
+test -f "$root/first install/$app/replacement"
+test ! -e "$root/first install/$app/stale"
+# If rollback itself fails, keep the previous copy and report where to recover it.
+mkdir -p "$root/recovery/$app"
+touch "$root/recovery/$app/original"
+if INSTALL_DIR="$root/recovery" FAIL_RESTORE=1 LAUNCH=1 sh "$installer" 2>"$root/error"; then exit 1; fi
+saved="$(sed -n 's/^Recover the previous app from //p' "$root/error")"
+test -n "$saved"
+test -f "$saved/original"
+test -f "$root/recovery/$app/replacement"
+test ! -e "$root/recovery/.$app.install.lock"
 echo "install-app.test.sh passed"

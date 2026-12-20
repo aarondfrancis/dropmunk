@@ -78,17 +78,23 @@ public struct OSAccountSnapshot: Equatable, Sendable {
     public let userEmail: String
     public let workspaceName: String
     public let dropsEndpoint: String
+    public let userID: String?
+    public let workspaceID: String?
 
     public init(
         userName: String,
         userEmail: String,
         workspaceName: String,
-        dropsEndpoint: String
+        dropsEndpoint: String,
+        userID: String? = nil,
+        workspaceID: String? = nil
     ) {
         self.userName = userName
         self.userEmail = userEmail
         self.workspaceName = workspaceName
         self.dropsEndpoint = dropsEndpoint
+        self.userID = userID
+        self.workspaceID = workspaceID
     }
 }
 
@@ -177,19 +183,18 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
     }
 }
 
-public final class OAuthClient: @unchecked Sendable {
+public final class OAuthClient: Sendable {
     private let session: URLSession
-    private let redirectDelegate: NoRedirectDelegate
 
     public init(configuration: URLSessionConfiguration = .ephemeral) {
         configuration.timeoutIntervalForRequest = 20
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let delegate = NoRedirectDelegate()
-        self.redirectDelegate = delegate
-        self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        self.session = URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
     }
+
+    deinit { session.invalidateAndCancel() }
 
     private static func isLoopbackHost(_ rawHost: String) -> Bool {
         let bare = rawHost.lowercased()
@@ -218,7 +223,7 @@ public final class OAuthClient: @unchecked Sendable {
               let host = comps.host?.lowercased(),
               !host.isEmpty,
               comps.user == nil,
-              comps.password == nil,
+              comps.password == nil, comps.fragment == nil,
               (scheme == "https" || (scheme == "http" && isLoopbackHost(host))),
               let url = comps.url,
               isSameOrigin(url, as: baseURL) else {
@@ -350,8 +355,8 @@ public final class OAuthClient: @unchecked Sendable {
         // 1. Start ephemeral loopback callback listener on 127.0.0.1:<random-port>.
         // Wrong-state requests receive 400 and do not abort the pending sign-in.
         let loopback = LoopbackCallbackServer(expectedState: pkce.state)
-        let port = try await loopback.start(timeoutSeconds: 10)
         defer { loopback.stop() }
+        let port = try await loopback.start(timeoutSeconds: 10)
         let redirectURI = "http://127.0.0.1:\(port)/callback"
 
         // 2. Dynamic Client Registration (RFC 7591)
@@ -379,6 +384,7 @@ public final class OAuthClient: @unchecked Sendable {
             throw OAuthClientError.discoveryFailed("Could not construct authorization URL")
         }
 
+        try Task.checkCancellation()
         guard await openBrowser(authURL) else {
             throw OAuthClientError.browserLaunchFailed
         }
@@ -490,8 +496,24 @@ public final class OAuthClient: @unchecked Sendable {
         }
 
         struct MePayload: Decodable {
-            struct User: Decodable { let name: String?; let email: String? }
-            struct Workspace: Decodable { let name: String? }
+            struct Identifier: Decodable {
+                let value: String?
+                init(from decoder: Decoder) throws {
+                    let container = try decoder.singleValueContainer()
+                    if let number = try? container.decode(Int64.self) { value = String(number) }
+                    else if let string = try? container.decode(String.self), !string.isEmpty { value = string }
+                    else { value = nil }
+                }
+            }
+            struct User: Decodable {
+                let id: Identifier?
+                let name: String?
+                let email: String?
+            }
+            struct Workspace: Decodable {
+                let id: Identifier?
+                let name: String?
+            }
             struct Drops: Decodable {
                 let endpoint: String?
             }
@@ -510,7 +532,9 @@ public final class OAuthClient: @unchecked Sendable {
             userName: decoded.user?.name ?? "",
             userEmail: decoded.user?.email ?? "",
             workspaceName: decoded.workspace?.name ?? (url.host ?? "Laravel OS"),
-            dropsEndpoint: rawDropsEndpoint
+            dropsEndpoint: rawDropsEndpoint,
+            userID: decoded.user?.id?.value,
+            workspaceID: decoded.workspace?.id?.value
         )
     }
 
@@ -619,7 +643,7 @@ public final class OAuthClient: @unchecked Sendable {
             throw OAuthClientError.tokenExchangeFailed(msg)
         }
         let decoded = try JSONDecoder().decode(TokenExchangeResp.self, from: data)
-        guard let tokenType = decoded.tokenType, tokenType.caseInsensitiveCompare("Bearer") == .orderedSame else {
+        guard !decoded.accessToken.isEmpty, let tokenType = decoded.tokenType, tokenType.caseInsensitiveCompare("Bearer") == .orderedSame else {
             throw OAuthClientError.tokenExchangeFailed("Unsupported token_type")
         }
         return decoded
@@ -664,6 +688,7 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
     }
 
     public func start(timeoutSeconds: UInt64 = 10) async throws -> UInt16 {
+        try Task.checkCancellation()
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
 
@@ -672,8 +697,8 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 queue.async {
-                    if let existing = self.startResult {
-                        self.deliverStart(existing, to: cont)
+                    guard self.startContinuation == nil, self.startResult == nil else {
+                        cont.resume(throwing: OAuthClientError.loopbackFailed("This callback server has already started"))
                         return
                     }
                     self.listener = listener
@@ -686,20 +711,22 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
                     self.startTimeoutWork = timeout
                     self.queue.asyncAfter(deadline: .now() + .seconds(Int(timeoutSeconds)), execute: timeout)
 
-                    listener.stateUpdateHandler = { [weak self] state in
-                        guard let self else { return }
+                    listener.stateUpdateHandler = { [weak self, weak listener] state in
+                        guard let self, let listener, self.listener === listener else { return }
                         switch state {
                         case .ready:
                             if let port = listener.port?.rawValue, port > 0 {
                                 self.resolveStartLocked(with: .success(port))
                             } else {
                                 self.resolveStartLocked(with: .failure(OAuthClientError.loopbackFailed("No ephemeral port assigned")))
+                                self.stopLocked()
                             }
                         case .failed(let err):
                             self.resolveStartLocked(with: .failure(OAuthClientError.loopbackFailed(err.localizedDescription)))
                             self.resolveCallbackLocked(with: .failure(OAuthClientError.loopbackFailed(err.localizedDescription)))
+                            self.stopLocked()
                         case .cancelled:
-                            self.resolveStartLocked(with: .failure(OAuthClientError.cancelled))
+                            self.stopLocked()
                         default:
                             break
                         }
@@ -717,18 +744,23 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
     }
 
     public func waitForCallback(timeoutSeconds: UInt64) async throws -> LoopbackCallback {
-        try await withTaskCancellationHandler {
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 queue.async {
                     // If the callback or cancellation already completed before registration, deliver immediately.
                     if let existing = self.callbackResult {
-                        self.deliverCallback(existing, to: cont)
+                        cont.resume(with: existing)
+                        return
+                    }
+                    guard self.callbackContinuation == nil else {
+                        cont.resume(throwing: OAuthClientError.loopbackFailed("Already waiting for a callback"))
                         return
                     }
                     self.callbackContinuation = cont
 
                     let timeout = DispatchWorkItem { [weak self] in
                         self?.resolveCallbackLocked(with: .failure(OAuthClientError.loopbackFailed("Timed out waiting for browser approval")))
+                        self?.stopLocked()
                     }
                     self.callbackTimeoutWork = timeout
                     self.queue.asyncAfter(deadline: .now() + .seconds(Int(timeoutSeconds)), execute: timeout)
@@ -751,6 +783,8 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
         callbackTimeoutWork?.cancel()
         callbackTimeoutWork = nil
 
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
         listener?.cancel()
         listener = nil
 
@@ -774,7 +808,7 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
         startTimeoutWork = nil
         if let cont = startContinuation {
             startContinuation = nil
-            deliverStart(result, to: cont)
+            cont.resume(with: result)
         }
     }
 
@@ -785,26 +819,13 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
         callbackTimeoutWork = nil
         if let cont = callbackContinuation {
             callbackContinuation = nil
-            deliverCallback(result, to: cont)
-        }
-    }
-
-    private func deliverStart(_ result: Result<UInt16, Error>, to cont: CheckedContinuation<UInt16, Error>) {
-        switch result {
-        case .success(let port): cont.resume(returning: port)
-        case .failure(let err): cont.resume(throwing: err)
-        }
-    }
-
-    private func deliverCallback(_ result: Result<LoopbackCallback, Error>, to cont: CheckedContinuation<LoopbackCallback, Error>) {
-        switch result {
-        case .success(let cb): cont.resume(returning: cb)
-        case .failure(let err): cont.resume(throwing: err)
+            cont.resume(with: result)
         }
     }
 
     private func handleConnectionLocked(_ conn: NWConnection) {
         let key = ObjectIdentifier(conn)
+        guard listener != nil, callbackResult == nil else { conn.cancel(); return }
         activeConnections[key] = conn
 
         let readDeadline = DispatchWorkItem { [weak self, weak conn] in
@@ -818,21 +839,15 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
         accumulateRequestLineLocked(conn: conn, buffer: Data())
     }
 
-    private func cancelDeadlineLocked(for conn: NWConnection) {
-        let key = ObjectIdentifier(conn)
-        connectionDeadlines.removeValue(forKey: key)?.cancel()
-    }
-
     private func accumulateRequestLineLocked(conn: NWConnection, buffer: Data) {
         let remaining = Self.maxRequestBytes - buffer.count
         guard remaining > 0 else {
-            cancelDeadlineLocked(for: conn)
             sendResponseLocked(conn, status: "414 URI Too Long", title: "Request Too Large", body: "OAuth callback request exceeded size limit.")
             return
         }
 
         conn.receive(minimumIncompleteLength: 1, maximumLength: remaining) { [weak self] data, _, isComplete, error in
-            guard let self else {
+            guard let self, self.activeConnections[ObjectIdentifier(conn)] != nil else {
                 conn.cancel()
                 return
             }
@@ -843,19 +858,14 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
             }
 
             if let crlfRange = accumulated.range(of: Data("\r\n".utf8)) {
-                self.cancelDeadlineLocked(for: conn)
                 let lineData = accumulated[..<crlfRange.lowerBound]
                 self.processRequestLineLocked(lineData, on: conn)
                 return
             }
 
             if isComplete || error != nil {
-                self.cancelDeadlineLocked(for: conn)
-                if !accumulated.isEmpty {
-                    self.processRequestLineLocked(accumulated, on: conn)
-                } else {
-                    self.closeConnectionLocked(conn)
-                }
+                // EOF without a request-line terminator is an incomplete request.
+                self.closeConnectionLocked(conn)
                 return
             }
 
@@ -872,14 +882,14 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
         }
 
         let parts = firstLine.split(separator: " ")
-        guard parts.count >= 2, parts[0] == "GET" else {
+        guard parts.count == 3, parts[0] == "GET", parts[2].hasPrefix("HTTP/") else {
             sendResponseLocked(conn, status: "405 Method Not Allowed", title: "Unsupported Method", body: "Expected GET callback.")
             return
         }
 
         let target = String(parts[1])
         let comps = URLComponents(string: "http://127.0.0.1" + target)
-        guard comps?.path == "/callback" else {
+        guard target.hasPrefix("/"), comps?.path == "/callback" else {
             sendResponseLocked(conn, status: "404 Not Found", title: "Not Found", body: "Waiting for OAuth callback.")
             return
         }
@@ -901,26 +911,31 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
             return
         }
 
-        if let err {
+        guard (err?.isEmpty == false) != (code?.isEmpty == false) else {
+            sendResponseLocked(conn, status: "400 Bad Request", title: "Invalid Request", body: "Expected an authorization result.")
+            return
+        }
+
+        if let err, !err.isEmpty {
             sendResponseLocked(
                 conn,
                 status: "200 OK",
                 title: "Sign-in cancelled",
-                body: "You can close this tab and return to OS Drop."
+                body: "You can close this tab and return to OS Drop.",
+                callback: LoopbackCallback(code: nil, state: state, error: err, issuer: iss)
             )
-            resolveCallbackLocked(with: .success(LoopbackCallback(code: nil, state: state, error: err, issuer: iss)))
         } else {
             sendResponseLocked(
                 conn,
                 status: "200 OK",
                 title: "Authorization received",
-                body: "Return to OS Drop to finish connecting your Mac. You can close this tab."
+                body: "Return to OS Drop to finish connecting your Mac. You can close this tab.",
+                callback: LoopbackCallback(code: code, state: state, error: nil, issuer: iss)
             )
-            resolveCallbackLocked(with: .success(LoopbackCallback(code: code, state: state, error: nil, issuer: iss)))
         }
     }
 
-    private func sendResponseLocked(_ conn: NWConnection, status: String, title: String, body: String) {
+    private func sendResponseLocked(_ conn: NWConnection, status: String, title: String, body: String, callback: LoopbackCallback? = nil) {
         let html = """
         <!doctype html><html lang="en"><head><meta charset="utf-8"><title>\(title)</title>
         <style>
@@ -934,6 +949,8 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
         conn.send(content: Data(payload.utf8), completion: .contentProcessed { [weak self, weak conn] _ in
             guard let self, let conn else { return }
             self.closeConnectionLocked(conn)
+            // Give the browser its response before the sign-in task can stop the listener.
+            if let callback { self.resolveCallbackLocked(with: .success(callback)) }
         })
     }
 
