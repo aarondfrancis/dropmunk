@@ -4,6 +4,17 @@ A translucent macOS desktop drop zone for **Laravel OS**, built with native Swif
 
 Renders a concave refractive liquid-glass drop zone that bends the desktop behind it in real time, collapses into dark liquid mercury when you drag files over, and streams drops straight into your Laravel OS **Inbox** over OAuth 2.1 + PKCE.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="store/drops-dark.png">
+    <img src="store/drops-light.png" width="400" alt="The Drops tab shows a PDF uploading and five completed uploads beside the desktop drop zone.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="store/destination-dark.png">
+    <img src="store/destination-light.png" width="400" alt="The Destination tab shows OS Drop connected to the Laravel OS Inbox.">
+  </picture>
+</p>
+
 ## Install
 
 Download the latest universal macOS DMG (`OSDrop_<version>_universal.dmg`) from [GitHub Releases](https://github.com/aarondfrancis/os-drop/releases/latest), open it, and drag **OS Drop** into **Applications**. Releases are Developer ID signed and notarized for Apple Silicon and Intel Macs (macOS 14+).
