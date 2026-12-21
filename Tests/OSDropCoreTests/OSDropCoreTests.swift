@@ -151,6 +151,38 @@ final class OSDropCoreTests: XCTestCase {
     }
 
     @MainActor
+    func testBlendMigrationPreservesOtherSettingsAndOnlyFileOptsInToWallpaper() throws {
+        XCTAssertEqual(BackdropMode.allCases, [.glass, .wallpaper])
+        for saved in [nil, "snapshot_all", "snapshot_wallpaper", "direct_wallpaper", "unknown", "glass", "wallpaper"] {
+            let suite = "OSDrop.blend.\(UUID())"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(saved, forKey: "osdrop.backdropMode")
+            defaults.set("desktop", forKey: "osdrop.windowLayer")
+            defaults.set(1.55, forKey: "osdrop.gravity")
+            defaults.set(116, forKey: "osdrop.widgetSize")
+            let prefs = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+            let mode: BackdropMode = saved == "direct_wallpaper" || saved == "wallpaper" ? .wallpaper : .glass
+            XCTAssertEqual(prefs.backdropMode, mode)
+            XCTAssertEqual(prefs.windowLayer, .desktop)
+            XCTAssertEqual(prefs.widgetSize, 116)
+            XCTAssertEqual(prefs.gravity, 1.55)
+            let migrated = saved == "snapshot_all" || saved == "snapshot_wallpaper"
+            XCTAssertEqual(prefs.showBlendMigrationNotice, migrated)
+            if migrated || saved == "direct_wallpaper" {
+                XCTAssertEqual(defaults.string(forKey: "osdrop.backdropMode"), mode.rawValue)
+            }
+            let reopened = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+            XCTAssertEqual(reopened.showBlendMigrationNotice, migrated)
+            reopened.dismissBlendMigrationNotice()
+            reopened.backdropMode = mode == .glass ? .wallpaper : .glass
+            let final = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+            XCTAssertEqual(final.backdropMode, reopened.backdropMode)
+            XCTAssertFalse(final.showBlendMigrationNotice)
+        }
+    }
+
+    @MainActor
     func testPreferencesPersistsSecretToStore() throws {
         let suiteName = "com.aarondfrancis.osdrop.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

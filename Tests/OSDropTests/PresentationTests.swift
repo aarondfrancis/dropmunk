@@ -6,6 +6,67 @@ import OSDropCore
 
 final class PresentationTests: XCTestCase {
     @MainActor
+    func testGlassIgnoresBoundPixelsAndDepthChangesItsShading() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires a Metal device") }
+        let pipeline = try XCTUnwrap(MercuryWellView.pipeline(device: device, fromSource: true))
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let side = 128
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
+        )
+        // A shared buffer also works on Intel Macs without shared textures.
+        desc.storageMode = .private
+        desc.usage = .renderTarget
+        let output = try XCTUnwrap(device.makeTexture(descriptor: desc))
+        let byteCount = side * side * 4
+        let readback = try XCTUnwrap(device.makeBuffer(length: byteCount, options: .storageModeShared))
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = output
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+
+        func draw(_ input: UInt8, _ uniforms: MercuryUniforms) throws -> Data {
+            let image = WallpaperBitmap(bytes: Data([input, 0, 0, 255]), width: 1, height: 1, luma: 0.5)
+            let texture = try XCTUnwrap(image.makeTexture(device: device))
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(command.makeRenderCommandEncoder(descriptor: pass))
+            encoder.setRenderPipelineState(pipeline)
+            var values = uniforms
+            encoder.setFragmentBytes(&values, length: MemoryLayout<MercuryUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(texture, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+            encoder.endEncoding()
+            let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
+            blit.copy(from: output, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                      sourceSize: MTLSize(width: side, height: side, depth: 1), to: readback,
+                      destinationOffset: 0, destinationBytesPerRow: side * 4, destinationBytesPerImage: byteCount)
+            blit.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            return Data(bytes: readback.contents(), count: byteCount)
+        }
+
+        let centerAlpha = (side / 2 * side + side / 2) * 4 + 3
+        let glass = try draw(0, MercuryUniforms())
+        XCTAssertLessThan(glass[centerAlpha], 100)
+        XCTAssertGreaterThan(glass[centerAlpha], 0)
+        for state in [MercuryUniforms(), MercuryUniforms(hover: 1), MercuryUniforms(drag: 1),
+                      MercuryUniforms(upload: 1, progress: 0.62), MercuryUniforms(pulse: 0.42), MercuryUniforms(error: 1)] {
+            let pixels = try draw(0, state)
+            XCTAssertEqual(pixels, try draw(255, state))
+            var deeper = state
+            deeper.gravity = 1.8
+            XCTAssertNotEqual(pixels, try draw(0, deeper))
+            XCTAssertTrue(stride(from: 0, to: byteCount, by: 4).allSatisfy { offset in
+                max(pixels[offset], pixels[offset + 1], pixels[offset + 2]) <= pixels[offset + 3]
+            }, "Glass must be premultiplied for the transparent panel")
+        }
+        let wallpaper = MercuryUniforms(hasWallpaper: 1)
+        XCTAssertNotEqual(try draw(0, wallpaper), try draw(255, wallpaper))
+    }
+
+    @MainActor
     func testClearingDesktopDrawsGlassWithoutWaitingForIdleFrame() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires a Metal device") }
         let well = MercuryWellView(frame: CGRect(x: 0, y: 0, width: 148, height: 148))
@@ -15,23 +76,23 @@ final class PresentationTests: XCTestCase {
         defer { well.setPresentation(visible: false, reduceMotion: false) }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false)
         let texture = try XCTUnwrap(device.makeTexture(descriptor: desc))
-        well.applyBackdropFrame(BackdropFrame(
-            texture: texture, captureRect: well.bounds, displayID: nil, luma: 0.5, crossfade: true
+        well.applyWallpaper(WallpaperFrame(
+            texture: texture, displayID: 1, windowFrame: well.bounds, luma: 0.5
         ))
         let before = probe.frames
-        well.applyBackdropFrame(nil)
+        well.applyWallpaper(nil)
         XCTAssertEqual(probe.frames, before + 1)
         XCTAssertTrue(well.isPaused)
         XCTAssertTrue(well.enableSetNeedsDisplay)
-        XCTAssertFalse(well.isTextureInUse(texture))
-        well.applyBackdropFrame(nil)
+        XCTAssertNil(well.wallpaper)
+        well.applyWallpaper(nil)
         XCTAssertEqual(probe.frames, before + 1)
 
         well.setUploading(true, progress: 0.5)
-        well.applyBackdropFrame(BackdropFrame(
-            texture: texture, captureRect: well.bounds, displayID: nil, luma: 0.5, crossfade: false
+        well.applyWallpaper(WallpaperFrame(
+            texture: texture, displayID: 1, windowFrame: well.bounds, luma: 0.5
         ))
-        well.applyBackdropFrame(nil)
+        well.applyWallpaper(nil)
         XCTAssertEqual(probe.frames, before + 2)
         XCTAssertFalse(well.isPaused, "Clearing the desktop must not interrupt an upload")
     }
@@ -164,7 +225,7 @@ final class PresentationTests: XCTestCase {
     }
 
     @MainActor
-    func testLiveSnapshotsDrawOnDemandAndCrossfadesStopAfterBlending() async throws {
+    func testWallpaperReplacementsDrawOnDemandAndNeverCrossfade() async throws {
         let panel = try makePanel()
         let device = try XCTUnwrap(panel.mercuryView.device)
         defer { panel.contentView = nil }
@@ -176,42 +237,16 @@ final class PresentationTests: XCTestCase {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false)
         let first = try XCTUnwrap(device.makeTexture(descriptor: desc))
         let second = try XCTUnwrap(device.makeTexture(descriptor: desc))
-        try await probe.expectDraw {
-            well.applyBackdropFrame(BackdropFrame(
-                texture: first, captureRect: well.bounds, displayID: nil, luma: 0.2, crossfade: false
-            ))
+        for texture in [first, second] {
+            try await probe.expectDraw {
+                well.applyWallpaper(WallpaperFrame(
+                    texture: texture, displayID: 1, windowFrame: panel.frame, luma: 0.5
+                ))
+            }
+            XCTAssertTrue(well.wallpaper?.texture === texture)
+            XCTAssertTrue(well.isPaused)
+            XCTAssertTrue(well.enableSetNeedsDisplay)
         }
-        XCTAssertTrue(well.isPaused)
-        well.applyBackdropFrame(BackdropFrame(
-            texture: second, captureRect: well.bounds, displayID: nil, luma: 0.8, crossfade: true
-        ))
-        XCTAssertFalse(well.isPaused)
-        well.advanceAnimation(by: 0.1)
-        XCTAssertTrue(well.isTextureInUse(first))
-        for _ in 0..<5 { well.advanceAnimation(by: 0.1) }
-        XCTAssertFalse(well.isTextureInUse(first))
-        XCTAssertTrue(well.isPaused)
-        try await probe.expectDraw {
-            well.applyBackdropFrame(BackdropFrame(
-                texture: first, captureRect: well.bounds, displayID: nil, luma: 0.3, crossfade: false
-            ))
-        }
-        XCTAssertTrue(well.isPaused)
-    }
-
-    func testTextureRetiresOnlyAfterAllSubmittedFramesComplete() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires a Metal device") }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false)
-        let a = try XCTUnwrap(device.makeTexture(descriptor: desc))
-        let b = try XCTUnwrap(device.makeTexture(descriptor: desc))
-        let tracker = TextureInFlightTracker()
-        let first = tracker.retain([a])
-        let second = tracker.retain([a, b])
-        tracker.release(second)
-        XCTAssertTrue(tracker.isInFlight(a))
-        XCTAssertFalse(tracker.isInFlight(b))
-        tracker.release(first)
-        XCTAssertFalse(tracker.isInFlight(a))
     }
 }
 

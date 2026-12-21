@@ -45,11 +45,11 @@ final class MultiDisplayTests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [DisplayUploadFixture.self]
         let app = AppDelegate(preferences: prefs, uploader: DropUploader(configuration: config)) { id, screen in
-            let well = DisplayWell(
-                displayID: id, screen: screen, preferences: prefs,
-                backdrop: BackdropCaptureService(device: nil, checkPermission: { false })
-            )
-            // Exercise real AppKit layout without showing controls or capturing the user's desktop.
+            let well = DisplayWell(displayID: id, screen: screen, preferences: prefs, wallpaperSource: { _ in
+                XCTFail("Glass must never query the desktop image")
+                return nil
+            })
+            // Exercise real AppKit layout without showing any controls.
             well.panel.alphaValue = 0
             well.hud.alphaValue = 0
             well.panel.ignoresMouseEvents = true
@@ -77,7 +77,7 @@ final class MultiDisplayTests: XCTestCase {
         XCTAssertTrue(app.wells.isEmpty)
         XCTAssertFalse(original.panel.isVisible)
         XCTAssertNil(original.view.interactionDelegate)
-        XCTAssertNil(original.backdrop.onBackdropUpdated)
+        XCTAssertNil(original.view.wallpaper)
         XCTAssertTrue(original.view.isPaused)
         app.reconcileDisplays([screen])
         let restored = try XCTUnwrap(app.wells.first)
@@ -95,7 +95,6 @@ final class MultiDisplayTests: XCTestCase {
         XCTAssertEqual(app.wells.count, 2)
         let first = try XCTUnwrap(app.wells.first)
         let second = try XCTUnwrap(app.wells.last)
-        XCTAssertFalse(first.backdrop === second.backdrop)
         XCTAssertFalse(first.view === second.view)
         for well in app.wells {
             XCTAssertEqual(well.panel.screen?.displayID, well.displayID)

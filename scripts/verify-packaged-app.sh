@@ -12,6 +12,14 @@ OSDROP_TEST_BUNDLE="$APP" swift test --package-path "$ROOT" -Xswiftc -strict-con
 cd "$WORK"
 codesign --verify --deep --strict "$APP"
 plutil -lint "$APP/Contents/Info.plist"
+otool -arch all -L "$APP/Contents/MacOS/OSDrop" > "$WORK/libraries"
+nm -arch all -u "$APP/Contents/MacOS/OSDrop" > "$WORK/imports"
+if plutil -extract NSScreenCaptureUsageDescription raw "$APP/Contents/Info.plist" >/dev/null 2>&1 ||
+   grep -F 'ScreenCaptureKit.framework' "$WORK/libraries" ||
+   grep -E 'CG(Request|Preflight)ScreenCaptureAccess|CGWindowListCopyWindowInfo|CG(WindowList|Display)CreateImage' "$WORK/imports"; then
+  echo "Unexpected screen capture or window polling dependency in OS Drop." >&2
+  exit 1
+fi
 test -s "$APP/Contents/Resources/MercuryWell.metal"
 "$APP/Contents/MacOS/OSDrop" --check-shaders
 

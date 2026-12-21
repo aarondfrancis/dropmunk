@@ -4,8 +4,6 @@ import MetalKit
 import OSDropCore
 
 struct MercuryUniforms {
-    var rect: SIMD4<Float> = SIMD4<Float>(0, 0, 1, 1)
-    var prevRect: SIMD4<Float> = SIMD4<Float>(0, 0, 1, 1)
     var cursor: SIMD2<Float> = SIMD2<Float>(0, 0)
     var time: Float = 0
     var phase: Float = 0
@@ -17,8 +15,7 @@ struct MercuryUniforms {
     var error: Float = 0
     var gravity: Float = 1.0
     var bgLuma: Float = 0.3
-    var hasTexture: Float = 0
-    var blend: Float = 1.0
+    var hasWallpaper: Float = 0
 }
 
 @MainActor
@@ -41,20 +38,12 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
-    private var backdropTexture: MTLTexture?
-    private var prevBackdropTexture: MTLTexture?
-    private var backdropDisplayID: CGDirectDisplayID?
-    private var captureRect: CGRect?
-    private var prevCaptureRect: CGRect?
-    private var backdropBlend: Float = 1.0
+    private(set) var wallpaper: WallpaperFrame?
     private var placeholderTexture: MTLTexture?
-    private let inFlightTracker = TextureInFlightTracker()
 
     // Target physics state
     var gravity: Float = 1.0 { didSet { requestStaticFrame() } }
     var ambientSpeed: Float = 1.0
-    private var targetBgLuma: Float = 0.3
-    private var sBgLuma: Float = 0.3
 
     private var targetHover: Float = 0
     private var targetDrag: Float = 0
@@ -137,7 +126,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         return try? String(contentsOf: url, encoding: .utf8)
     }
 
-    private static func pipeline(device: MTLDevice, fromSource: Bool) -> MTLRenderPipelineState? {
+    static func pipeline(device: MTLDevice, fromSource: Bool) -> MTLRenderPipelineState? {
         let library: MTLLibrary?
         if fromSource {
             guard let source = shaderSource else { return nil }
@@ -174,7 +163,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             return
         }
 
-        // 1x1 placeholder texture so texture slot 0 is always bound before first snapshot arrives
+        // Metal requires a valid texture binding even when the Glass branch ignores it.
         let texDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
             width: 1,
@@ -189,50 +178,15 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         }
     }
 
-    func isTextureInUse(_ texture: MTLTexture) -> Bool {
-        if texture === backdropTexture || texture === prevBackdropTexture {
-            return true
+    func applyWallpaper(_ frame: WallpaperFrame?) {
+        guard frame != nil || wallpaper != nil else { return }
+        wallpaper = frame
+        if frame == nil, isPresented {
+            // Replace the old desktop before the panel moves or rises above a window.
+            isPaused = true
+            enableSetNeedsDisplay = false
+            draw()
         }
-        return inFlightTracker.isInFlight(texture)
-    }
-
-    func applyBackdropFrame(_ frame: BackdropFrame?) {
-        guard let frame else {
-            guard backdropTexture != nil else { return }
-            backdropTexture = nil
-            prevBackdropTexture = nil
-            backdropDisplayID = nil
-            captureRect = nil
-            prevCaptureRect = nil
-            backdropBlend = 1.0
-            if isPresented {
-                // Present glass during the swipe, even if the well was asleep.
-                isPaused = true
-                enableSetNeedsDisplay = false
-                draw()
-                updateFrameRateMode()
-            }
-            return
-        }
-        let sameDisplay = (backdropDisplayID == frame.displayID)
-        let sameCaptureSize = captureRect.map {
-            abs($0.width - frame.captureRect.width) < 1 && abs($0.height - frame.captureRect.height) < 1
-        } ?? false
-        if let existing = backdropTexture, existing !== frame.texture, sameDisplay, sameCaptureSize, frame.crossfade, !reduceMotion {
-            prevBackdropTexture = existing
-            prevCaptureRect = captureRect
-            backdropBlend = 0.0
-        } else {
-            prevBackdropTexture = nil
-            prevCaptureRect = nil
-            backdropBlend = 1.0
-            // Live captures supply their own cadence. One redraw is enough.
-            sBgLuma = frame.luma
-        }
-        backdropTexture = frame.texture
-        backdropDisplayID = frame.displayID
-        captureRect = frame.captureRect
-        targetBgLuma = frame.luma
         updateFrameRateMode()
     }
 
@@ -260,9 +214,6 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         isPresented = presented
         self.reduceMotion = reduceMotion
         if !isPresented || reduceMotion {
-            prevBackdropTexture = nil
-            prevCaptureRect = nil
-            backdropBlend = 1
             pulseVal = 0
             errorVal = 0
             sError = 0
@@ -279,8 +230,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         let moving = abs(sHover - targetHover) > 0.01 || abs(sDrag - targetDrag) > 0.01
             || abs(sUpload - targetUpload) > 0.01 || (targetUpload > 0 && abs(sProgress - targetProgress) > 0.01)
             || simd_distance_squared(sCursor, cursorTarget) > 0.0001
-            || pulseVal > 0 || errorVal > 0 || sError > 0.01 || didDragWindow || backdropBlend < 1
-            || (backdropTexture != nil && abs(sBgLuma - targetBgLuma) > 0.01)
+            || pulseVal > 0 || errorVal > 0 || sError > 0.01 || didDragWindow
         if moving { return 120 }
         // A stationary pointer can sleep. Keep the drop target and upload ring alive.
         return targetDrag > 0 || targetUpload > 0 ? 30 : nil
@@ -493,16 +443,6 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         sError += (errorVal - sError) * rate
         sCursor += (cursorTarget - sCursor) * rate
 
-        if backdropBlend < 1.0 {
-            // Smooth 140ms liquid crossfade between backdrop snapshots
-            backdropBlend = min(1.0, backdropBlend + dt / 0.14)
-            if backdropBlend >= 1.0 {
-                prevBackdropTexture = nil
-                prevCaptureRect = nil
-            }
-        }
-        sBgLuma += (targetBgLuma - sBgLuma) * rate
-
         simPhase += dt * (0.55 + 0.9 * sHover + 2.4 * sDrag + 4.1 * sUpload) * ambientSpeed
         if !isPaused { updateFrameRateMode() }
     }
@@ -517,29 +457,11 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         advanceAnimation(by: Float(min(0.1, max(0.001, now - lastFrameTime))))
         lastFrameTime = now
 
-        // Always track exact live window frame mapped cleanly into current & previous capture rects!
-        var curNormRect = SIMD4<Float>(0, 0, 1, 1)
-        var prevNormRect = SIMD4<Float>(0, 0, 1, 1)
-        var matchesDisplay = true
-        if let win = window, let screen = win.screen {
-            if let texDisplay = backdropDisplayID, let screenDisplay = screen.displayID, texDisplay != screenDisplay {
-                matchesDisplay = false
-            }
-            curNormRect = DropCorner.normalizedRect(
-                windowFrame: win.frame,
-                screenFrame: screen.frame,
-                inCaptureRect: captureRect
-            )
-            prevNormRect = DropCorner.normalizedRect(
-                windowFrame: win.frame,
-                screenFrame: screen.frame,
-                inCaptureRect: prevCaptureRect ?? captureRect
-            )
+        // A crop is valid only at the exact position where it was prepared.
+        let current = wallpaper.flatMap { frame in
+            frame.displayID == window?.screen?.displayID && frame.windowFrame == window?.frame ? frame : nil
         }
-
         var uniforms = MercuryUniforms(
-            rect: curNormRect,
-            prevRect: prevNormRect,
             cursor: sCursor,
             time: simClock,
             phase: simPhase,
@@ -550,9 +472,8 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             pulse: pulseVal,
             error: sError,
             gravity: gravity,
-            bgLuma: sBgLuma,
-            hasTexture: (backdropTexture != nil && matchesDisplay) ? 1.0 : 0.0,
-            blend: backdropBlend
+            bgLuma: current?.luma ?? 0.3,
+            hasWallpaper: current == nil ? 0 : 1
         )
 
         guard let cmd = commandQueue.makeCommandBuffer(),
@@ -560,29 +481,10 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
         enc.setRenderPipelineState(pipelineState)
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<MercuryUniforms>.stride, index: 0)
-        var boundTextures: [MTLTexture] = []
-        if let tex = backdropTexture ?? placeholderTexture {
-            enc.setFragmentTexture(tex, index: 0)
-            if tex !== placeholderTexture {
-                boundTextures.append(tex)
-            }
-        }
-        if let prevTex = prevBackdropTexture ?? backdropTexture ?? placeholderTexture {
-            enc.setFragmentTexture(prevTex, index: 1)
-            if prevTex !== placeholderTexture, prevTex !== backdropTexture {
-                boundTextures.append(prevTex)
-            }
-        }
+        // Wallpaper textures are immutable. The command buffer retains its own binding.
+        enc.setFragmentTexture(current?.texture ?? placeholderTexture, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         enc.endEncoding()
-
-        if !boundTextures.isEmpty {
-            let tracker = inFlightTracker
-            let ids = tracker.retain(boundTextures)
-            cmd.addCompletedHandler { _ in
-                tracker.release(ids)
-            }
-        }
 
         cmd.present(drawable)
         cmd.commit()

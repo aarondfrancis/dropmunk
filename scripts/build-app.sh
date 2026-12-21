@@ -111,8 +111,6 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>NSScreenCaptureUsageDescription</key>
-    <string>OS Drop captures a one-shot snapshot of the desktop behind the drop zone so the liquid refraction matches your wallpaper and windows without continuous recording.</string>
 </dict>
 </plist>
 PLIST

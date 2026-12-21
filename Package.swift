@@ -33,7 +33,7 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit"),
-                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("ImageIO"),
                 .linkedFramework("ServiceManagement")
             ]
         ),

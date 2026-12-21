@@ -1,34 +1,90 @@
 import AppKit
 import OSDropCore
 
-/// One logical display owns its window, textures and in-flight captures.
+/// One logical display owns its window, wallpaper and in-flight decode.
 /// Uploads, input monitors, and settings are shared by the application.
 @MainActor
-final class DisplayWell {
+final class DisplayWell: ObservableObject {
+    enum WallpaperState { case glass, wallpaper, unavailable }
+
     let displayID: CGDirectDisplayID
     var screen: NSScreen
     let panel: DropPanel
-    let backdrop: BackdropCaptureService
     let hud = WhisperHUDPanel()
     var isVisible = false
     var isDragging = false
-    var isRefreshing = false
-    var needsPostDragRefresh = false
+    var layoutID: UUID?
+    @Published private(set) var wallpaperState: WallpaperState = .glass
+
+    private let wallpaperSource: @MainActor (NSScreen) -> WallpaperSource?
+    private let loader: any WallpaperLoading
+    private var wallpaperTask: Task<Void, Never>?
 
     var view: MercuryWellView { panel.mercuryView }
     var corner: DropCorner {
         .nearest(to: CGPoint(x: panel.frame.midX, y: panel.frame.midY), in: screen.visibleFrame)
     }
 
-    init(displayID: CGDirectDisplayID, screen: NSScreen, preferences: DropPreferences,
-         backdrop: BackdropCaptureService) {
+    init(
+        displayID: CGDirectDisplayID, screen: NSScreen, preferences: DropPreferences,
+        wallpaperSource: @escaping @MainActor (NSScreen) -> WallpaperSource? = { WallpaperSource.current(on: $0) },
+        loader: any WallpaperLoading = WallpaperLoader()
+    ) {
         self.displayID = displayID
         self.screen = screen
-        self.backdrop = backdrop
+        self.wallpaperSource = wallpaperSource
+        self.loader = loader
         panel = DropPanel(frame: preferences.windowFrame(
             displayID: displayID, screenFrame: screen.frame, visibleFrame: screen.visibleFrame
         ))
-        backdrop.isTextureBusy = { [weak view] texture in view?.isTextureInUse(texture) ?? false }
+    }
+
+    func showGlass() {
+        wallpaperTask?.cancel()
+        wallpaperTask = nil
+        view.applyWallpaper(nil)
+        if wallpaperState != .glass { wallpaperState = .glass }
+    }
+
+    private var restingOnDesktop: Bool {
+        isVisible && !isDragging && layoutID == nil && panel.level.rawValue < NSWindow.Level.normal.rawValue
+    }
+
+    private func wallpaperRequest() -> WallpaperRequest? {
+        guard restingOnDesktop, panel.screen?.displayID == displayID else { return nil }
+        guard let source = wallpaperSource(screen) else {
+            wallpaperState = .unavailable
+            return nil
+        }
+        return WallpaperRequest(
+            source: source, screenFrame: screen.frame,
+            windowFrame: panel.frame, backingScale: screen.backingScaleFactor
+        )
+    }
+
+    func refreshWallpaper(enabled: Bool, delay: Duration = .zero) {
+        showGlass()
+        guard enabled, restingOnDesktop else { return }
+        wallpaperTask = Task { [weak self, loader] in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            // A slow file read must not retain a disconnected display's panel.
+            guard !Task.isCancelled, let request = self?.wallpaperRequest() else { return }
+            let bitmap = await loader.load(request)
+            guard !Task.isCancelled, let self, self.restingOnDesktop,
+                  self.panel.screen?.displayID == self.displayID,
+                  self.screen.frame == request.screenFrame,
+                  self.panel.frame == request.windowFrame,
+                  self.screen.backingScaleFactor == request.backingScale else { return }
+            guard let bitmap, let device = self.view.device,
+                  let texture = bitmap.makeTexture(device: device) else {
+                self.wallpaperState = .unavailable
+                return
+            }
+            self.view.applyWallpaper(WallpaperFrame(
+                texture: texture, displayID: self.displayID, windowFrame: request.windowFrame, luma: bitmap.luma
+            ))
+            self.wallpaperState = .wallpaper
+        }
     }
 
     func move(to origin: CGPoint) {
@@ -48,12 +104,10 @@ final class DisplayWell {
 
     func remove() {
         isVisible = false
-        isRefreshing = false
-        backdrop.onBackdropUpdated = nil
-        backdrop.cancelPendingCaptures()
+        layoutID = nil
         view.interactionDelegate = nil
         view.setPresentation(visible: false, reduceMotion: false)
-        view.applyBackdropFrame(nil)
+        showGlass()
         hud.hide(immediate: true)
         panel.orderOut(nil)
     }

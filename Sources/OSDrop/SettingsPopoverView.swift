@@ -70,9 +70,9 @@ final class SettingsController: ObservableObject {
     var onRendererSettingsChanged: (() -> Void)?
     var onCornerChanged: (() -> Void)?
     var onBackdropModeChanged: (() -> Void)?
+    var onRetryWallpaper: ((DisplayWell) -> Void)?
     var onWindowLayerChanged: (() -> Void)?
     var onMenuBarVisibilityChanged: (() -> Void)?
-    var onRefreshBackdrop: (() -> Void)?
     var onRetryDrop: ((DropRecord, LegacyRetryConfirmation?) -> Void)?
     var hasActiveUploads: (() -> Bool)?
     var currentUpload: (() -> Task<Void, Never>?)?
@@ -487,8 +487,7 @@ final class SettingsController: ObservableObject {
 struct SettingsPopoverView: View {
     @ObservedObject var controller: SettingsController
     @ObservedObject var prefs: DropPreferences
-    @ObservedObject var backdrop: BackdropCaptureService
-    private let well: DisplayWell
+    @ObservedObject private var well: DisplayWell
 
     @FocusState private var isURLFieldFocused: Bool
     @FocusState private var isSigningKeyFocused: Bool
@@ -518,7 +517,6 @@ struct SettingsPopoverView: View {
         self.controller = controller
         self.prefs = controller.preferences
         self.well = well
-        self.backdrop = well.backdrop
     }
 
     var body: some View {
@@ -1264,6 +1262,21 @@ struct SettingsPopoverView: View {
 
     // MARK: - Appearance Pane
 
+    private var blendDescription: String {
+        if prefs.backdropMode == .glass {
+            return prefs.showBlendMigrationNotice
+                ? "Glass replaces screen snapshots. Wallpaper now uses a static image."
+                : "See through the well as windows move behind it."
+        }
+        if prefs.windowLayer == .floating {
+            return "Set Float to When dragging or Never to use Wallpaper."
+        }
+        if well.wallpaperState == .unavailable {
+            return "Using Glass. No matching static wallpaper is available on this display."
+        }
+        return "Bends the wallpaper at rest. Uses Glass while floating."
+    }
+
     private var appearancePane: some View {
         let position = prefs.position(displayID: well.displayID, screenFrame: well.screen.frame)
         return ScrollView(.vertical, showsIndicators: false) {
@@ -1280,7 +1293,7 @@ struct SettingsPopoverView: View {
 
                 MacGroupedCard {
                     VStack(spacing: 0) {
-                        // Blend row (+ help text & inline Screen Recording grant prompt when needed)
+                        // Blend
                         VStack(alignment: .leading, spacing: 0) {
                             HStack(spacing: 10) {
                                 Text("Blend")
@@ -1296,37 +1309,30 @@ struct SettingsPopoverView: View {
                                     Text(mode.title)
                                 }
                                 .onChange(of: prefs.backdropMode) { _, _ in
+                                    prefs.dismissBlendMigrationNotice()
                                     controller.onBackdropModeChanged?()
                                 }
                             }
                             .frame(height: 22)
 
-                            Text(prefs.backdropMode.subtitle)
+                            Text(blendDescription)
                                 .font(.system(size: 11))
                                 .foregroundStyle(PopoverTheme.textSubtle)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.leading, 96)
                                 .padding(.top, 4)
 
-                            if !backdrop.hasPermission && prefs.backdropMode != .directWallpaper {
-                                HStack(spacing: 6) {
-                                    Text("Needs Screen Recording")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(PopoverTheme.guideAmber.opacity(0.85))
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    Button("Grant…") {
-                                        backdrop.requestPermissionAndOpenSettings()
-                                    }
+                            if prefs.backdropMode == .wallpaper && well.wallpaperState == .unavailable {
+                                Button("Retry Wallpaper") { controller.onRetryWallpaper?(well) }
                                     .buttonStyle(.plain)
                                     .focusEffectDisabled()
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(PopoverTheme.accentBlue)
-                                }
-                                .padding(.leading, 96)
-                                .padding(.top, 3)
+                                    .padding(.leading, 96)
+                                    .padding(.top, 3)
                             }
                         }
+                        .onDisappear { prefs.dismissBlendMigrationNotice() }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
 
@@ -1394,9 +1400,8 @@ struct SettingsPopoverView: View {
 
                         rowDivider
 
-                        // Concave pull slider row
                         sliderRow(
-                            title: "Concave pull",
+                            title: "Depth",
                             value: $prefs.gravity,
                             range: 0.4...1.8,
                             step: 0.05,
@@ -1413,7 +1418,7 @@ struct SettingsPopoverView: View {
                     .foregroundStyle(PopoverTheme.textSecondary)
                     .padding(.top, 8)
 
-                // System & Updates cards sit cleanly below the initial 510pt fold
+                // System settings
                 MacGroupedCard {
                     VStack(spacing: 0) {
                         HStack {
@@ -1460,28 +1465,6 @@ struct SettingsPopoverView: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-
-                        rowDivider
-
-                        HStack {
-                            Text("Blend status")
-                                .font(.system(size: 13))
-                                .foregroundStyle(PopoverTheme.textRow)
-                            Spacer()
-                            Text(backdrop.status.label)
-                                .font(.system(size: 11))
-                                .foregroundStyle(PopoverTheme.textSecondary)
-                            Button("Refresh") {
-                                controller.onRefreshBackdrop?()
-                            }
-                            .buttonStyle(.plain)
-                            .focusEffectDisabled()
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(PopoverTheme.accentBlue)
-                            .padding(.leading, 6)
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 32)
                     }
                 }
                 .padding(.top, 20)
@@ -2337,7 +2320,7 @@ private struct AppearanceDesktopPreview: View {
             .frame(height: canvasHeight)
             .clipped()
 
-            // Clean position caption bar (Screen Recording prompt lives under Backdrop row)
+            // Position caption
             HStack {
                 Text(isCustomPosition ? "Custom position" : corner.sentenceLabel)
                     .font(.system(size: 11, weight: .medium))

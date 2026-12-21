@@ -2,7 +2,7 @@
 
 A translucent macOS desktop drop zone for **Laravel OS**, built with native Swift, AppKit, and Metal.
 
-Renders a concave refractive liquid-glass drop zone that bends the desktop behind it in real time, collapses into dark liquid mercury when you drag files over, and streams drops straight into your Laravel OS **Inbox** over OAuth 2.1 + PKCE.
+Drag a file over the glass well on any display. It turns dark as you approach, shows upload progress around the rim, and ripples when the file reaches your Laravel OS **Inbox**.
 
 <p align="center">
   <picture>
@@ -23,11 +23,11 @@ OS Drop checks GitHub Releases (`latest.json`) automatically in the background, 
 
 ## Features
 
-- **Liquid-Glass Metal Shader**: Concave meniscus refraction, inverted inner-wall silver catchlight, smooth 140ms backdrop crossfade, magnetic cursor tracking, dark mercury collapse on drag, orbital upload progress ring, and completion ripple.
-- **Zero Persistent Recording Indicator**: Uses macOS 14's one-shot `SCScreenshotManager.captureImage` cropped tightly around OS Drop at full 2× Retina sharpness (never a continuous `SCStream`), with off-thread rasterization and a reusable pool of up to six Metal textures. Without permission, OS Drop shows transparent glass.
-- **Idle power use**: The well stops animating when it settles. Hovering, dragging, uploading, and backdrop changes wake it up. With Reduce Motion enabled, it draws on demand without animations.
+- **Glass** is the default. The desktop and windows show through the well as they change. Adjust **Depth** in **Appearance** to change the shading and highlights. OS Drop takes no screenshots, requires no Screen Recording permission, and never polls your window list.
+- **Wallpaper** bends a static image from your desktop wallpaper file. The well switches to Glass while floating above windows, moving, or changing Spaces. If OS Drop can’t match the image to a display, that display uses Glass.
+- **Idle power use** stays low because the well stops animating when it settles. With Reduce Motion enabled, it draws on demand without animations.
 - **Laravel OS OAuth 2.1 + PKCE Sign-In**: Enter your Laravel OS URL and click **Sign in with Laravel OS** — uses RFC 7591 Dynamic Client Registration + RFC 8252 loopback callback (`127.0.0.1`), confirms Inbox access through `/api/me`, stores the revocable Bearer token in the **macOS login keychain**, and streams dropped files directly into your **Inbox** (with custom HMAC-SHA256 webhook mode also available under *Use custom webhook*).
-- **Native macOS UX**: Zero Dock icon and zero menu bar icon by default (just the gravity well; optional menu bar icon toggle in **Appearance**), borderless non-activating `NSPanel`, drag-anywhere placement plus 4-corner snap presets in **Appearance**, **Float** modes (**Always / When dragging / Never**), **Blend** modes (**Screen / Wallpaper / File**), floating Settings popover, and Launch at Login (`SMAppService`).
+- **Appearance** lets you position each well independently, choose when it floats (**Always**, **When dragging**, or **Never**), show a menu bar icon, and launch at login.
 - **Signed Auto-Updater**: Checks `latest.json` on GitHub Releases, verifies SHA-256 checksum, macOS code signature (`codesign --verify --deep --strict`), bundle identifier (`com.aarondfrancis.osdrop`), version, and Apple Developer Team ID before atomically swapping the `.app` bundle. OS Drop waits for the new app to launch and restores the previous copy if startup fails. Use the DMG for manual updates from an ad-hoc build.
 
 ## Retrying a drop

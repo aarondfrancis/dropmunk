@@ -85,6 +85,10 @@ public enum WindowLayerMode: String, CaseIterable, Codable, Identifiable, Sendab
 
     public var id: String { rawValue }
 
+    public func floats(draggingFiles: Bool) -> Bool {
+        self == .floating || (self == .autoFloat && draggingFiles)
+    }
+
     public var title: String {
         switch self {
         case .floating: return "Always"
@@ -103,25 +107,15 @@ public enum WindowLayerMode: String, CaseIterable, Codable, Identifiable, Sendab
 }
 
 public enum BackdropMode: String, CaseIterable, Codable, Identifiable, Sendable {
-    case snapshotAll = "snapshot_all"
-    case snapshotWallpaper = "snapshot_wallpaper"
-    case directWallpaper = "direct_wallpaper"
+    case glass
+    case wallpaper
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .snapshotAll: return "Screen"
-        case .snapshotWallpaper: return "Wallpaper"
-        case .directWallpaper: return "File"
-        }
-    }
-
-    public var subtitle: String {
-        switch self {
-        case .snapshotAll: return "Blends windows and wallpaper under the well."
-        case .snapshotWallpaper: return "Blends your desktop wallpaper only."
-        case .directWallpaper: return "Reads wallpaper file directly (no permission)."
+        case .glass: return "Glass"
+        case .wallpaper: return "Wallpaper"
         }
     }
 }
@@ -250,6 +244,7 @@ public final class DropPreferences: ObservableObject {
     @Published public var backdropMode: BackdropMode {
         didSet { defaults.set(backdropMode.rawValue, forKey: Keys.backdropMode) }
     }
+    @Published public private(set) var showBlendMigrationNotice: Bool
     @Published public var showMenuBarIcon: Bool {
         didSet { defaults.set(showMenuBarIcon, forKey: Keys.showMenuBarIcon) }
     }
@@ -283,6 +278,7 @@ public final class DropPreferences: ObservableObject {
         static let ambientSpeed = "osdrop.ambientSpeed"
         static let windowLayer = "osdrop.windowLayer"
         static let backdropMode = "osdrop.backdropMode"
+        static let showBlendMigrationNotice = "osdrop.showBlendMigrationNotice"
         static let showMenuBarIcon = "osdrop.showMenuBarIcon"
         static let recentDrops = "osdrop.recentDrops"
     }
@@ -357,10 +353,29 @@ public final class DropPreferences: ObservableObject {
             : 1.0
 
         self.windowLayer = WindowLayerMode(rawValue: defaults.string(forKey: Keys.windowLayer) ?? "") ?? .autoFloat
-        self.backdropMode = BackdropMode(rawValue: defaults.string(forKey: Keys.backdropMode) ?? "") ?? .snapshotAll
+        let savedMode = defaults.string(forKey: Keys.backdropMode)
+        // The old Wallpaper option captured the screen. Only File read a static image.
+        switch savedMode {
+        case "snapshot_all", "snapshot_wallpaper":
+            self.backdropMode = .glass
+            defaults.set(BackdropMode.glass.rawValue, forKey: Keys.backdropMode)
+            defaults.set(true, forKey: Keys.showBlendMigrationNotice)
+        case "direct_wallpaper":
+            self.backdropMode = .wallpaper
+            defaults.set(BackdropMode.wallpaper.rawValue, forKey: Keys.backdropMode)
+        default:
+            self.backdropMode = savedMode.flatMap(BackdropMode.init(rawValue:)) ?? .glass
+        }
+        self.showBlendMigrationNotice = defaults.bool(forKey: Keys.showBlendMigrationNotice)
         self.showMenuBarIcon = defaults.bool(forKey: Keys.showMenuBarIcon)
 
         loadHistory()
+    }
+
+    public func dismissBlendMigrationNotice() {
+        guard showBlendMigrationNotice else { return }
+        showBlendMigrationNotice = false
+        defaults.removeObject(forKey: Keys.showBlendMigrationNotice)
     }
 
     /// Retry the original read first. Only undecodable JSON can be reset,
