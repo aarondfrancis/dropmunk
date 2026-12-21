@@ -36,6 +36,46 @@ final class DropHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testDisplaysKeepSeparateCustomPositionsAndSnappedCornersAcrossLaunches() throws {
+        let (_, defaults, prefs) = try fixture()
+        let left = CGRect(x: -1365, y: 0, width: 1365, height: 2048)
+        let main = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        prefs.saveCustomOrigin(CGPoint(x: -1150, y: 220), displayID: 41, screenFrame: left)
+        prefs.saveCustomOrigin(CGPoint(x: 760, y: 100), displayID: 42, screenFrame: main)
+        let restored = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+        XCTAssertEqual(restored.position(displayID: 41, screenFrame: left).offset, CGPoint(x: 215, y: 220))
+        XCTAssertEqual(restored.position(displayID: 42, screenFrame: main).offset, CGPoint(x: 760, y: 100))
+        restored.selectCorner(.bottomRight, displayID: 41)
+        let snapped = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+        XCTAssertEqual(snapped.windowFrame(displayID: 41, screenFrame: left, visibleFrame: left),
+                       DropCorner.bottomRight.windowFrame(size: 148, inset: 24, in: left))
+        XCTAssertEqual(snapped.windowFrame(displayID: 42, screenFrame: main, visibleFrame: main).origin,
+                       CGPoint(x: 760, y: 100))
+    }
+
+    @MainActor
+    func testLegacyPlacementIsUsedOnlyOnItsOriginalDisplay() throws {
+        let (_, defaults, _) = try fixture()
+        let main = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        let left = CGRect(x: -1365, y: 0, width: 1365, height: 2048)
+        defaults.set(-1220, forKey: "osdrop.customOriginX")
+        defaults.set(340, forKey: "osdrop.customOriginY")
+        let untagged = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+        XCTAssertNil(untagged.position(displayID: 42, screenFrame: main).offset)
+        XCTAssertEqual(untagged.position(displayID: 41, screenFrame: left).offset, CGPoint(x: 145, y: 340))
+
+        defaults.set(41, forKey: "osdrop.customDisplayID")
+        defaults.set(145, forKey: "osdrop.displayOffsetX")
+        defaults.set(340, forKey: "osdrop.displayOffsetY")
+        let tagged = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+        // The old display is now primary and the other occupies its former coordinates.
+        XCTAssertEqual(tagged.position(displayID: 41, screenFrame: main).offset, CGPoint(x: 145, y: 340))
+        XCTAssertNil(tagged.position(displayID: 42, screenFrame: left).offset)
+        tagged.selectCorner(.topLeft, displayID: 41)
+        XCTAssertNil(tagged.position(displayID: 41, screenFrame: main).offset)
+    }
+
+    @MainActor
     func testActiveBatchSurvivesHistoryLimitClearAndRestart() throws {
         let (dir, defaults, prefs) = try fixture()
         let jobs = try prefs.acceptDrops((0..<55).map { .file(dir.appendingPathComponent("\($0).pdf")) })

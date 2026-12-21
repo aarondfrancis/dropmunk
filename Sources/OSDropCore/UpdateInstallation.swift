@@ -48,6 +48,21 @@ extension AppUpdater {
         }
     }
 
+    private static func installMarker(for app: URL) -> URL {
+        app.deletingLastPathComponent().appendingPathComponent(".\(app.lastPathComponent).install.lock")
+    }
+
+    /// The running updater keeps its PID beside the app until the new process
+    /// finishes launching. Older releases already write this marker.
+    public static func installingProcessID(for app: URL) -> pid_t? {
+        let marker = installMarker(for: app)
+        guard let values = try? marker.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, let size = values.fileSize, (1...32).contains(size),
+              let raw = try? String(contentsOf: marker, encoding: .utf8),
+              let pid = pid_t(raw.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return nil }
+        return pid
+    }
+
     /// The shell installer uses the same directory lock. RENAME_SWAP exchanges both
     /// names in one filesystem operation. Keep the old app until startup succeeds.
     static func atomicSwapApp(
@@ -60,7 +75,7 @@ extension AppUpdater {
         let fm = FileManager.default
         let parent = destination.deletingLastPathComponent()
         let name = destination.lastPathComponent
-        let lockURL = parent.appendingPathComponent(".\(name).install.lock")
+        let lockURL = installMarker(for: destination)
         let busy = AppUpdaterError.installFailed(
             "Could not lock \(destination.path). Check write access or wait for another install to finish."
         )
@@ -71,8 +86,7 @@ extension AppUpdater {
         defer { close(descriptor) }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw busy }
         if fm.fileExists(atPath: lockURL.path) {
-            guard let raw = try? String(contentsOf: lockURL, encoding: .utf8),
-                  let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0,
+            guard let pid = installingProcessID(for: destination),
                   kill(pid, 0) != 0, errno == ESRCH else { throw busy }
             try fm.removeItem(at: lockURL)
         }

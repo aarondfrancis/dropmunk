@@ -1,7 +1,7 @@
 import AppKit
 
-/// AppKit supplies the region on the main actor. Copy and filter the window
-/// list off that actor, with at most one scan running and one pending.
+/// All displays share one timer and one window-list read. Only a well whose
+/// overlapping windows changed needs a new snapshot.
 @MainActor
 final class WindowOverlapWatcher {
     struct Window: Equatable, Sendable {
@@ -9,39 +9,41 @@ final class WindowOverlapWatcher {
         let bounds: CGRect
     }
 
-    typealias ReadWindows = @Sendable (CGRect) async -> [Window]?
+    typealias ReadWindows = @Sendable () async -> [Window]?
     private let readWindows: ReadWindows
-    var onChange: (() -> Void)?
+    var onChange: ((CGDirectDisplayID) -> Void)?
     private var timer: Timer?
-    private var region: CGRect?
-    private var previous: [Window]?
+    private var regions: [CGDirectDisplayID: CGRect] = [:]
+    private var previous: [CGDirectDisplayID: [Window]] = [:]
     private var generation: UInt64 = 0
     private var scanning = false
     private var pending = false
     private var lastMotion: CFTimeInterval = 0
     private var lastScan: CFTimeInterval = 0
 
-    init(readWindows: @escaping ReadWindows = { WindowOverlapWatcher.windows(overlapping: $0) }) {
+    init(readWindows: @escaping ReadWindows = { WindowOverlapWatcher.windows() }) {
         self.readWindows = readWindows
     }
 
-    func watch(_ frame: CGRect?) {
-        let next = frame.flatMap { frame -> CGRect? in
-            guard let primary = NSScreen.screens.first else { return nil }
-            return CGRect(
-                x: frame.minX, y: primary.frame.maxY - frame.maxY, width: frame.width, height: frame.height
-            ).insetBy(dx: -36, dy: -36)
+    func watch(_ frames: [CGDirectDisplayID: CGRect]) {
+        let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
+        let next = frames.mapValues { frame in
+            CGRect(x: frame.minX, y: primaryTop - frame.maxY, width: frame.width, height: frame.height)
+                .insetBy(dx: -36, dy: -36)
         }
-        guard next != region else { return }
+        guard next != regions else { return }
         generation &+= 1
-        region = next
-        previous = nil
+        previous = previous.filter { next[$0.key] == regions[$0.key] }
+        regions = next
         pending = false
-        timer?.invalidate()
-        timer = nil
-        guard next != nil else { return }
+        guard !regions.isEmpty else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
 
         scan()
+        guard timer == nil else { return }
         // Workspace events and drags handle interactive changes. This catches
         // geometry changes with no corresponding mouse or workspace event.
         let fallback = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -52,7 +54,7 @@ final class WindowOverlapWatcher {
     }
 
     func scan(duringDrag: Bool = false) {
-        guard let region else { return }
+        guard !regions.isEmpty else { return }
         let now = CACurrentMediaTime()
         if duringDrag {
             let interval: CFTimeInterval = now - lastMotion < 0.25 ? 1 / 80 : 1 / 15
@@ -65,18 +67,20 @@ final class WindowOverlapWatcher {
         lastScan = now
         scanning = true
         let stamp = generation
-        Task { [weak self, readWindows] in
-            let windows = await Task.detached(priority: duringDrag ? .userInitiated : .utility) {
-                await readWindows(region)
+        Task { [weak self, readWindows, regions] in
+            let result = await Task.detached(priority: duringDrag ? .userInitiated : .utility) {
+                await readWindows().map { windows in
+                    regions.mapValues { region in windows.filter { $0.bounds.intersects(region) } }
+                }
             }.value
             guard let self else { return }
             self.scanning = false
-            if stamp == self.generation, let windows {
-                let changed = self.previous != nil && windows != self.previous
-                self.previous = windows
-                if changed {
+            if stamp == self.generation, let result {
+                let changed = result.keys.filter { self.previous[$0] != nil && self.previous[$0] != result[$0] }
+                self.previous = result
+                for displayID in changed {
                     self.lastMotion = CACurrentMediaTime()
-                    self.onChange?()
+                    self.onChange?(displayID)
                 }
             }
             if self.pending {
@@ -86,7 +90,7 @@ final class WindowOverlapWatcher {
         }
     }
 
-    private nonisolated static func windows(overlapping region: CGRect) -> [Window]? {
+    private nonisolated static func windows() -> [Window]? {
         guard let list = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
         ) as? [[String: Any]] else { return nil }
@@ -101,8 +105,7 @@ final class WindowOverlapWatcher {
                   (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
                   let id = info[kCGWindowNumber as String] as? Int,
                   let value = info[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: value),
-                  bounds.intersects(region) else { return nil }
+                  let bounds = CGRect(dictionaryRepresentation: value) else { return nil }
             return Window(id: id, bounds: bounds)
         }
     }

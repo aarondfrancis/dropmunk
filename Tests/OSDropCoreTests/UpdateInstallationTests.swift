@@ -33,6 +33,7 @@ final class UpdateInstallationTests: XCTestCase {
         let target = old
         try await AppUpdater.atomicSwapApp(extractedApp: new, destination: target, verifyStaged: { _ in }) { installed in
             XCTAssertEqual(installed, target)
+            XCTAssertEqual(AppUpdater.installingProcessID(for: installed), getpid())
             let parent = installed.deletingLastPathComponent()
             let items = try FileManager.default.contentsOfDirectory(atPath: parent.path)
             let directory = try XCTUnwrap(items.first { $0.contains(".updating-") })
@@ -40,6 +41,7 @@ final class UpdateInstallationTests: XCTestCase {
             XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "OS Drop.app")
             XCTAssertTrue(items.contains(lock.lastPathComponent))
         }
+        XCTAssertNil(AppUpdater.installingProcessID(for: target))
         XCTAssertEqual(try String(contentsOf: target.appendingPathComponent("Contents/version"), encoding: .utf8), "Replacement.app")
         XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: root.path)), [old.lastPathComponent, new.lastPathComponent])
     }

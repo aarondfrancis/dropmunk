@@ -24,15 +24,15 @@ struct MercuryUniforms {
 @MainActor
 protocol MercuryWellInteractionDelegate: AnyObject {
     @discardableResult
-    func mercuryViewDidReceiveFiles(_ items: [DroppedFileItem]) -> Bool
-    func mercuryViewDidRequestSettings(from view: NSView)
-    func mercuryViewDidBeginDragMove()
-    func mercuryViewDidMove(to origin: CGPoint)
-    func mercuryViewDidEndDragMove()
-    func mercuryViewDragEntered()
-    func mercuryViewDragExited()
-    func mercuryViewDragEnded()
-    func mercuryViewHoverChanged(_ hovered: Bool)
+    func mercuryView(_ view: MercuryWellView, didReceive items: [DroppedFileItem]) -> Bool
+    func mercuryViewDidRequestSettings(from view: MercuryWellView)
+    func mercuryViewDidBeginDragMove(_ view: MercuryWellView)
+    func mercuryView(_ view: MercuryWellView, didMoveTo origin: CGPoint)
+    func mercuryViewDidEndDragMove(_ view: MercuryWellView)
+    func mercuryViewDragEntered(_ view: MercuryWellView)
+    func mercuryViewDragExited(_ view: MercuryWellView)
+    func mercuryViewDragEnded(_ view: MercuryWellView)
+    func mercuryView(_ view: MercuryWellView, hoverChanged hovered: Bool)
 }
 
 @MainActor
@@ -329,7 +329,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     override func mouseEntered(with event: NSEvent) {
         targetHover = 1.0
         updateCursor(fromWindowPoint: event.locationInWindow)
-        interactionDelegate?.mercuryViewHoverChanged(true)
+        interactionDelegate?.mercuryView(self, hoverChanged: true)
         updateFrameRateMode()
     }
 
@@ -341,7 +341,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     override func mouseExited(with event: NSEvent) {
         targetHover = 0.0
         cursorTarget = SIMD2<Float>(0, 0)
-        interactionDelegate?.mercuryViewHoverChanged(false)
+        interactionDelegate?.mercuryView(self, hoverChanged: false)
         updateFrameRateMode()
     }
 
@@ -367,18 +367,18 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         let dy = cur.y - startPt.y
         if !didDragWindow && hypot(dx, dy) > 4 {
             didDragWindow = true
-            interactionDelegate?.mercuryViewDidBeginDragMove()
+            interactionDelegate?.mercuryViewDidBeginDragMove(self)
             updateFrameRateMode()
         }
         if didDragWindow {
-            interactionDelegate?.mercuryViewDidMove(to: CGPoint(x: orig.x + dx, y: orig.y + dy))
+            interactionDelegate?.mercuryView(self, didMoveTo: CGPoint(x: orig.x + dx, y: orig.y + dy))
         }
     }
 
     override func mouseUp(with event: NSEvent) {
         if didDragWindow {
             didDragWindow = false
-            interactionDelegate?.mercuryViewDidEndDragMove()
+            interactionDelegate?.mercuryViewDidEndDragMove(self)
             updateFrameRateMode()
         }
         dragStartScreenPoint = nil
@@ -415,7 +415,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             endDropHover(ended: false)
             return []
         }
-        if targetDrag == 0 { interactionDelegate?.mercuryViewDragEntered() }
+        if targetDrag == 0 { interactionDelegate?.mercuryViewDragEntered(self) }
         targetDrag = 1.0
         updateCursor(fromWindowPoint: sender.draggingLocation)
         updateFrameRateMode()
@@ -423,11 +423,11 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     private func endDropHover(ended: Bool) {
-        defer { if ended { interactionDelegate?.mercuryViewDragEnded() } }
+        defer { if ended { interactionDelegate?.mercuryViewDragEnded(self) } }
         guard targetDrag > 0 else { return }
         targetDrag = 0
         cursorTarget = .zero
-        interactionDelegate?.mercuryViewDragExited()
+        interactionDelegate?.mercuryViewDragExited(self)
         updateFrameRateMode()
     }
 
@@ -458,7 +458,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         }
 
         guard !items.isEmpty else { return false }
-        return interactionDelegate?.mercuryViewDidReceiveFiles(items) ?? false
+        return interactionDelegate?.mercuryView(self, didReceive: items) ?? false
     }
 
     // MARK: - MTKViewDelegate

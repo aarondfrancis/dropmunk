@@ -86,20 +86,46 @@ final class PopoverAnchorPanel: NSPanel {
 
 // MARK: - Unobtrusive Floating Whisper Pill HUD
 
-enum WhisperTone: Equatable {
-    case neutral
-    case drag
+enum WhisperKind: Equatable {
+    case hover
+    case drag(allowed: Bool)
     case uploading
     case success
     case error
 
+    var isHint: Bool {
+        switch self {
+        case .hover, .drag: return true
+        case .uploading, .success, .error: return false
+        }
+    }
+
+    func canReplace(_ current: WhisperKind) -> Bool {
+        switch self {
+        case .hover: return current == .hover
+        case .drag: return current.isHint
+        case .uploading, .success, .error: return true
+        }
+    }
+
+    // Tracking areas can disappear without sending mouseExited (for example
+    // when an auto-floating well goes back behind a window after a drop).
+    var lifetime: Duration? {
+        switch self {
+        case .hover, .success: return .milliseconds(2400)
+        case .drag: return .seconds(5)
+        case .uploading: return nil
+        case .error: return .seconds(4)
+        }
+    }
+
     var dotColor: Color {
         switch self {
-        case .neutral: return Color(red: 0.52, green: 0.70, blue: 1.0)
-        case .drag: return .white
+        case .hover: return Color(red: 0.52, green: 0.70, blue: 1.0)
+        case .drag(true): return .white
         case .uploading: return Color(red: 0.58, green: 0.78, blue: 1.0)
         case .success: return Color(red: 0.32, green: 0.82, blue: 0.60)
-        case .error: return Color(red: 0.94, green: 0.43, blue: 0.43)
+        case .error, .drag(false): return Color(red: 0.94, green: 0.43, blue: 0.43)
         }
     }
 }
@@ -107,14 +133,14 @@ enum WhisperTone: Equatable {
 private struct WhisperPillView: View {
     let text: String
     let meta: String
-    let tone: WhisperTone
+    let kind: WhisperKind
 
     var body: some View {
         HStack(spacing: 7) {
             Circle()
-                .fill(tone.dotColor)
+                .fill(kind.dotColor)
                 .frame(width: 6, height: 6)
-                .shadow(color: tone.dotColor.opacity(0.65), radius: 3)
+                .shadow(color: kind.dotColor.opacity(0.65), radius: 3)
 
             Text(text)
                 .font(.system(size: 11.5, weight: .medium))
@@ -148,13 +174,13 @@ private struct WhisperPillView: View {
 final class WhisperHUDPanel: NSPanel {
     private static let shadowInset: CGFloat = 24
     private let hosting: NSHostingView<WhisperPillView>
-    private var hideWorkItem: DispatchWorkItem?
-    private var lastContent: (text: String, meta: String, tone: WhisperTone)?
+    private var dismissal: Task<Void, Never>?
+    private(set) var current: (text: String, meta: String, kind: WhisperKind)?
     private var lastAnchorFrame: CGRect = .zero
     private var lastCorner: DropCorner?
 
     init() {
-        self.hosting = NSHostingView(rootView: WhisperPillView(text: "", meta: "", tone: .neutral))
+        self.hosting = NSHostingView(rootView: WhisperPillView(text: "", meta: "", kind: .hover))
         super.init(
             contentRect: CGRect(x: 0, y: 0, width: 240, height: 76),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -172,27 +198,28 @@ final class WhisperHUDPanel: NSPanel {
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         hosting.layer?.isOpaque = false
         contentView = hosting
-        alphaValue = 0
+        hosting.alphaValue = 0
     }
 
     func show(
         text: String,
         meta: String = "",
-        tone: WhisperTone = .neutral,
+        kind: WhisperKind,
         anchoredTo panelFrame: CGRect,
-        corner: DropCorner,
-        autoHideAfter delay: TimeInterval? = nil
+        corner: DropCorner
     ) {
-        hideWorkItem?.cancel()
+        // A late tracking event must never replace upload feedback or cancel its timeout.
+        if let current, !kind.canReplace(current.kind) { return }
 
-        let contentChanged = lastContent?.text != text || lastContent?.meta != meta || lastContent?.tone != tone
+        let contentChanged = current?.text != text || current?.meta != meta || current?.kind != kind
         let geometryChanged = lastAnchorFrame != panelFrame || lastCorner != corner
+        let reveal = current == nil || !isVisible
 
         if contentChanged {
-            hosting.rootView = WhisperPillView(text: text, meta: meta, tone: tone)
+            hosting.rootView = WhisperPillView(text: text, meta: meta, kind: kind)
             hosting.invalidateIntrinsicContentSize()
             hosting.layoutSubtreeIfNeeded()
-            lastContent = (text, meta, tone)
+            current = (text, meta, kind)
         }
 
         if contentChanged || geometryChanged || !isVisible {
@@ -228,43 +255,59 @@ final class WhisperHUDPanel: NSPanel {
             lastCorner = corner
         }
 
-        let needsFadeIn = !isVisible || alphaValue < 0.99
-        if !isVisible {
-            orderFrontRegardless()
-        }
-        if needsFadeIn {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
-                animator().alphaValue = 1.0
+        if reveal {
+            if !isVisible { orderFrontRegardless() }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.18
+                hosting.animator().alphaValue = 1
             }
         }
 
-        if let delay {
-            let work = DispatchWorkItem { [weak self] in
+        // Repeated mouse-enter events must not extend the lifetime of a hint.
+        guard contentChanged || !kind.isHint else { return }
+        dismissal?.cancel()
+        dismissal = nil
+        if let lifetime = kind.lifetime {
+            dismissal = Task { [weak self] in
+                do { try await Task.sleep(for: lifetime) } catch { return }
+                guard !Task.isCancelled else { return }
                 self?.hide()
             }
-            hideWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
+    }
+
+    func hideHover() {
+        if current?.kind == .hover { hide() }
+    }
+
+    func hideHint(immediate: Bool = false) {
+        guard current?.kind.isHint == true else { return }
+        hide(immediate: immediate)
     }
 
     func hide(immediate: Bool = false) {
-        hideWorkItem?.cancel()
-        if immediate {
-            alphaValue = 0
+        guard current != nil || immediate else { return }
+        current = nil
+        dismissal?.cancel()
+        dismissal = nil
+        if immediate || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            hosting.alphaValue = 0
             orderOut(nil)
             return
         }
-        guard alphaValue > 0.01 else { return }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.22
-            animator().alphaValue = 0
+
+        // The pointer may have left while the fade-in was still at zero.
+        // Always finish the dismissal unless another message has taken over.
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.22
+            hosting.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             Task { @MainActor in
-                if self?.alphaValue == 0 {
-                    self?.orderOut(nil)
-                }
+                guard let self, self.current == nil else { return }
+                self.orderOut(nil)
             }
         })
     }
+
+    deinit { dismissal?.cancel() }
 }

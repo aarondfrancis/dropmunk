@@ -119,7 +119,7 @@ final class SettingsControllerTests: XCTestCase {
             configuration: config
         )
         return SettingsController(
-            preferences: prefs, backdrop: BackdropCaptureService(device: nil, checkPermission: { false }),
+            preferences: prefs,
             uploader: DropUploader(configuration: config), oauthClient: OAuthClient(configuration: config), updater: updater
         )
     }

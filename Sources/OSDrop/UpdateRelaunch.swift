@@ -9,6 +9,26 @@ final class UpdateRelaunch {
     private var error: Error?
     private var expired = false
 
+    /// Launch Services can run two bundles with the same identifier from
+    /// different folders. Only an in-place update needs an overlapping launch.
+    static func alreadyRunning() -> Bool {
+        let current = NSRunningApplication.current
+        guard let identifier = current.bundleIdentifier, let bundle = current.bundleURL,
+              bundle.pathExtension == "app" else { return false }
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: identifier).filter {
+            $0.processIdentifier != current.processIdentifier && !$0.isTerminated
+        }
+        guard !others.isEmpty else { return false }
+        let installer = AppUpdater.installingProcessID(for: bundle)
+        return others.contains { other in
+            if other.processIdentifier == installer { return false }
+            if other.isFinishedLaunching { return true }
+            // If both copies are starting together, keep the earlier one.
+            if let a = other.launchDate, let b = current.launchDate, a != b { return a < b }
+            return other.processIdentifier < current.processIdentifier
+        }
+    }
+
     func launch(_ bundle: URL) async throws {
         try Task.checkCancellation()
         let config = NSWorkspace.OpenConfiguration()

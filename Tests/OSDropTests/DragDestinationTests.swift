@@ -31,18 +31,18 @@ private final class DropDrag: NSObject, NSDraggingInfo {
 private final class DropTarget: MercuryWellInteractionDelegate {
     var events: [String] = []
     var accept = false
-    func mercuryViewDidReceiveFiles(_ items: [DroppedFileItem]) -> Bool {
+    func mercuryView(_ view: MercuryWellView, didReceive items: [DroppedFileItem]) -> Bool {
         events.append("received \(items.count)")
         return accept
     }
-    func mercuryViewDidRequestSettings(from view: NSView) {}
-    func mercuryViewDidBeginDragMove() {}
-    func mercuryViewDidMove(to origin: CGPoint) {}
-    func mercuryViewDidEndDragMove() {}
-    func mercuryViewDragEntered() { events.append("enter") }
-    func mercuryViewDragExited() { events.append("exit") }
-    func mercuryViewDragEnded() { events.append("end") }
-    func mercuryViewHoverChanged(_ hovered: Bool) {}
+    func mercuryViewDidRequestSettings(from view: MercuryWellView) {}
+    func mercuryViewDidBeginDragMove(_ view: MercuryWellView) {}
+    func mercuryView(_ view: MercuryWellView, didMoveTo origin: CGPoint) {}
+    func mercuryViewDidEndDragMove(_ view: MercuryWellView) {}
+    func mercuryViewDragEntered(_ view: MercuryWellView) { events.append("enter") }
+    func mercuryViewDragExited(_ view: MercuryWellView) { events.append("exit") }
+    func mercuryViewDragEnded(_ view: MercuryWellView) { events.append("end") }
+    func mercuryView(_ view: MercuryWellView, hoverChanged hovered: Bool) {}
 }
 
 final class DragDestinationTests: XCTestCase {

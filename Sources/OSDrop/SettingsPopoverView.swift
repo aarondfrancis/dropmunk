@@ -34,7 +34,6 @@ private enum PopoverTheme {
 @MainActor
 final class SettingsController: ObservableObject {
     let preferences: DropPreferences
-    let backdrop: BackdropCaptureService
     private let uploader: DropUploader
     private let oauthClient: OAuthClient
     private let updater: AppUpdater
@@ -96,13 +95,11 @@ final class SettingsController: ObservableObject {
 
     init(
         preferences: DropPreferences,
-        backdrop: BackdropCaptureService,
         uploader: DropUploader,
         oauthClient: OAuthClient = OAuthClient(),
         updater: AppUpdater = AppUpdater()
     ) {
         self.preferences = preferences
-        self.backdrop = backdrop
         self.uploader = uploader
         self.oauthClient = oauthClient
         self.updater = updater
@@ -491,6 +488,7 @@ struct SettingsPopoverView: View {
     @ObservedObject var controller: SettingsController
     @ObservedObject var prefs: DropPreferences
     @ObservedObject var backdrop: BackdropCaptureService
+    private let well: DisplayWell
 
     @FocusState private var isURLFieldFocused: Bool
     @FocusState private var isSigningKeyFocused: Bool
@@ -516,10 +514,11 @@ struct SettingsPopoverView: View {
         return df
     }()
 
-    init(controller: SettingsController) {
+    init(controller: SettingsController, well: DisplayWell) {
         self.controller = controller
         self.prefs = controller.preferences
-        self.backdrop = controller.backdrop
+        self.well = well
+        self.backdrop = well.backdrop
     }
 
     var body: some View {
@@ -1266,16 +1265,16 @@ struct SettingsPopoverView: View {
     // MARK: - Appearance Pane
 
     private var appearancePane: some View {
-        ScrollView(.vertical, showsIndicators: false) {
+        let position = prefs.position(displayID: well.displayID, screenFrame: well.screen.frame)
+        return ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 0) {
                 AppearanceDesktopPreview(
-                    corner: prefs.corner,
-                    isCustomPosition: prefs.customOriginX != nil,
+                    corner: position.corner,
+                    isCustomPosition: position.offset != nil,
                     widgetSize: prefs.widgetSize,
                     cornerInset: prefs.cornerInset
                 ) { selectedCorner in
-                    prefs.corner = selectedCorner
-                    prefs.clearCustomOrigin()
+                    prefs.selectCorner(selectedCorner, displayID: well.displayID)
                     controller.onCornerChanged?()
                 }
 
@@ -1387,7 +1386,9 @@ struct SettingsPopoverView: View {
                             step: 4,
                             formatted: "\(Int(prefs.cornerInset)) pt"
                         ) {
-                            prefs.clearCustomOrigin()
+                            if position.offset != nil {
+                                prefs.selectCorner(position.corner, displayID: well.displayID)
+                            }
                             controller.onLayoutChanged?()
                         }
 
@@ -1407,7 +1408,7 @@ struct SettingsPopoverView: View {
                 }
                 .padding(.top, 14)
 
-                Text("Click a corner in the preview to move the well.")
+                Text("Choose a corner for this display or drag its well.")
                     .font(.system(size: 11))
                     .foregroundStyle(PopoverTheme.textSecondary)
                     .padding(.top, 8)

@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import ColorSync
 
 public enum DropCorner: String, CaseIterable, Codable, Identifiable, Sendable {
     case topLeft = "tl"
@@ -156,6 +157,11 @@ public enum DropRoute: String, CaseIterable, Codable, Identifiable, Sendable {
 
 @MainActor
 public final class DropPreferences: ObservableObject {
+    public struct WellPosition: Codable, Equatable, Sendable {
+        public let corner: DropCorner
+        public let offset: CGPoint?
+    }
+
     private let defaults: UserDefaults
     private let keychain: SecretStore
     private let history: DropHistory?
@@ -204,6 +210,9 @@ public final class DropPreferences: ObservableObject {
     }
     @Published public var corner: DropCorner {
         didSet { defaults.set(corner.rawValue, forKey: Keys.corner) }
+    }
+    @Published private var positions: [String: WellPosition] = [:] {
+        didSet { defaults.set(try? JSONEncoder().encode(positions), forKey: Keys.positions) }
     }
     @Published public var customOriginX: Double? {
         didSet {
@@ -262,6 +271,7 @@ public final class DropPreferences: ObservableObject {
         static let signingKeyAccount = "webhook-signing-key"
         static let route = "osdrop.route"
         static let corner = "osdrop.corner"
+        static let positions = "osdrop.displayPositions"
         static let customX = "osdrop.customOriginX"
         static let customY = "osdrop.customOriginY"
         static let customDisplayID = "osdrop.customDisplayID"
@@ -313,6 +323,10 @@ public final class DropPreferences: ObservableObject {
         self.keychainErrors = initialErrors
         self.route = DropRoute(rawValue: defaults.string(forKey: Keys.route) ?? "") ?? .auto
         self.corner = DropCorner(rawValue: defaults.string(forKey: Keys.corner) ?? "") ?? .topRight
+        if let data = defaults.data(forKey: Keys.positions),
+           let positions = try? JSONDecoder().decode([String: WellPosition].self, from: data) {
+            self.positions = positions
+        }
 
         if defaults.object(forKey: Keys.customX) != nil, defaults.object(forKey: Keys.customY) != nil {
             self.customOriginX = defaults.double(forKey: Keys.customX)
@@ -691,9 +705,48 @@ public final class DropPreferences: ObservableObject {
         historyError = nil
     }
 
-    /// Retain global coordinates for older versions. Display-local offsets stay
-    /// valid when monitors are rearranged or use different backing scales.
+    // A display's numeric ID can change when it reconnects. Keep offsets in
+    // AppKit points relative to that display, independent of the main screen.
+    private func positionKey(_ displayID: UInt32) -> String {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() else {
+            return "id-\(displayID)"
+        }
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    public func position(displayID: UInt32?, screenFrame: CGRect) -> WellPosition {
+        if let displayID, let saved = positions[positionKey(displayID)] { return saved }
+        // Older releases saved only one position. An untagged global point
+        // belongs to the screen that contains it, never all connected screens.
+        if let x = customOriginX, let y = customOriginY {
+            if let customDisplayID, customDisplayID == displayID,
+               defaults.object(forKey: Keys.displayOffsetX) != nil,
+               defaults.object(forKey: Keys.displayOffsetY) != nil {
+                return WellPosition(corner: corner, offset: CGPoint(
+                    x: defaults.double(forKey: Keys.displayOffsetX), y: defaults.double(forKey: Keys.displayOffsetY)
+                ))
+            }
+            let onThisScreen = customDisplayID.map { $0 == displayID } ?? screenFrame.contains(CGPoint(x: x, y: y))
+            if onThisScreen {
+                return WellPosition(corner: corner, offset: CGPoint(x: x - screenFrame.minX, y: y - screenFrame.minY))
+            }
+        }
+        return WellPosition(corner: corner, offset: nil)
+    }
+
+    public func selectCorner(_ corner: DropCorner, displayID: UInt32) {
+        positions[positionKey(displayID)] = WellPosition(corner: corner, offset: nil)
+    }
+
     public func saveCustomOrigin(_ origin: CGPoint, displayID: UInt32?, screenFrame: CGRect) {
+        if let displayID {
+            let center = CGPoint(x: origin.x + widgetSize / 2, y: origin.y + widgetSize / 2)
+            positions[positionKey(displayID)] = WellPosition(
+                corner: DropCorner.nearest(to: center, in: screenFrame),
+                offset: CGPoint(x: origin.x - screenFrame.minX, y: origin.y - screenFrame.minY)
+            )
+            return
+        }
         customOriginX = origin.x
         customOriginY = origin.y
         customDisplayID = displayID
@@ -703,21 +756,19 @@ public final class DropPreferences: ObservableObject {
 
     public func windowFrame(displayID: UInt32?, screenFrame: CGRect, visibleFrame: CGRect) -> CGRect {
         let size = CGFloat(widgetSize)
-        guard var x = customOriginX, var y = customOriginY,
-              customDisplayID == nil || customDisplayID == displayID else {
-            return corner.windowFrame(size: size, inset: CGFloat(cornerInset), in: visibleFrame)
+        let saved = position(displayID: displayID, screenFrame: screenFrame)
+        guard let offset = saved.offset else {
+            return saved.corner.windowFrame(size: size, inset: CGFloat(cornerInset), in: visibleFrame)
         }
-        if customDisplayID != nil, defaults.object(forKey: Keys.displayOffsetX) != nil,
-           defaults.object(forKey: Keys.displayOffsetY) != nil {
-            x = screenFrame.minX + defaults.double(forKey: Keys.displayOffsetX)
-            y = screenFrame.minY + defaults.double(forKey: Keys.displayOffsetY)
-        }
+        let x = screenFrame.minX + offset.x
+        let y = screenFrame.minY + offset.y
         let clampedX = max(visibleFrame.minX, min(visibleFrame.maxX - size, x))
         let clampedY = max(visibleFrame.minY, min(visibleFrame.maxY - size, y))
         return CGRect(x: round(clampedX), y: round(clampedY), width: round(size), height: round(size))
     }
 
     public func clearCustomOrigin() {
+        positions.removeAll()
         defaults.removeObject(forKey: Keys.displayOffsetX)
         defaults.removeObject(forKey: Keys.displayOffsetY)
         customOriginX = nil
