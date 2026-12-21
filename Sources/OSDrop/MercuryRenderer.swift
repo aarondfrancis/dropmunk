@@ -74,7 +74,6 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var simClock: Float = 0
     private var simPhase: Float = 0
     private var lastFrameTime: CFTimeInterval = CACurrentMediaTime()
-    private var lastLiveBackdropTime: CFTimeInterval = 0
 
     private var isPresented = false
     private var reduceMotion = false
@@ -104,7 +103,6 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         framebufferOnly = true
         enableSetNeedsDisplay = false
         isPaused = true
-        preferredFramesPerSecond = 15
         delegate = self
 
         registerForDraggedTypes([.fileURL, .tiff, .png])
@@ -200,19 +198,19 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
     func applyBackdropFrame(_ frame: BackdropFrame?) {
         guard let frame else {
-            let hadBackdrop = backdropTexture != nil
+            guard backdropTexture != nil else { return }
             backdropTexture = nil
             prevBackdropTexture = nil
             backdropDisplayID = nil
             captureRect = nil
             prevCaptureRect = nil
             backdropBlend = 1.0
-            updateFrameRateMode()
-            // MTKView needs its timer paused for draw() to present glass immediately.
-            if hadBackdrop && isPresented && !reduceMotion {
+            if isPresented {
+                // Present glass during the swipe, even if the well was asleep.
                 isPaused = true
+                enableSetNeedsDisplay = false
                 draw()
-                isPaused = false
+                updateFrameRateMode()
             }
             return
         }
@@ -228,12 +226,8 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             prevBackdropTexture = nil
             prevCaptureRect = nil
             backdropBlend = 1.0
-            if backdropTexture == nil || !sameDisplay {
-                sBgLuma = frame.luma
-            }
-        }
-        if !frame.crossfade {
-            lastLiveBackdropTime = CACurrentMediaTime()
+            // Live captures supply their own cadence. One redraw is enough.
+            sBgLuma = frame.luma
         }
         backdropTexture = frame.texture
         backdropDisplayID = frame.displayID
@@ -261,10 +255,10 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     func setPresentation(visible: Bool, reduceMotion: Bool) {
-        isPresented = visible && pipelineState != nil
+        let presented = visible && pipelineState != nil
+        guard presented != isPresented || self.reduceMotion != reduceMotion else { return }
+        isPresented = presented
         self.reduceMotion = reduceMotion
-        isPaused = !isPresented || reduceMotion
-        enableSetNeedsDisplay = isPresented && reduceMotion
         if !isPresented || reduceMotion {
             prevBackdropTexture = nil
             prevCaptureRect = nil
@@ -273,28 +267,38 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             errorVal = 0
             sError = 0
         }
-        lastFrameTime = CACurrentMediaTime()
         updateFrameRateMode()
     }
 
     func requestStaticFrame() {
-        if isPresented && reduceMotion { needsDisplay = true }
+        if isPresented && isPaused { needsDisplay = true }
+    }
+
+    private var animationFrameRate: Int? {
+        guard isPresented, !reduceMotion else { return nil }
+        let moving = abs(sHover - targetHover) > 0.01 || abs(sDrag - targetDrag) > 0.01
+            || abs(sUpload - targetUpload) > 0.01 || (targetUpload > 0 && abs(sProgress - targetProgress) > 0.01)
+            || simd_distance_squared(sCursor, cursorTarget) > 0.0001
+            || pulseVal > 0 || errorVal > 0 || sError > 0.01 || didDragWindow || backdropBlend < 1
+            || (backdropTexture != nil && abs(sBgLuma - targetBgLuma) > 0.01)
+        if moving { return 120 }
+        // A stationary pointer can sleep. Keep the drop target and upload ring alive.
+        return targetDrag > 0 || targetUpload > 0 ? 30 : nil
     }
 
     private func updateFrameRateMode() {
-        guard isPresented else { return }
-        if reduceMotion {
+        guard let desired = animationFrameRate else {
+            if !isPaused { isPaused = true }
+            if enableSetNeedsDisplay != isPresented { enableSetNeedsDisplay = isPresented }
             requestStaticFrame()
             return
         }
-        let recentLiveFrame = CACurrentMediaTime() - lastLiveBackdropTime < 0.25
-        let moving = abs(sHover - targetHover) > 0.01 || abs(sDrag - targetDrag) > 0.01
-            || abs(sUpload - targetUpload) > 0.01 || abs(sProgress - targetProgress) > 0.01 && targetUpload > 0
-            || simd_distance_squared(sCursor, cursorTarget) > 0.0001
-            || pulseVal > 0.01 || errorVal > 0.01 || didDragWindow || backdropBlend < 1 || recentLiveFrame
-        let active = targetHover > 0 || targetDrag > 0 || targetUpload > 0
-        let desired = moving ? 120 : (active ? 30 : 15)
         if preferredFramesPerSecond != desired { preferredFramesPerSecond = desired }
+        if isPaused {
+            lastFrameTime = CACurrentMediaTime()
+            enableSetNeedsDisplay = false
+            isPaused = false
+        }
     }
 
     // MARK: - Tracking Areas & Pointer Interaction
@@ -459,7 +463,9 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
     // MARK: - MTKViewDelegate
 
-    nonisolated func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    nonisolated func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        MainActor.assumeIsolated { requestStaticFrame() }
+    }
 
     nonisolated func draw(in view: MTKView) {
         MainActor.assumeIsolated {
@@ -467,16 +473,9 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         }
     }
 
-    private func renderFrame() {
-        guard isPresented, let pipelineState,
-              let commandQueue,
-              let drawable = currentDrawable,
-              let passDesc = currentRenderPassDescriptor else { return }
-
-        let now = CACurrentMediaTime()
-        let dt: Float = reduceMotion ? 0 : Float(min(0.1, max(0.001, now - lastFrameTime)))
-        lastFrameTime = now
-
+    func advanceAnimation(by elapsed: Float) {
+        // An on-demand frame lands exactly on the targets and never schedules itself.
+        let dt: Float = isPaused ? 0 : elapsed
         simClock += dt * ambientSpeed
 
         if pulseVal > 0 {
@@ -486,7 +485,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             errorVal = max(0, errorVal - dt * 0.45)
         }
 
-        let rate: Float = reduceMotion ? 1 : 1.0 - exp(-dt * 10.5)
+        let rate: Float = enableSetNeedsDisplay ? 1 : 1.0 - exp(-dt * 10.5)
         sHover += (targetHover - sHover) * rate
         sDrag += (targetDrag - sDrag) * rate
         sUpload += (targetUpload - sUpload) * rate
@@ -505,7 +504,18 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         sBgLuma += (targetBgLuma - sBgLuma) * rate
 
         simPhase += dt * (0.55 + 0.9 * sHover + 2.4 * sDrag + 4.1 * sUpload) * ambientSpeed
-        if !reduceMotion { updateFrameRateMode() }
+        if !isPaused { updateFrameRateMode() }
+    }
+
+    private func renderFrame() {
+        guard isPresented, let pipelineState,
+              let commandQueue,
+              let drawable = currentDrawable,
+              let passDesc = currentRenderPassDescriptor else { return }
+
+        let now = CACurrentMediaTime()
+        advanceAnimation(by: Float(min(0.1, max(0.001, now - lastFrameTime))))
+        lastFrameTime = now
 
         // Always track exact live window frame mapped cleanly into current & previous capture rects!
         var curNormRect = SIMD4<Float>(0, 0, 1, 1)
