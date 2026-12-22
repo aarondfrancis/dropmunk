@@ -1,4 +1,4 @@
-name: "OS Drop App"
+name: "Dropmunk App"
 icon: assets/icon.png
 processes:
   Build & run app:
