@@ -875,7 +875,7 @@ struct SettingsPopoverView: View {
                 } else {
                     Text("Drag the well anywhere to move it")
                         .font(.system(size: 11))
-                        .foregroundStyle(PopoverTheme.textFooter)
+                        .foregroundStyle(PopoverTheme.textValue)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)

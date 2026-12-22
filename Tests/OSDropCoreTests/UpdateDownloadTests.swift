@@ -71,6 +71,17 @@ final class UpdateDownloadTests: XCTestCase {
         try await assertFails(streamed) { $0 == .archiveTooLarge }
     }
 
+    func testChunkedFixtureDoesNotDeclareContentLength() async throws {
+        fixture.server.route("/chunked", .init(
+            headers: ["transfer-encoding": "chunked"], chunks: [Data("4\r\ntest\r\n0\r\n\r\n".utf8)]
+        ))
+        let url = try XCTUnwrap(URL(string: fixture.server.url("/chunked")))
+        let (data, response) = try await URLSession.shared.data(from: url)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        XCTAssertNil(http.value(forHTTPHeaderField: "Content-Length"))
+        XCTAssertEqual(data, Data("test".utf8))
+    }
+
     func testTruncatedDownloadIsRejected() async throws {
         let half = Data(fixture.archive.prefix(fixture.archive.count / 2))
         fixture.serveArchive(.init(chunks: [half], contentLength: fixture.archive.count))

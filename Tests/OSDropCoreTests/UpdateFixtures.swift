@@ -60,8 +60,11 @@ final class UpdateServer: @unchecked Sendable {
             let path = String(decoding: data, as: UTF8.self).split(separator: " ").dropFirst().first.map(String.init) ?? "/"
             self.requested.append(path)
             let reply = self.routes[path] ?? Reply(status: 404)
-            let length = reply.contentLength ?? reply.chunks.reduce(0) { $0 + $1.count }
-            var head = "HTTP/1.1 \(reply.status) Fixture\r\nConnection: close\r\nContent-Length: \(length)\r\n"
+            var head = "HTTP/1.1 \(reply.status) Fixture\r\nConnection: close\r\n"
+            if !reply.headers.keys.contains(where: { $0.caseInsensitiveCompare("Transfer-Encoding") == .orderedSame }) {
+                let length = reply.contentLength ?? reply.chunks.reduce(0) { $0 + $1.count }
+                head += "Content-Length: \(length)\r\n"
+            }
             for (name, value) in reply.headers { head += "\(name): \(value)\r\n" }
             connection.send(content: Data((head + "\r\n").utf8), completion: .contentProcessed { _ in
                 self.send(reply.chunks[...], of: reply, on: connection)

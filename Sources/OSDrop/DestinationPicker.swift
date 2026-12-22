@@ -46,7 +46,7 @@ struct DestinationStackLayout {
     init(choices: [DestinationChoice], anchor: CGRect, visibleFrame: CGRect) {
         let bounds = visibleFrame.insetBy(dx: 12, dy: 12)
         let nameFont = NSFont.systemFont(ofSize: 12, weight: .medium)
-        let sourceFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        let sourceFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
         let widest = choices.reduce(CGFloat(0)) { width, choice in
             let name = (choice.name as NSString).size(withAttributes: [.font: nameFont]).width
             let source = (choice.source as NSString).size(withAttributes: [.font: sourceFont]).width
@@ -126,8 +126,8 @@ private struct DestinationPills: View {
                             .foregroundStyle(.white.opacity(0.95))
                         Spacer(minLength: 0)
                         Text(choice.source)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(focus.active == index ? DropmunkBrand.quiet : PopoverTheme.textValue)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(focus.active == index ? PopoverTheme.textPrimary : DropmunkBrand.quiet)
                     }
                     .lineLimit(1)
                     .truncationMode(.middle)

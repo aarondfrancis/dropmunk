@@ -17,7 +17,9 @@ final class GalleryTests: XCTestCase {
         let screen = FakeScreen(id: 9001, frame: CGRect(x: 0, y: 0, width: 1440, height: 900))
         let well = DisplayWell(displayID: 9001, screen: screen, preferences: prefs, wallpaperSource: { _ in nil })
         defer { well.remove() }
-        try checkLegibility(controller, well: well)
+        for scale in [CGFloat(1), 2] {
+            try checkLegibility(controller, well: well, scale: scale)
+        }
 
         guard let path = ProcessInfo.processInfo.environment["DROPMUNK_GALLERY_DIR"] else { return }
         let directory = URL(fileURLWithPath: path, isDirectory: true)
@@ -98,13 +100,13 @@ final class GalleryTests: XCTestCase {
     /// Dropmunk always uses its midnight palette, so a light system must not change
     /// its text. Each sampled region needs text at 4.5:1 contrast.
     @MainActor
-    private func checkLegibility(_ controller: SettingsController, well: DisplayWell) throws {
+    private func checkLegibility(_ controller: SettingsController, well: DisplayWell, scale: CGFloat) throws {
         defer { controller.selectedTab = .destination }
         let size = CGSize(width: PopoverTheme.width, height: PopoverTheme.height)
         // The Updates tab checks for a release when it appears, so leave it out.
         for tab in [SettingsController.Tab.destination, .recent, .appearance] {
             controller.selectedTab = tab
-            try checkAppearances("\(tab.rawValue) settings", size: size, regions: [
+            try checkAppearances("\(tab.rawValue) settings at \(scale)×", size: size, scale: scale, regions: [
                 "header": CGRect(x: 0, y: 0, width: size.width, height: 44),
                 "tabs": CGRect(x: 0, y: 44, width: size.width, height: 28),
                 "content": CGRect(x: 0, y: 86, width: size.width, height: size.height - 122),
@@ -114,7 +116,7 @@ final class GalleryTests: XCTestCase {
                 SettingsPopoverView(controller: controller, well: well).environment(\.controlActiveState, .key)
             }
         }
-        try checkAppearances("Welcome", size: CGSize(width: 520, height: 644), regions: [
+        try checkAppearances("Welcome at \(scale)×", size: CGSize(width: 520, height: 644), scale: scale, regions: [
             "title": CGRect(x: 100, y: 364, width: 320, height: 40),
             "introduction": CGRect(x: 80, y: 410, width: 360, height: 45),
             "main button": CGRect(x: 185, y: 482, width: 150, height: 40),
@@ -125,7 +127,7 @@ final class GalleryTests: XCTestCase {
         // These float over the desktop, so check them against both wallpapers.
         let choices = controller.destinationChoices
         for dark in [false, true] {
-            let picker = try pickerImage(choices, down: 2, appearance: dark ? .darkAqua : .aqua)
+            let picker = try pickerImage(choices, down: 2, appearance: dark ? .darkAqua : .aqua, scale: scale)
             let inset = DestinationStackLayout.inset, step = DestinationStackLayout.height + DestinationStackLayout.gap
             var names: [String: CGRect] = [:], sources: [String: CGRect] = [:]
             for (index, choice) in choices.enumerated() {
@@ -136,8 +138,8 @@ final class GalleryTests: XCTestCase {
             }
             let scene = ZStack { GalleryWallpaper(dark: dark); Image(nsImage: picker) }
                 .frame(width: picker.size.width, height: picker.size.height)
-            let name = "Destination picker on a \(dark ? "dark" : "light") desktop"
-            let pixels = try Pixels(rendered(scene), size: picker.size)
+            let name = "Destination picker on a \(dark ? "dark" : "light") desktop at \(scale)×"
+            let pixels = try Pixels(rendered(scene, scale: scale), size: picker.size, scale: scale)
             checkContrast(pixels, in: names, name: name)
             checkContrast(pixels, in: sources, name: name)
         }
@@ -145,12 +147,13 @@ final class GalleryTests: XCTestCase {
 
     @MainActor
     private func checkAppearances(
-        _ name: String, size: CGSize, regions: [String: CGRect],
+        _ name: String, size: CGSize, scale: CGFloat, regions: [String: CGRect],
         view: () -> some View
     ) throws {
         let images = try [NSAppearance.Name.aqua, .darkAqua].map { appearance in
-            let image = try capture(view(), size: size, appearance: appearance)
-            let pixels = try Pixels(XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil)), size: size)
+            let image = try capture(view(), size: size, appearance: appearance, scale: scale)
+            let bitmap = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            let pixels = try Pixels(bitmap, size: size, scale: scale)
             checkContrast(pixels, in: regions, name: "\(name) in \(appearance.rawValue)")
             return pixels
         }
@@ -166,7 +169,7 @@ final class GalleryTests: XCTestCase {
 
     @MainActor
     private func pickerImage(
-        _ choices: [DestinationChoice], down: Int, appearance: NSAppearance.Name? = nil
+        _ choices: [DestinationChoice], down: Int, appearance: NSAppearance.Name? = nil, scale: CGFloat = 2
     ) throws -> NSImage {
         let picker = DestinationPicker(
             choices: choices, anchor: CGRect(x: 180, y: 330, width: 180, height: 180),
@@ -180,7 +183,7 @@ final class GalleryTests: XCTestCase {
                 context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 125
             )))
         }
-        return try capture(XCTUnwrap(picker.contentView))
+        return try capture(XCTUnwrap(picker.contentView), scale: scale)
     }
 
     @MainActor
@@ -252,20 +255,26 @@ final class GalleryTests: XCTestCase {
 
     /// Lay out in an offscreen window, which supplies the appearance. It is never shown.
     @MainActor
-    private func capture(_ view: some View, size: CGSize, appearance: NSAppearance.Name) throws -> NSImage {
+    private func capture(_ view: some View, size: CGSize, appearance: NSAppearance.Name, scale: CGFloat = 2) throws -> NSImage {
         let panel = NSPanel(contentRect: CGRect(origin: .zero, size: size),
                             styleMask: .borderless, backing: .buffered, defer: false)
         panel.appearance = NSAppearance(named: appearance)
-        let content = NSHostingView(rootView: view)
+        let content = NSHostingView(rootView: view.environment(\.displayScale, scale))
         panel.contentView = content
-        return try capture(content)
+        return try capture(content, scale: scale)
     }
 
     @MainActor
-    private func capture(_ view: NSView) throws -> NSImage {
+    private func capture(_ view: NSView, scale: CGFloat) throws -> NSImage {
         view.layoutSubtreeIfNeeded()
         view.displayIfNeeded()
-        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        // Render directly at the requested resolution. Resampling changes small glyphs' contrast.
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * scale), pixelsHigh: Int(view.bounds.height * scale),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        rep.size = view.bounds.size
         view.cacheDisplay(in: view.bounds, to: rep)
         let image = NSImage(size: view.bounds.size)
         image.addRepresentation(rep)
@@ -286,13 +295,17 @@ final class GalleryTests: XCTestCase {
     }
 }
 
-/// Relative luminance at two pixels per point, from the top-left corner.
+/// Relative luminance at the captured resolution, from the top-left corner.
 private struct Pixels {
     private var luminance: [Float]
     private let width: Int
+    private let scale: CGFloat
 
-    init(_ image: CGImage, size: CGSize) throws {
-        let width = Int(size.width * 2), height = Int(size.height * 2)
+    init(_ image: CGImage, size: CGSize, scale: CGFloat) throws {
+        let width = Int(size.width * scale), height = Int(size.height * scale)
+        XCTAssertEqual(image.width, width)
+        XCTAssertEqual(image.height, height)
+        self.scale = scale
         self.width = width
         luminance = [Float](repeating: 0, count: width * height)
         try luminance.withUnsafeMutableBytes { buffer in
@@ -314,8 +327,8 @@ private struct Pixels {
     /// The share of a region with enough WCAG contrast against its median, the background.
     func legibleShare(in rect: CGRect, minimum: Float) -> Double {
         var values: [Float] = []
-        for y in Int(rect.minY * 2)..<Int(rect.maxY * 2) {
-            values += luminance[(y * width + Int(rect.minX * 2))..<(y * width + Int(rect.maxX * 2))]
+        for y in Int(rect.minY * scale)..<Int(rect.maxY * scale) {
+            values += luminance[(y * width + Int(rect.minX * scale))..<(y * width + Int(rect.maxX * scale))]
         }
         vDSP.sort(&values, sortOrder: .ascending)
         let background = values[values.count / 2] + 0.05
