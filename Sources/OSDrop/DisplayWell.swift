@@ -8,7 +8,9 @@ final class DisplayWell: ObservableObject {
     enum WallpaperState { case glass, wallpaper, unavailable }
 
     let displayID: CGDirectDisplayID
-    var screen: NSScreen
+    var screen: NSScreen {
+        didSet { view.desktopBounds = screen.visibleFrame }
+    }
     let panel: DropPanel
     let hud = WhisperHUDPanel()
     var isVisible = false
@@ -37,6 +39,7 @@ final class DisplayWell: ObservableObject {
         panel = DropPanel(frame: preferences.windowFrame(
             displayID: displayID, screenFrame: screen.frame, visibleFrame: screen.visibleFrame
         ))
+        view.desktopBounds = screen.visibleFrame
     }
 
     func showGlass() {

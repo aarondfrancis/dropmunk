@@ -1,10 +1,10 @@
 #!/usr/bin/env swift
-// Generates a multi-representation Retina TIFF background for the OS Drop macOS DMG:
+// Generates a multi-representation Retina TIFF background for the Dropmunk macOS DMG:
 //   - Directory 0:  660 x 400 at  72 DPI (sRGB)
 //   - Directory 1: 1320 x 800 at 144 DPI (sRGB)
 //
 // Matches the 660 x 428 Finder DMG window (400pt content + 28pt title bar) with icons at
-// (180, 182) and (480, 182) in top-left Finder coordinates. The mid-tone silver-slate band
+// (180, 182) and (480, 182) in top-left Finder coordinates. The mid-tone copper band
 // behind Finder's icon labels (y ≈ 248–272) keeps both Light Mode (black) and Dark Mode
 // (white) Finder labels legible.
 import AppKit
@@ -98,17 +98,15 @@ func renderPNG(scale: Int, to url: URL) {
     cg.translateBy(x: 0, y: CGFloat(pxH))
     cg.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
 
-    // 1. Vertical liquid-mercury dusk sky (C1-smooth stops, no Mach bands):
-    //    - Deep obsidian graphite at top (behind icons)
-    //    - Balanced mid-tone silver-slate behind Finder icon labels (y ≈ 248–272) for both Light & Dark Mode
-    //    - Luminous cool silver glow along the bottom floor (y ≈ 340–400)
+    // Keep the persimmon icon distinct from the warm cream above it. The
+    // darker center gives Finder's light and dark icon labels enough contrast.
     let skyColors: [CGColor] = [
-        srgb(0.082, 0.090, 0.112), // t = 0.00  deep obsidian top
-        srgb(0.145, 0.160, 0.196), // t = 0.22  graphite slate
-        srgb(0.280, 0.306, 0.362), // t = 0.44  liquid steel
-        srgb(0.475, 0.508, 0.570), // t = 0.64  mid-tone silver-slate (behind Finder labels)
-        srgb(0.650, 0.686, 0.746), // t = 0.82  brushed mercury silver
-        srgb(0.790, 0.824, 0.874), // t = 1.00  luminous pearl floor
+        srgb(1.000, 0.932, 0.802),
+        srgb(1.000, 0.790, 0.587),
+        srgb(1.000, 0.538, 0.240),
+        srgb(0.837, 0.330, 0.115),
+        srgb(1.000, 0.502, 0.225),
+        srgb(1.000, 0.688, 0.416),
     ]
     let skyLocations: [CGFloat] = [0.0, 0.22, 0.44, 0.64, 0.82, 1.0]
     if let skyGrad = CGGradient(colorsSpace: cs, colors: skyColors as CFArray, locations: skyLocations) {
@@ -125,10 +123,10 @@ func renderPNG(scale: Int, to url: URL) {
     cg.translateBy(x: 330, y: 230)
     cg.scaleBy(x: 490, y: 315)
     let vignetteColors: [CGColor] = [
-        srgb(0.075, 0.082, 0.104, 0.00),
-        srgb(0.075, 0.082, 0.104, 0.06),
-        srgb(0.075, 0.082, 0.104, 0.22),
-        srgb(0.075, 0.082, 0.104, 0.48),
+        srgb(0.318, 0.070, 0.013, 0.00),
+        srgb(0.318, 0.070, 0.013, 0.06),
+        srgb(0.318, 0.070, 0.013, 0.22),
+        srgb(0.318, 0.070, 0.013, 0.48),
     ]
     if let vignetteGrad = CGGradient(colorsSpace: cs, colors: vignetteColors as CFArray, locations: [0.42, 0.64, 0.83, 1.0]) {
         cg.drawRadialGradient(
@@ -142,7 +140,7 @@ func renderPNG(scale: Int, to url: URL) {
     }
     cg.restoreGState()
 
-    // 3. Minimal fading hairline arrow between OS Drop icon and Applications folder (exact icon centerline y = 182)
+    // 3. Minimal fading hairline arrow between Dropmunk icon and Applications folder (exact icon centerline y = 182)
     let arrowY = iconCenterYFromTop
     let x0 = appCenterX + 86 // 266
     let x1 = applicationsCenterX - 89 // 391
@@ -196,10 +194,10 @@ func renderPNG(scale: Int, to url: URL) {
 
     let captionAttrs: [NSAttributedString.Key: Any] = [
         .font: styledFont,
-        .foregroundColor: srgb(0.115, 0.130, 0.168, 0.92),
+        .foregroundColor: srgb(0.134, 0.048, 0.016, 0.98),
         .kern: 0.1,
     ]
-    let attrString = NSAttributedString(string: "Drag OS Drop into Applications", attributes: captionAttrs)
+    let attrString = NSAttributedString(string: "Drag the chipmunk to Applications", attributes: captionAttrs)
     let line = CTLineCreateWithAttributedString(attrString)
     let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
     cg.textMatrix = .identity

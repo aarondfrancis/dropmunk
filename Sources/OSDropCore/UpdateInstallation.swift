@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 extension AppUpdater {
-    /// OS Drop ships a single, self-contained app with regular files and directories.
+    /// Dropmunk ships a single, self-contained app with regular files and directories.
     /// The release workflow validates its archive with this same code.
     static func extractArchive(_ archive: URL, to destination: URL) throws -> URL {
         let listing = try runProcess("/usr/bin/tar", arguments: ["--numeric-owner", "-tvzf", archive.path])

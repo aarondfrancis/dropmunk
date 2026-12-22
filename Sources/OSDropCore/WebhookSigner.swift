@@ -63,7 +63,7 @@ public enum WebhookSigner {
         return nil
     }
 
-    /// Computes OS Drop / Laravel OS custom webhook v1 HMAC-SHA256 signature (UTF-8 key, lowercase hex):
+    /// Computes Dropmunk / Laravel OS custom webhook v1 HMAC-SHA256 signature (UTF-8 key, lowercase hex):
     ///   input = "{webhookID}.{timestamp}." + rawBodyBytes
     ///   header = "v1," + lowercaseHex(HMAC-SHA256(utf8(secret), input))
     public static func sign(

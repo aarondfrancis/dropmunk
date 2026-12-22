@@ -39,8 +39,17 @@ public struct PKCEPair: Equatable, Sendable {
     }
 }
 
+public enum OAuthDropScope: String, Codable, Sendable {
+    case inbox = "inbox:drop"
+    case destinations = "drops:write"
+}
+
 public struct OAuthDiscoveryMetadata: Codable, Equatable, Sendable {
     public let issuer: String
+    public let scopesSupported: [String]?
+    var dropScope: OAuthDropScope {
+        scopesSupported?.contains(OAuthDropScope.destinations.rawValue) == true ? .destinations : .inbox
+    }
     public let authorizationEndpoint: String
     public let tokenEndpoint: String
     public let registrationEndpoint: String
@@ -49,6 +58,7 @@ public struct OAuthDiscoveryMetadata: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case issuer
+        case scopesSupported = "scopes_supported"
         case authorizationEndpoint = "authorization_endpoint"
         case tokenEndpoint = "token_endpoint"
         case registrationEndpoint = "registration_endpoint"
@@ -62,39 +72,16 @@ public struct OAuthDiscoveryMetadata: Codable, Equatable, Sendable {
         tokenEndpoint: String,
         registrationEndpoint: String,
         revocationEndpoint: String? = nil,
-        authorizationResponseIssParameterSupported: Bool? = nil
+        authorizationResponseIssParameterSupported: Bool? = nil,
+        scopesSupported: [String]? = nil
     ) {
         self.issuer = issuer
+        self.scopesSupported = scopesSupported
         self.authorizationEndpoint = authorizationEndpoint
         self.tokenEndpoint = tokenEndpoint
         self.registrationEndpoint = registrationEndpoint
         self.revocationEndpoint = revocationEndpoint
         self.authorizationResponseIssParameterSupported = authorizationResponseIssParameterSupported
-    }
-}
-
-public struct OSAccountSnapshot: Equatable, Sendable {
-    public let userName: String
-    public let userEmail: String
-    public let workspaceName: String
-    public let dropsEndpoint: String
-    public let userID: String?
-    public let workspaceID: String?
-
-    public init(
-        userName: String,
-        userEmail: String,
-        workspaceName: String,
-        dropsEndpoint: String,
-        userID: String? = nil,
-        workspaceID: String? = nil
-    ) {
-        self.userName = userName
-        self.userEmail = userEmail
-        self.workspaceName = workspaceName
-        self.dropsEndpoint = dropsEndpoint
-        self.userID = userID
-        self.workspaceID = workspaceID
     }
 }
 
@@ -104,19 +91,22 @@ public struct OAuthSignInResult: Equatable, Sendable {
     public let clientID: String
     public let revocationEndpoint: String
     public let account: OSAccountSnapshot
+    public let dropScope: OAuthDropScope
 
     public init(
         baseURL: String,
         accessToken: String,
         clientID: String = "",
         revocationEndpoint: String,
-        account: OSAccountSnapshot
+        account: OSAccountSnapshot,
+        dropScope: OAuthDropScope = .destinations
     ) {
         self.baseURL = baseURL
         self.accessToken = accessToken
         self.clientID = clientID
         self.revocationEndpoint = revocationEndpoint
         self.account = account
+        self.dropScope = dropScope
     }
 }
 
@@ -131,6 +121,7 @@ public enum OAuthClientError: LocalizedError, Sendable {
     case stateMismatch
     case tokenExchangeFailed(String)
     case accountFetchFailed(String)
+    case invalidDestinations
     case missingProfilePermission
     case missingDropPermission
     case cancelled
@@ -139,13 +130,13 @@ public enum OAuthClientError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "Enter a valid Laravel OS root URL (https://… or http://localhost:…)."
+            return "Enter a valid server URL (https://… or http://localhost:…)."
         case .randomGenerationFailed(let status):
             return "Could not generate cryptographic PKCE verifier (OSStatus \(status))."
         case .browserLaunchFailed:
             return "Could not open your default browser to approve sign-in."
         case .discoveryFailed(let msg):
-            return "Could not discover Laravel OS OAuth: \(msg)"
+            return "Could not discover the OAuth server: \(msg)"
         case .registrationFailed(let msg):
             return "Client registration failed: \(msg)"
         case .loopbackFailed(let msg):
@@ -157,11 +148,13 @@ public enum OAuthClientError: LocalizedError, Sendable {
         case .tokenExchangeFailed(let msg):
             return "Token exchange failed: \(msg)"
         case .accountFetchFailed(let msg):
-            return "Could not load your Laravel OS account: \(msg)"
+            return "Could not load your account: \(msg)"
+        case .invalidDestinations:
+            return "The server returned an invalid list of drop destinations. Check the server and refresh."
         case .missingProfilePermission:
-            return "Account profile permission was not granted or was removed on Laravel OS."
+            return "The server didn’t grant permission to read your profile."
         case .missingDropPermission:
-            return "Inbox drop permission was not granted or was removed on Laravel OS."
+            return "This account hasn’t granted access to any drop destinations."
         case .cancelled:
             return "Sign-in cancelled."
         case .unauthorized:
@@ -243,7 +236,7 @@ public final class OAuthClient: Sendable {
         return Data(encoded.utf8)
     }
 
-    /// Normalizes a user-typed Laravel OS root origin (HTTPS everywhere; HTTP strictly on loopback).
+    /// Normalizes a user-typed server origin (HTTPS everywhere; HTTP strictly on loopback).
     /// Lowercases scheme/host, strips default ports (:443/:80), and rejects path/query/fragment.
     public static func normalizeBaseURL(_ raw: String) -> URL? {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -377,7 +370,7 @@ public final class OAuthClient: Sendable {
             URLQueryItem(name: "redirect_uri", value: redirectURI),
             URLQueryItem(name: "code_challenge", value: pkce.challenge),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
-            URLQueryItem(name: "scope", value: "inbox:drop profile:read"),
+            URLQueryItem(name: "scope", value: "\(metadata.dropScope.rawValue) profile:read"),
             URLQueryItem(name: "state", value: pkce.state)
         ]
         guard let authURL = authComponents.url else {
@@ -436,7 +429,7 @@ public final class OAuthClient: Sendable {
                 if !granted.contains("profile:read") {
                     throw OAuthClientError.missingProfilePermission
                 }
-                if !granted.contains("inbox:drop") {
+                if !granted.contains(metadata.dropScope.rawValue) {
                     throw OAuthClientError.missingDropPermission
                 }
                 let account = try await self.fetchAccount(
@@ -452,7 +445,8 @@ public final class OAuthClient: Sendable {
                     accessToken: tokenResponse.accessToken,
                     clientID: clientID,
                     revocationEndpoint: revocationEndpoint,
-                    account: account
+                    account: try account.authorized(for: metadata.dropScope),
+                    dropScope: metadata.dropScope
                 )
             } catch {
                 _ = await self.revoke(
@@ -495,47 +489,7 @@ public final class OAuthClient: Sendable {
             throw OAuthClientError.accountFetchFailed("HTTP \(http.statusCode)")
         }
 
-        struct MePayload: Decodable {
-            struct Identifier: Decodable {
-                let value: String?
-                init(from decoder: Decoder) throws {
-                    let container = try decoder.singleValueContainer()
-                    if let number = try? container.decode(Int64.self) { value = String(number) }
-                    else if let string = try? container.decode(String.self), !string.isEmpty { value = string }
-                    else { value = nil }
-                }
-            }
-            struct User: Decodable {
-                let id: Identifier?
-                let name: String?
-                let email: String?
-            }
-            struct Workspace: Decodable {
-                let id: Identifier?
-                let name: String?
-            }
-            struct Drops: Decodable {
-                let endpoint: String?
-            }
-            let user: User?
-            let workspace: Workspace?
-            let drops: Drops?
-        }
-
-        let decoded = try JSONDecoder().decode(MePayload.self, from: data)
-        guard let drops = decoded.drops,
-              let rawDropsEndpoint = drops.endpoint, !rawDropsEndpoint.isEmpty,
-              Self.validateSameOriginEndpoint(rawDropsEndpoint, baseURL: baseURL) != nil else {
-            throw OAuthClientError.missingDropPermission
-        }
-        return OSAccountSnapshot(
-            userName: decoded.user?.name ?? "",
-            userEmail: decoded.user?.email ?? "",
-            workspaceName: decoded.workspace?.name ?? (url.host ?? "Laravel OS"),
-            dropsEndpoint: rawDropsEndpoint,
-            userID: decoded.user?.id?.value,
-            workspaceID: decoded.workspace?.id?.value
-        )
+        return try Self.decodeAccount(data, baseURL: baseURL)
     }
 
     /// Runs best-effort revocation in an isolated uncancelled task so a cancelled
@@ -589,7 +543,9 @@ public final class OAuthClient: Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "client_name": clientName,
-            "redirect_uris": [redirectURI]
+            "redirect_uris": [redirectURI],
+            // Servers can show this beside the connection.
+            "logo_uri": "https://raw.githubusercontent.com/aarondfrancis/os-drop/main/assets/icon.png"
         ])
 
         let (data, response) = try await session.data(for: req)
@@ -921,7 +877,7 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
                 conn,
                 status: "200 OK",
                 title: "Sign-in cancelled",
-                body: "You can close this tab and return to OS Drop.",
+                body: "You can close this tab and return to Dropmunk.",
                 callback: LoopbackCallback(code: nil, state: state, error: err, issuer: iss)
             )
         } else {
@@ -929,7 +885,7 @@ public final class LoopbackCallbackServer: @unchecked Sendable {
                 conn,
                 status: "200 OK",
                 title: "Authorization received",
-                body: "Return to OS Drop to finish connecting your Mac. You can close this tab.",
+                body: "Return to Dropmunk to finish connecting your Mac. You can close this tab.",
                 callback: LoopbackCallback(code: code, state: state, error: nil, issuer: iss)
             )
         }

@@ -3,12 +3,34 @@ import SwiftUI
 import OSDropCore
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, MercuryWellInteractionDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, MercuryWellInteractionDelegate {
     private struct PendingDrop {
         let job: QueuedDropJob
         let displayID: CGDirectDisplayID
     }
 
+    private enum FileDrag: Equatable {
+        case inactive
+        case tracking
+        case watching(CGDirectDisplayID, choosingDestination: Bool)
+        case overWell(CGDirectDisplayID)
+    }
+
+    private struct Rejection {
+        let job: QueuedDropJob
+        let message: String
+        let entireConnection: Bool
+
+        func blocks(_ other: QueuedDropJob) -> Bool {
+            guard job.auth == other.auth, let id = job.destinationID else { return false }
+            if entireConnection { return id.connectionID == other.destinationID?.connectionID }
+            return id == other.destinationID && job.endpointURL == other.endpointURL
+        }
+    }
+
+    private weak var activePicker: DestinationPicker?
+    var chooseDestination: @MainActor (DestinationPicker) -> DropDestinationID? = { $0.choose() }
+    private var welcomeWindow: WelcomeWindow?
     private let preferences: DropPreferences
     private let uploader: DropUploader
     private lazy var settingsController = SettingsController(preferences: preferences, uploader: uploader)
@@ -27,7 +49,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     private let spaceTransition = SpaceTransition()
     private var screensAsleep = false
     private var lastDragPasteboardCount: Int = NSPasteboard(name: .drag).changeCount
-    private var isSystemFileDragActive = false
+    private var fileDrag = FileDrag.inactive
+    private var dragReleaseCheck: Task<Void, Never>?
+    private var isSystemFileDragActive: Bool { fileDrag != .inactive }
     private var isUploading = false
     private var activeJobID: UUID?
     private var isRepositioningPopover = false
@@ -37,7 +61,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     override convenience init() {
         let preferences = DropPreferences(
-            historyDirectory: URL.applicationSupportDirectory.appendingPathComponent("com.aarondfrancis.osdrop", isDirectory: true)
+            historyDirectory: URL.applicationSupportDirectory.appendingPathComponent("com.aarondfrancis.osdrop", isDirectory: true),
+            deferMigration: AppUpdater.installingProcessID(for: Bundle.main.bundleURL) != nil
         )
         self.init(preferences: preferences) { id, screen in
             DisplayWell(displayID: id, screen: screen, preferences: preferences)
@@ -73,6 +98,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         setupInputMonitors()
         reconcileDisplays(NSScreen.screens)
         settingsController.startBackgroundUpdateChecks()
+        if WelcomeWindow.takeLaunchHint(for: preferences) { showWelcome() }
+    }
+
+    private func showWelcome() {
+        let window = WelcomeWindow { [weak self] choice in
+            guard let self, let well = self.menuWell else { return }
+            self.settingsController.selectedTab = .destination
+            self.settingsController.setupRequest = choice
+            self.showPopover(from: well.view, preferredEdge: self.preferredPopoverEdge(
+                for: well.panel.frame, in: well.screen
+            ))
+        }
+        window.delegate = self
+        welcomeWindow = window
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === welcomeWindow { welcomeWindow = nil }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -83,10 +128,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        activePicker?.cancel()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
         spaceTransition.cancel()
+        dragReleaseCheck?.cancel()
         wells.forEach { $0.remove() }
         wells.removeAll()
         if let m = dragMonitor { NSEvent.removeMonitor(m) }
@@ -113,6 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     /// Keep each display's renderer alive across changes to screen order or geometry.
     func reconcileDisplays(_ screens: [NSScreen]) {
+        activePicker?.cancel()
         let previous = Dictionary(uniqueKeysWithValues: wells.map { ($0.displayID, $0) })
         var seen = Set<CGDirectDisplayID>()
         wells = screens.compactMap { screen in
@@ -147,7 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         }
         if isUploading, uploadWell == nil {
             uploadWell = wells.first
-            uploadWell?.view.setUploading(true, progress: uploadProgress)
+            uploadWell?.view.setUploading(true, progress: uploadProgress, resuming: true)
         }
         syncRendererSettings()
         updateVisibility()
@@ -191,9 +239,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             NSApp.terminate(nil)
         }
 
-        popoverAnchorPanel = PopoverAnchorPanel()
-
         popover = NSPopover()
+        popoverAnchorPanel = PopoverAnchorPanel(popover: popover)
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
@@ -206,9 +253,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             guard statusItem == nil else { return }
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             if let button = item.button {
-                button.image = makeStatusBarIcon()
-                button.image?.isTemplate = true
-                button.toolTip = "OS Drop"
+                button.image = DropmunkBrand.menuBarImage()
+                button.toolTip = "Dropmunk"
                 button.action = #selector(handleStatusBarClick(_:))
                 button.sendAction(on: [.leftMouseUp, .rightMouseUp])
                 button.target = self
@@ -221,24 +267,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             NSStatusBar.system.removeStatusItem(existing)
             statusItem = nil
         }
-    }
-
-    private func makeStatusBarIcon() -> NSImage {
-        let size = NSSize(width: 18, height: 18)
-        let img = NSImage(size: size, flipped: false) { _ in
-            NSColor.labelColor.setStroke()
-            NSColor.labelColor.setFill()
-
-            let outer = NSBezierPath(ovalIn: NSRect(x: 2.5, y: 2.5, width: 13, height: 13))
-            outer.lineWidth = 1.4
-            outer.stroke()
-
-            let inner = NSBezierPath(ovalIn: NSRect(x: 6.2, y: 6.2, width: 5.6, height: 5.6))
-            inner.fill()
-            return true
-        }
-        img.isTemplate = true
-        return img
     }
 
     @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
@@ -256,6 +284,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             }
             menu.addItem(.separator())
 
+            let choices = settingsController.destinationChoices
+            if choices.count > 1 || choices.first?.isDefault == false {
+                let destinations = NSMenu()
+                for choice in choices {
+                    let item = destinations.addItem(
+                        withTitle: choice.title, action: #selector(menuSelectDestination(_:)), keyEquivalent: ""
+                    )
+                    item.target = self
+                    item.representedObject = choice.id
+                    item.state = choice.isDefault ? .on : .off
+                }
+                menu.addItem(withTitle: "Default Destination", action: nil, keyEquivalent: "").submenu = destinations
+            }
+
             let cornerMenu = NSMenu()
             let position = menuWell.map { preferences.position(displayID: $0.displayID, screenFrame: $0.screen.frame) }
             for c in DropCorner.allCases {
@@ -269,12 +311,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             menu.addItem(cornerParent)
 
             menu.addItem(.separator())
-            menu.addItem(withTitle: "Quit OS Drop", action: #selector(menuQuit), keyEquivalent: "q")
+            menu.addItem(withTitle: "Quit Dropmunk", action: #selector(menuQuit), keyEquivalent: "q")
             statusItem?.menu = menu
             statusItem?.button?.performClick(nil)
             statusItem?.menu = nil
         } else {
             togglePopover(from: sender, preferredEdge: .minY)
+        }
+    }
+
+    @objc private func menuSelectDestination(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? DropDestinationID else { return }
+        do { try preferences.setDefaultDestination(id) }
+        catch {
+            settingsController.signInError = error.localizedDescription
+            settingsController.selectedTab = .destination
+            menuOpenSettings()
         }
     }
 
@@ -323,6 +375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     private func showPopover(from view: NSView, preferredEdge: NSRectEdge, anchorFrame: CGRect? = nil) {
         guard let well = well(for: view) ?? menuWell else { return }
+        welcomeWindow?.close()
         if popoverWell !== well {
             if popover.isShown { popover.close() }
             popoverWell = well
@@ -334,7 +387,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         settingsController.refreshSystemStatuses()
 
         if view === well.view {
-            popoverAnchorPanel.setFrame(anchorFrame ?? well.panel.frame, display: false)
+            let anchor = well.view.restingFrame(for: anchorFrame ?? well.panel.frame)
+            popoverAnchorPanel.setFrame(anchor, display: false)
             popoverAnchorPanel.orderFrontRegardless()
             NSApp.activate()
             if let anchorView = popoverAnchorPanel.contentView {
@@ -383,7 +437,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
 
     func popoverDidClose(_ notification: Notification) {
         guard !isRepositioningPopover, !popover.isShown else { return }
-        settingsController.showKey = false
         if settingsController.selectedTab == .appearance {
             preferences.dismissBlendMigrationNotice()
         }
@@ -399,7 +452,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                 $0.showGlass()
             }
         }
-        spaceTransition.onSettle = { [weak self] in self?.refreshBackdrops() }
+        spaceTransition.onSettle = { [weak self] in
+            guard let self else { return }
+            self.refreshBackdrops()
+            if case .watching(let id, let choosing) = self.fileDrag,
+               let well = self.wells.first(where: { $0.displayID == id }) {
+                self.showDestinationHint(at: well, choosingDestination: choosing)
+            }
+        }
     }
 
     private func setupWorkspaceObservers() {
@@ -424,6 +484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     }
 
     @objc private func handleSleep() {
+        activePicker?.cancel()
         screensAsleep = true
         spaceTransition.cancel()
         globalDragEnded()
@@ -449,6 +510,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             well.isVisible = visible
             if visible {
                 refreshBackdrop(for: well, delay: .milliseconds(80))
+                // Auto-float can uncover the well after the first drag event.
+                if case .watching(well.displayID, let choosing) = fileDrag {
+                    showDestinationHint(at: well, choosingDestination: choosing)
+                }
             } else {
                 well.hud.hideHint(immediate: true)
                 well.showGlass()
@@ -457,6 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     }
 
     @objc func handleSpaceChange() {
+        activePicker?.cancel()
         spaceTransition.spaceChanged()
     }
 
@@ -491,44 +557,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     // MARK: - Space Gestures & Auto-Float File Drags
 
     private func setupInputMonitors() {
-        dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDragged) { [weak self] _ in
-            MainActor.assumeIsolated { self?.globalDragMoved() }
+        dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDragged) { [weak self] event in
+            MainActor.assumeIsolated { self?.globalDragMoved(choosingDestination: event.modifierFlags.contains(.option)) }
         }
         // Global monitors skip events delivered to this app. Also clear a cancelled
         // session on the next press if its source swallowed the release.
-        let events: NSEvent.EventTypeMask = [.leftMouseUp, .leftMouseDown, .gesture, .swipe]
+        let events: NSEvent.EventTypeMask = [
+            .leftMouseUp, .leftMouseDown, .rightMouseDown, .otherMouseDown, .gesture, .swipe
+        ]
         inputMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
-            MainActor.assumeIsolated { self?.handleInput(event) }
+            MainActor.assumeIsolated { self?.handleInput(event, global: true) }
         }
         localInputMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
-            MainActor.assumeIsolated { self?.handleInput(event) }
+            MainActor.assumeIsolated { self?.handleInput(event, global: false) }
             return event
         }
     }
 
-    private func handleInput(_ event: NSEvent) {
-        if event.type == .leftMouseUp || event.type == .leftMouseDown {
+    private func handleInput(_ event: NSEvent, global: Bool) {
+        // A transient popover on a nonactivating anchor can survive a click in
+        // another app. Close on the press without swallowing the original event.
+        if popover?.isShown == true, let window = popover.contentViewController?.view.window,
+           Self.shouldDismissSettings(on: event, global: global, window: window, statusWindow: statusItem?.button?.window) {
+            popover.close()
+        }
+
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp:
             if event.type == .leftMouseDown { wells.forEach { $0.hud.hideHover() } }
             globalDragEnded()
-        } else if preferences.backdropMode == .wallpaper, wells.contains(where: { $0.isVisible }) {
-            spaceTransition.observe(event)
+        case .gesture, .swipe:
+            if preferences.backdropMode == .wallpaper, wells.contains(where: { $0.isVisible }) {
+                spaceTransition.observe(event)
+            }
+        default: break
         }
     }
 
-    private func globalDragMoved() {
-        guard !screensAsleep else { return }
-        let board = NSPasteboard(name: .drag)
-        guard board.changeCount != lastDragPasteboardCount else { return }
-        lastDragPasteboardCount = board.changeCount
-        if board.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
-            || board.availableType(from: [.png, .tiff]) != nil {
-            beginFileDrag()
+    static func shouldDismissSettings(
+        on event: NSEvent, global: Bool, window: NSWindow, statusWindow: NSWindow?
+    ) -> Bool {
+        guard event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown,
+              window.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
+        if global { return true }
+        guard let target = event.window else { return true }
+
+        // Let the existing toggle actions close or move the popover themselves.
+        if target === statusWindow && event.type == .leftMouseDown { return false }
+        if target is DropPanel && (event.type == .rightMouseDown ||
+            (event.type == .leftMouseDown && event.modifierFlags.contains(.control))) { return false }
+
+        var owner: NSWindow? = target
+        while let current = owner {
+            if current === window || current.level == .popUpMenu { return false }
+            owner = current.sheetParent ?? current.parent
         }
+        return true
+    }
+
+    private func globalDragMoved(choosingDestination: Bool) {
+        guard !screensAsleep, activePicker == nil else { return }
+        if !isSystemFileDragActive {
+            let board = NSPasteboard(name: .drag)
+            guard board.changeCount != lastDragPasteboardCount else { return }
+            lastDragPasteboardCount = board.changeCount
+            guard board.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+                || board.availableType(from: [.png, .tiff]) != nil else { return }
+        }
+        trackFileDrag(at: NSEvent.mouseLocation, choosingDestination: choosingDestination)
+    }
+
+    func trackFileDrag(at point: CGPoint, choosingDestination: Bool = false) {
+        beginFileDrag()
+        var active: DisplayWell?
+        for well in wells {
+            let onDisplay = well.screen.frame.contains(point)
+            well.view.watchFile(at: onDisplay ? point : nil)
+            if onDisplay { active = well }
+        }
+
+        // AppKit owns the release cue over the target. Elsewhere only update
+        // the pills when crossing displays or changing the Option modifier.
+        if let active, fileDrag == .overWell(active.displayID) { return }
+        // Resume the preview on the next movement after upload feedback clears.
+        if active?.hud.current?.kind.isHint == false { active = nil }
+        let next = active.map {
+            FileDrag.watching($0.displayID, choosingDestination: choosingDestination)
+        } ?? .tracking
+        guard next != fileDrag else { return }
+        fileDrag = next
+        for well in wells where well !== active { well.hud.hideHint() }
+        if let active { showDestinationHint(at: active, choosingDestination: choosingDestination) }
     }
 
     private func beginFileDrag() {
         guard !isSystemFileDragActive else { return }
-        isSystemFileDragActive = true
+        fileDrag = .tracking
+        // A drag source can swallow mouse-up. End the whole session in that
+        // case so a stale hint or floating well can't return on a new Space.
+        dragReleaseCheck = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                self.checkForMissedRelease(pressedMouseButtons: NSEvent.pressedMouseButtons)
+            }
+        }
         wells.forEach { $0.hud.hideHover() }
         if preferences.windowLayer == .autoFloat {
             applyWindowLayers()
@@ -536,10 +669,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         }
     }
 
+    func checkForMissedRelease(pressedMouseButtons: Int) {
+        if pressedMouseButtons & 1 == 0 { globalDragEnded() }
+    }
+
     private func globalDragEnded() {
         guard isSystemFileDragActive else { return }
-        isSystemFileDragActive = false
-        wells.forEach { $0.hud.hideHint() }
+        fileDrag = .inactive
+        dragReleaseCheck?.cancel()
+        dragReleaseCheck = nil
+        lastDragPasteboardCount = NSPasteboard(name: .drag).changeCount
+        for well in wells {
+            well.view.finishFileDrag()
+            well.hud.hideHint()
+        }
         if preferences.windowLayer == .autoFloat { applyWindowLayers() }
     }
 
@@ -569,20 +712,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 well.panel.animator().setFrame(frame, display: true)
                 if anchored && !reopen {
-                    popoverAnchorPanel.animator().setFrame(frame, display: false)
+                    popoverAnchorPanel.animator().setFrame(well.view.restingFrame(for: frame), display: false)
                 }
             } completionHandler: { [weak self, weak well] in
                 Task { @MainActor in
                     guard let well, well.layoutID == layoutID else { return }
                     well.layoutID = nil
+                    well.view.requestStaticFrame()
                     self?.refreshBackdrop(for: well)
                 }
             }
         } else {
             well.layoutID = nil
             well.panel.setFrame(frame, display: true)
+            well.view.requestStaticFrame()
             if anchored && !reopen {
-                popoverAnchorPanel.setFrame(frame, display: false)
+                popoverAnchorPanel.setFrame(well.view.restingFrame(for: frame), display: false)
             }
             refreshBackdrop(for: well)
         }
@@ -625,16 +770,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         refreshBackdrop(for: well)
     }
 
-    func mercuryViewDragEntered(_ view: MercuryWellView) {
+    private var readyDefault: DropDestination? {
+        guard let target = preferences.defaultDestination, settingsController.isReady(target) else { return nil }
+        return target
+    }
+
+    private var hasReadyDestination: Bool {
+        preferences.destinations.contains(where: settingsController.isReady)
+    }
+
+    private func hasAlternative(to target: DropDestination) -> Bool {
+        preferences.destinations.contains { $0.id != target.id && settingsController.isReady($0) }
+    }
+
+    func mercuryViewDragEntered(_ view: MercuryWellView, choosingDestination: Bool = false) {
         guard let well = well(for: view) else { return }
         beginFileDrag()
+        fileDrag = .overWell(well.displayID)
+        for other in wells where other !== well { other.hud.hideHint() }
         if popover?.isShown == true { popover.performClose(nil) }
         guard uploadWell !== well else { return }
-        well.showHUD(
-            preferences.isConfigured ? "Release to drop" : "Sign in to Laravel OS first",
-            meta: preferences.isConfigured ? preferences.activeDestinationLabel : "",
-            kind: .drag(allowed: preferences.isConfigured)
-        )
+        if !choosingDestination, let target = readyDefault {
+            well.showHUD(
+                "Release to drop", meta: "\(target.name) · \(target.source)",
+                kind: .drag(allowed: true, showsShortcut: hasAlternative(to: target))
+            )
+        } else if hasReadyDestination {
+            well.showHUD("Release to choose a destination", kind: .drag(allowed: true))
+        } else {
+            well.showHUD("Set up a destination first", kind: .drag(allowed: false))
+        }
     }
 
     func mercuryViewDragEnded(_ view: MercuryWellView) {
@@ -642,41 +807,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
     }
 
     func mercuryViewDragExited(_ view: MercuryWellView) {
-        well(for: view)?.hud.hideHint()
+        guard let well = well(for: view), fileDrag == .overWell(well.displayID) else { return }
+        fileDrag = .tracking
+        well.hud.hideHint()
     }
 
     func mercuryView(_ view: MercuryWellView, hoverChanged hovered: Bool) {
         guard let well = well(for: view) else { return }
         guard hovered else { return well.hud.hideHover() }
-        guard well.isVisible, !well.isDragging, !isSystemFileDragActive, !spaceTransition.isActive,
+        guard !isSystemFileDragActive else { return }
+        showDestinationHint(at: well, choosingDestination: false)
+    }
+
+    private func showDestinationHint(at well: DisplayWell, choosingDestination: Bool) {
+        guard activePicker == nil, well.isVisible, !well.isDragging, !spaceTransition.isActive,
               uploadWell !== well, popover?.isShown != true else { return }
-        well.showHUD(
-            preferences.isConfigured ? "Drop to \(preferences.activeDestinationLabel)" : "Right-click to sign in",
-            meta: preferences.isConfigured ? preferences.endpointHostLabel : "",
-            kind: .hover
-        )
+        func kind(showsShortcut: Bool) -> WhisperKind {
+            isSystemFileDragActive ? .watching(showsShortcut: showsShortcut) : .hover(showsShortcut: showsShortcut)
+        }
+        if !choosingDestination, let target = readyDefault {
+            well.showHUD(
+                "Drop to \(target.name)", meta: target.source, kind: kind(showsShortcut: hasAlternative(to: target))
+            )
+        } else if hasReadyDestination {
+            well.showHUD("Drop to choose a destination", kind: kind(showsShortcut: false))
+        } else if isSystemFileDragActive {
+            well.hud.hideHint()
+        } else {
+            well.showHUD("Right-click to set up a destination", kind: .hover(showsShortcut: false))
+        }
     }
 
     // MARK: - Upload Orchestration
 
-    func mercuryView(_ view: MercuryWellView, didReceive items: [DroppedFileItem]) -> Bool {
-        guard let well = well(for: view), !items.isEmpty else { return false }
-        guard preferences.isConfigured else {
-            view.triggerErrorFlash()
-            settingsController.selectedTab = .destination
-            showPopover(from: view, preferredEdge: preferredPopoverEdge(for: well.panel.frame, in: well.screen))
-            return false
+    private func pickDestination(_ choices: [DestinationChoice], at well: DisplayWell) -> DropDestinationID? {
+        let picker = DestinationPicker(
+            choices: choices, anchor: well.panel.frame, visibleFrame: well.screen.visibleFrame
+        )
+        activePicker = picker
+        // Keep the source well visible after Option-release. Avoid drawing an
+        // upload HUD through the pills if an earlier drop finishes meanwhile.
+        let hudAlpha = well.hud.alphaValue
+        well.hud.hideHint(immediate: true)
+        well.hud.alphaValue = 0
+        if preferences.windowLayer == .autoFloat {
+            well.showGlass()
+            well.panel.applyWindowLayer(.autoFloat, draggingFiles: true)
         }
-        return enqueue(from: well) { try preferences.acceptDrops(items) }
+        well.view.watchFile(at: CGPoint(x: picker.frame.midX, y: picker.frame.midY))
+        defer {
+            activePicker = nil
+            well.view.finishFileDrag()
+            well.hud.alphaValue = hudAlpha
+            if preferences.windowLayer == .autoFloat, wells.contains(where: { $0 === well }) {
+                well.panel.applyWindowLayer(.autoFloat)
+                refreshBackdrop(for: well)
+            }
+        }
+        return chooseDestination(picker)
+    }
+
+    func mercuryView(
+        _ view: MercuryWellView, didReceive items: [DroppedFileItem], choosingDestination: Bool = false
+    ) -> Bool {
+        guard activePicker == nil, let well = well(for: view), !items.isEmpty else { return false }
+        let target: DropDestination
+        if !choosingDestination, let current = readyDefault {
+            target = current
+        } else {
+            let choices = settingsController.destinationChoices
+            guard !choices.isEmpty else {
+                view.triggerErrorFlash()
+                settingsController.selectedTab = .destination
+                if popover != nil {
+                    showPopover(from: view, preferredEdge: preferredPopoverEdge(for: well.panel.frame, in: well.screen))
+                }
+                return false
+            }
+            // A refresh or sign-out can finish while the pills are on screen.
+            let offered = preferences.destinations
+            guard let id = pickDestination(choices, at: well), self.well(for: view) === well,
+                  choices.contains(where: { $0.id == id }),
+                  let selected = offered.first(where: { $0.id == id }) else { return false }
+            guard preferences.destination(id) == selected, settingsController.isReady(selected) else {
+                well.showHUD("Destination changed", meta: "Drop again to choose", kind: .error)
+                return false
+            }
+            target = selected
+        }
+        return enqueue(from: well) { try preferences.acceptDrops(items, to: target.id) }
     }
 
     private func enqueue(from well: DisplayWell, _ accept: () throws -> [QueuedDropJob]) -> Bool {
         do {
             guard !settingsController.installingUpdate else {
                 throw DropUploadError.transportFailure("Update in progress. Drop again after relaunch.")
-            }
-            if preferences.authMode == .customWebhook, !settingsController.commitSigningKeyDraft() {
-                throw DropUploadError.transportFailure(preferences.lastKeychainError ?? "Check your signing key.")
             }
             let jobs = try accept()
             pendingDropQueue.append(contentsOf: jobs.map { PendingDrop(job: $0, displayID: well.displayID) })
@@ -698,13 +923,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
         guard !isUploading, let first = pendingDropQueue.first else { return }
 
         // Keep one FIFO upload queue. Progress belongs to the display that accepted the drop.
-        let batch = pendingDropQueue.prefix { $0.displayID == first.displayID }.map(\.job)
+        let batch = pendingDropQueue.prefix {
+            $0.displayID == first.displayID && $0.job.destinationID == first.job.destinationID
+        }.map(\.job)
         pendingDropQueue.removeFirst(batch.count)
         uploadWell = wells.first { $0.displayID == first.displayID } ?? wells.first
 
         let totalCount = batch.count
         let uploadStarted = CFAbsoluteTimeGetCurrent()
-        let batchHostLabel = Set(batch.map(\.hostLabel)).count == 1 ? batch[0].hostLabel : "multiple destinations"
+        let batchHostLabel = preferences.destinations.count > 1
+            ? "\(first.job.destinationLabel) · \(first.job.hostLabel)" : first.job.hostLabel
 
         isUploading = true
         updateProgress(0.08)
@@ -713,7 +941,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
             guard let self else { return }
             var succeeded = 0
             var lastError: String?
-            var haltedAuthFailures: [(endpoint: String, auth: UploadAuth, message: String)] = []
+            var haltedAuthFailures: [Rejection] = []
 
             for (idx, job) in batch.enumerated() {
                 guard !Task.isCancelled else { return }
@@ -727,7 +955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                 defer { self.activeJobID = nil }
 
                 // If an earlier item in this batch got 401/403 on the same endpoint/credentials, pause remaining items.
-                if let halted = haltedAuthFailures.first(where: { $0.endpoint == job.endpointURL && $0.auth == job.auth }) {
+                if let halted = haltedAuthFailures.first(where: { $0.blocks(job) }) {
                     self.markDropFailed(jobID: job.id, detail: halted.message)
                     continue
                 }
@@ -746,7 +974,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                         onPrepared: { @MainActor [weak self] filename, byteCount in
                             // Archiving a folder can take long enough for the user to sign out.
                             guard let self, self.activeJobID == job.id else { throw CancellationError() }
-                            guard self.preferences.canStart(job) else { throw DropUploadError.transportFailure(changed) }
+                            try self.preferences.validatePreparedUpload(job, byteCount: byteCount)
                             self.preferences.notePreparedPayload(id: job.id, filename: filename, byteCount: byteCount)
                         }
                     ) { [weak self] fileProgress in
@@ -767,10 +995,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                     self.markDropFailed(jobID: job.id, detail: msg)
                     self.settingsController.reportRejectedUpload(uploadError, job: job)
                     switch uploadError {
-                    case .unauthorized, .insufficientScope, .httpFailure(403, _):
-                        if !haltedAuthFailures.contains(where: { $0.endpoint == job.endpointURL && $0.auth == job.auth }) {
-                            haltedAuthFailures.append((job.endpointURL, job.auth, msg))
-                        }
+                    case .unauthorized(let isOAuth):
+                        haltedAuthFailures.append(Rejection(job: job, message: msg, entireConnection: isOAuth))
+                    case .insufficientScope:
+                        haltedAuthFailures.append(Rejection(job: job, message: msg, entireConnection: false))
                     default:
                         break
                     }
@@ -786,7 +1014,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Mer
                 var remaining: [PendingDrop] = []
                 for pending in self.pendingDropQueue {
                     let queued = pending.job
-                    if let halted = haltedAuthFailures.first(where: { $0.endpoint == queued.endpointURL && $0.auth == queued.auth }) {
+                    if let halted = haltedAuthFailures.first(where: { $0.blocks(queued) }) {
                         self.markDropFailed(jobID: queued.id, detail: halted.message)
                     } else {
                         remaining.append(pending)

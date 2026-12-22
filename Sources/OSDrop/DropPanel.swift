@@ -41,14 +41,16 @@ final class DropPanel: NSPanel {
 
 // MARK: - Floating Popover Anchor Panel
 
-/// Invisible, click-through floating anchor mirroring `DropPanel.frame` while the
+/// Invisible, click-through floating anchor following the resting well while the
 /// Settings popover is open so the popover always appears in front of regular app
 /// windows even when the Mercury Well sits at desktop level.
 @MainActor
-final class PopoverAnchorPanel: NSPanel {
+final class PopoverAnchorPanel: NSPanel, NSWindowDelegate {
     static let popoverLevel = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
+    private weak var popover: NSPopover?
 
-    init() {
+    init(popover: NSPopover? = nil) {
+        self.popover = popover
         super.init(
             contentRect: CGRect(x: 0, y: 0, width: 88, height: 88),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -69,6 +71,15 @@ final class PopoverAnchorPanel: NSPanel {
         let anchorView = NSView(frame: CGRect(x: 0, y: 0, width: 88, height: 88))
         anchorView.autoresizingMask = [.width, .height]
         contentView = anchorView
+        delegate = self
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        // AppKit follows the anchor's origin but retains the rect passed to show().
+        // Track the live bounds during slider animations, including the bottom edge.
+        guard isVisible, let popover, popover.isShown, let contentView,
+              popover.positioningRect != contentView.bounds else { return }
+        popover.positioningRect = contentView.bounds
     }
 
     override var canBecomeKey: Bool { false }
@@ -78,55 +89,109 @@ final class PopoverAnchorPanel: NSPanel {
 // MARK: - Unobtrusive Floating Whisper Pill HUD
 
 enum WhisperKind: Equatable {
-    case hover
-    case drag(allowed: Bool)
+    case hover(showsShortcut: Bool)
+    case watching(showsShortcut: Bool)
+    case drag(allowed: Bool, showsShortcut: Bool = false)
     case uploading
     case success
     case error
 
+    var showsShortcut: Bool {
+        switch self {
+        case .hover(let show), .watching(let show), .drag(true, let show): return show
+        case .drag(false, _), .uploading, .success, .error: return false
+        }
+    }
+
     var isHint: Bool {
         switch self {
-        case .hover, .drag: return true
+        case .hover, .watching, .drag: return true
         case .uploading, .success, .error: return false
         }
     }
 
     func canReplace(_ current: WhisperKind) -> Bool {
         switch self {
-        case .hover: return current == .hover
-        case .drag: return current.isHint
+        case .hover:
+            if case .hover = current { return true }
+            return false
+        case .watching, .drag: return current.isHint
         case .uploading, .success, .error: return true
         }
     }
 
-    // Tracking areas can disappear without sending mouseExited (for example
-    // when an auto-floating well goes back behind a window after a drop).
+    // Hover can miss mouseExited. File hints follow the drag session's
+    // lifetime, including its fallback for a missed mouse-up.
     var lifetime: Duration? {
         switch self {
         case .hover, .success: return .milliseconds(2400)
-        case .drag: return .seconds(5)
-        case .uploading: return nil
+        case .watching, .drag, .uploading: return nil
         case .error: return .seconds(4)
         }
     }
 
     var dotColor: Color {
         switch self {
-        case .hover: return Color(red: 0.52, green: 0.70, blue: 1.0)
-        case .drag(true): return .white
-        case .uploading: return Color(red: 0.58, green: 0.78, blue: 1.0)
+        case .hover, .watching: return DropmunkBrand.link
+        case .drag(true, _): return .white
+        case .uploading: return DropmunkBrand.persimmon
         case .success: return Color(red: 0.32, green: 0.82, blue: 0.60)
-        case .error, .drag(false): return Color(red: 0.94, green: 0.43, blue: 0.43)
+        case .error, .drag(false, _): return Color(red: 0.94, green: 0.43, blue: 0.43)
         }
     }
 }
 
-private struct WhisperPillView: View {
+/// The passive HUD and the interactive destination rows use the same glass.
+struct WhisperCapsule: View {
+    var highlighted = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        Capsule(style: .circular)
+            .fill(Color(red: 0.06, green: 0.07, blue: 0.09).opacity(reduceTransparency ? 1 : 0.84))
+            .overlay(Capsule(style: .circular).fill(DropmunkBrand.persimmon.opacity(highlighted ? 0.14 : 0)))
+            .overlay(Capsule(style: .circular).strokeBorder(
+                highlighted ? DropmunkBrand.link.opacity(0.9) : .white.opacity(0.14), lineWidth: 1
+            ))
+    }
+}
+
+struct WhisperPillView: View {
     let text: String
     let meta: String
     let kind: WhisperKind
+    let corner: DropCorner
 
     var body: some View {
+        // Keep the destination closest to the well on either edge of the display.
+        VStack(alignment: corner.isRight ? .trailing : .leading, spacing: DestinationStackLayout.gap) {
+            if !corner.isTop { shortcut }
+            message
+            if corner.isTop { shortcut }
+        }
+        .shadow(color: .black.opacity(0.28), radius: 8, x: 0, y: 2)
+        .fixedSize()
+        .padding(WhisperHUDPanel.shadowInset)
+    }
+
+    @ViewBuilder private var shortcut: some View {
+        if kind.showsShortcut {
+            HStack(spacing: 5) {
+                Image(systemName: "option")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(DropmunkBrand.link)
+                    .accessibilityHidden(true)
+                Text("Option-drag to choose")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.82))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(WhisperCapsule())
+        }
+    }
+
+    private var message: some View {
         HStack(spacing: 7) {
             Circle()
                 .fill(kind.dotColor)
@@ -147,23 +212,13 @@ private struct WhisperPillView: View {
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 6)
-        .background(
-            Capsule()
-                .fill(Color(red: 0.06, green: 0.07, blue: 0.09).opacity(0.84))
-                .overlay(
-                    Capsule()
-                        .strokeBorder(.white.opacity(0.14), lineWidth: 1)
-                )
-        )
-        .shadow(color: .black.opacity(0.28), radius: 8, x: 0, y: 2)
-        .fixedSize()
-        .padding(24)
+        .background(WhisperCapsule())
     }
 }
 
 @MainActor
 final class WhisperHUDPanel: NSPanel {
-    private static let shadowInset: CGFloat = 24
+    static let shadowInset: CGFloat = 24
     private let hosting: NSHostingView<WhisperPillView>
     private var dismissal: Task<Void, Never>?
     private(set) var current: (text: String, meta: String, kind: WhisperKind)?
@@ -171,7 +226,9 @@ final class WhisperHUDPanel: NSPanel {
     private var lastCorner: DropCorner?
 
     init() {
-        self.hosting = NSHostingView(rootView: WhisperPillView(text: "", meta: "", kind: .hover))
+        self.hosting = NSHostingView(rootView: WhisperPillView(
+            text: "", meta: "", kind: .hover(showsShortcut: false), corner: .topRight
+        ))
         super.init(
             contentRect: CGRect(x: 0, y: 0, width: 240, height: 76),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -206,8 +263,8 @@ final class WhisperHUDPanel: NSPanel {
         let geometryChanged = lastAnchorFrame != panelFrame || lastCorner != corner
         let reveal = current == nil || !isVisible
 
-        if contentChanged {
-            hosting.rootView = WhisperPillView(text: text, meta: meta, kind: kind)
+        if contentChanged || lastCorner != corner {
+            hosting.rootView = WhisperPillView(text: text, meta: meta, kind: kind, corner: corner)
             hosting.invalidateIntrinsicContentSize()
             hosting.layoutSubtreeIfNeeded()
             current = (text, meta, kind)
@@ -268,7 +325,7 @@ final class WhisperHUDPanel: NSPanel {
     }
 
     func hideHover() {
-        if current?.kind == .hover { hide() }
+        if case .hover = current?.kind { hide() }
     }
 
     func hideHint(immediate: Bool = false) {

@@ -11,7 +11,7 @@ fi
 if [[ "$state" == "missing" ]]; then
   gh release create "$RELEASE_TAG" \
     --repo "$REPOSITORY" --target "$TARGET_SHA" --verify-tag \
-    --title "OS Drop $RELEASE_TAG" "${notes[@]}" --draft
+    --title "Dropmunk $RELEASE_TAG" "${notes[@]}" --draft
 elif [[ -n "$CUSTOM_NOTES" ]]; then
   gh release edit "$RELEASE_TAG" --repo "$REPOSITORY" "${notes[@]}"
 fi

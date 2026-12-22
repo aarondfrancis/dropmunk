@@ -415,4 +415,4 @@ jobs:
             --repo "$REPOSITORY" \
             --draft=false \
             --latest="$MARK_LATEST"
-          echo "Published OS Drop $RELEASE_TAG (latest=$MARK_LATEST)"
+          echo "Published Dropmunk $RELEASE_TAG (latest=$MARK_LATEST)"

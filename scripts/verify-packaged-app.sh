@@ -21,6 +21,8 @@ if plutil -extract NSScreenCaptureUsageDescription raw "$APP/Contents/Info.plist
   exit 1
 fi
 test -s "$APP/Contents/Resources/MercuryWell.metal"
+cmp "$ROOT/Sources/OSDrop/Resources/Dropmunk.png" "$APP/Contents/Resources/Dropmunk.png"
+test -s "$APP/Contents/Resources/AppIcon.icns"
 "$APP/Contents/MacOS/OSDrop" --check-shaders
 
 # Repeat without a precompiled library to exercise the fallback on its own.

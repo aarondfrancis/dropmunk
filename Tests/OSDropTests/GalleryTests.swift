@@ -1,0 +1,225 @@
+import AppKit
+import SwiftUI
+import XCTest
+import OSDropCore
+@testable import OSDrop
+
+/// Opt-in store captures. Use real views and the Metal shader, with no access
+/// to the user's drop history, Keychain, or desktop pixels.
+final class GalleryTests: XCTestCase {
+    @MainActor
+    func testExportGallery() throws {
+        guard let path = ProcessInfo.processInfo.environment["DROPMUNK_GALLERY_DIR"] else { return }
+        _ = NSApplication.shared
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        let suite = "Dropmunk.gallery.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+        let home = "https://home.example.com"
+        let account = OSAccountSnapshot(
+            userName: "Alex", userEmail: "alex@example.com", workspaceName: "HomeOS",
+            destinations: [
+                .init(id: "inbox", name: "Inbox", endpoint: home + "/api/drops", maxBytes: 104_857_600),
+                .init(id: "finance.receipts", name: "Receipts", endpoint: home + "/api/drops/finance.receipts", maxBytes: 10_485_760)
+            ], defaultDestinationID: "inbox", userID: "42"
+        )
+        try prefs.saveOAuthConnection(.init(baseURL: home, accessToken: "demo", revocationEndpoint: "", account: account))
+        try prefs.saveWebhook(name: "Photo archive", endpoint: "https://images.example.com/drop", signingKey: "")
+        try prefs.saveWebhook(name: "Project files", endpoint: "https://files.example.com/drop", signingKey: "")
+        let examples: [(String, Int64, Int, TimeInterval)] = [
+            ("Sunset.jpg", 1_429_000, 2, 7800), ("Project notes.md", 4200, 3, 4260),
+            ("Dashboard.png", 457_000, 0, 2160), ("Train ticket.pdf", 882_000, 1, 1140),
+            ("Coffee shop.pdf", 236_000, 1, 122), ("Interview.mov", 39_600_000, 3, 4)
+        ]
+        for (file, bytes, target, age) in examples {
+            let destination = prefs.destinations[target]
+            prefs.addOrUpdateDrop(DropRecord(
+                filename: file, byteSize: bytes, fileExtension: (file as NSString).pathExtension,
+                routeLabel: destination.name, timestamp: Date().addingTimeInterval(-age),
+                status: age == 4 ? .uploading : .delivered, sourceLabel: destination.source
+            ))
+        }
+
+        let controller = SettingsController(preferences: prefs, uploader: DropUploader())
+        let screen = try XCTUnwrap(NSScreen.main)
+        let well = DisplayWell(displayID: try XCTUnwrap(screen.displayID), screen: screen, preferences: prefs)
+        defer { well.remove() }
+        let shader = try WellSnapshot(side: 512)
+        let normal = try pickerImage(controller.destinationChoices, down: 0)
+        let selected = try pickerImage(controller.destinationChoices, down: 2)
+        let arrow = NSCursor.arrow.image
+        for (name, tab) in [("destination", SettingsController.Tab.destination), ("drops", .recent), ("appearance", .appearance)] {
+            controller.selectedTab = tab
+            let panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: PopoverTheme.width, height: PopoverTheme.height),
+                                styleMask: .borderless, backing: .buffered, defer: false)
+            panel.appearance = NSAppearance(named: .darkAqua)
+            let content = NSHostingView(rootView: SettingsPopoverView(controller: controller, well: well)
+                .environment(\.controlActiveState, .key))
+            panel.contentView = content
+            let settings = try capture(content)
+            let state = tab == .recent ? MercuryUniforms(upload: 1, progress: 0.68) : MercuryUniforms()
+            let portrait = try shader.image(state)
+            for dark in [false, true] {
+                let scene = ZStack {
+                    GalleryWallpaper(dark: dark)
+                    Image(nsImage: settings)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.17)))
+                        .shadow(color: .black.opacity(0.35), radius: 20, y: 8)
+                        .position(x: 210, y: 304)
+                    Image(decorative: portrait, scale: 1).resizable()
+                        .frame(width: 206, height: 206).position(x: 495, y: 157)
+                }.frame(width: 604, height: 608)
+                try save(scene, to: directory.appendingPathComponent("\(name)-\(dark ? "dark" : "light").png"))
+            }
+        }
+        try save(WelcomeView(choose: { _ in }, dismiss: {}), to: directory.appendingPathComponent("welcome.png"))
+        let awake = try shader.image(MercuryUniforms(drag: 1))
+        for dark in [false, true] {
+            let scene = ZStack {
+                GalleryWallpaper(dark: dark)
+                Image(decorative: awake, scale: 1).resizable()
+                    .frame(width: 192, height: 192).position(x: 180, y: 95)
+                Image(nsImage: selected).position(x: 180, y: 237)
+                Image(nsImage: arrow).position(x: 169, y: 228)
+            }.frame(width: 360, height: 362)
+            try save(scene, to: directory.appendingPathComponent("choose-\(dark ? "dark" : "light").png"), scale: 3)
+        }
+        try renderDemo(shader, normal: normal, selected: selected, in: directory)
+    }
+
+    @MainActor
+    private func pickerImage(_ choices: [DestinationChoice], down: Int) throws -> NSImage {
+        let picker = DestinationPicker(
+            choices: choices, anchor: CGRect(x: 180, y: 330, width: 180, height: 180),
+            visibleFrame: CGRect(x: 0, y: 0, width: 600, height: 600)
+        )
+        for _ in 0..<down {
+            picker.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: picker.windowNumber,
+                context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 125
+            )))
+        }
+        return try capture(XCTUnwrap(picker.contentView))
+    }
+
+    @MainActor
+    private func renderDemo(_ shader: WellSnapshot, normal: NSImage, selected: NSImage, in directory: URL) throws {
+        let cursor = NSCursor.arrow.image
+        let frames = directory.appendingPathComponent("frames")
+        try FileManager.default.createDirectory(at: frames, withIntermediateDirectories: true)
+        for frame in 0..<130 {
+            try autoreleasepool {
+                func ease(_ start: Int, _ end: Int) -> CGFloat {
+                    let t = min(1, max(0, CGFloat(frame - start) / CGFloat(end - start)))
+                    return t * t * (3 - 2 * t)
+                }
+                let drag = ease(0, 32)
+                let pick = ease(45, 58)
+                let upload = ease(68, 74) - ease(98, 103)
+                let progress = ease(68, 99)
+                let state = MercuryUniforms(
+                    cursor: SIMD2(-0.85, -0.52) * Float(1 - drag),
+                    time: Float(frame) / 20, drag: Float(ease(22, 31) - ease(66, 73)),
+                    upload: Float(upload), progress: Float(progress),
+                    pulse: frame < 100 ? 0 : Float(1 - ease(100, 122)),
+                    watching: Float(1 - ease(22, 31) + ease(123, 129)), tuck: frame < 68 ? 0 : Float(1 - ease(68, 78))
+                )
+                let face = try shader.image(state)
+                let x = 23 + 208 * drag - 42 * pick
+                let y = 201 - 81 * drag + 104 * pick - sin(drag * .pi) * 44
+                let scene = ZStack {
+                    GalleryWallpaper(dark: true)
+                    Image(decorative: face, scale: 1).resizable()
+                        .frame(width: 192, height: 192).position(x: 200, y: 95)
+                    if frame < 44 {
+                        if frame < 26 {
+                            WhisperPillView(text: "Drop to Inbox", meta: "HomeOS",
+                                            kind: .watching(showsShortcut: true), corner: .topRight)
+                                .position(x: 200, y: 223)
+                        } else {
+                            WhisperPillView(text: "Release to choose a destination", meta: "",
+                                            kind: .drag(allowed: true), corner: .topRight)
+                                .position(x: 200, y: 204)
+                        }
+                        Image(systemName: "doc.fill")
+                            .font(.system(size: 34)).foregroundStyle(.white)
+                            .overlay {
+                                Text("PDF").font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white).padding(.horizontal, 4).padding(.vertical, 1)
+                                    .background(.red, in: RoundedRectangle(cornerRadius: 3))
+                                    .offset(y: 5)
+                            }
+                            .shadow(color: .black.opacity(0.38), radius: 3, y: 3)
+                            .position(x: x + 9, y: y + 10)
+                    } else if frame < 68 {
+                        Image(nsImage: frame < 57 ? normal : selected).position(x: 200, y: 237)
+                    } else if frame < 100 {
+                        WhisperPillView(text: "Coffee shop.pdf", meta: "\(Int(progress * 100))%",
+                                        kind: .uploading, corner: .topRight)
+                            .position(x: 200, y: 215)
+                    } else {
+                        WhisperPillView(text: "Upload successful", meta: "Receipts · HomeOS",
+                                        kind: .success, corner: .topRight)
+                            .opacity(1 - ease(120, 129)).position(x: 200, y: 215)
+                    }
+                    Image(nsImage: cursor).opacity(1 - ease(68, 73)).position(x: x, y: y)
+                }.frame(width: 400, height: 330)
+                try save(scene, to: frames.appendingPathComponent("\(frame).png"))
+            }
+        }
+    }
+
+    @MainActor
+    private func capture(_ view: NSView) throws -> NSImage {
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
+        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let image = NSImage(size: view.bounds.size)
+        image.addRepresentation(rep)
+        return image
+    }
+
+    @MainActor
+    private func save(_ view: some View, to url: URL, scale: CGFloat = 2) throws {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = scale
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url)
+    }
+}
+
+private struct GalleryWallpaper: View {
+    let dark: Bool
+
+    var body: some View {
+        Canvas { context, size in
+            let w = size.width, h = size.height
+            let colors = dark
+                ? [0x13152F, 0x5351AB, 0x376ACD, 0x69BBE1, 0xAD88F3, 0x573BD5, 0x291F79, 0x111631]
+                : [0xFFEBCE, 0xFFAB77, 0xFF7955, 0xFFB6A2, 0xEBABCB, 0x9B9EEA, 0x768DE5, 0x3C48BA]
+            let palette = colors.map {
+                Color(red: Double($0 >> 16) / 255, green: Double(($0 >> 8) & 255) / 255, blue: Double($0 & 255) / 255)
+            }
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .linearGradient(
+                Gradient(colors: [palette[0], palette[1]]), startPoint: CGPoint(x: w * 0.75, y: 0),
+                endPoint: CGPoint(x: w * 0.35, y: h * 0.9)))
+            for i in 0..<6 {
+                let t = CGFloat(i) / 5
+                var path = Path()
+                path.move(to: CGPoint(x: 0, y: h * (0.32 + 0.64 * t)))
+                path.addCurve(to: CGPoint(x: w, y: h * (0.28 + 0.5 * t)),
+                              control1: CGPoint(x: w * 0.40, y: h * (0.95 - 0.08 * t)),
+                              control2: CGPoint(x: w * 0.68, y: h * (0.28 + 0.34 * t)))
+                path.addLine(to: CGPoint(x: w, y: h))
+                path.addLine(to: CGPoint(x: 0, y: h))
+                path.closeSubpath()
+                context.fill(path, with: .linearGradient(
+                    Gradient(colors: [palette[i + 1], palette[i + 2]]),
+                    startPoint: CGPoint(x: w, y: 0), endPoint: CGPoint(x: 0, y: h)))
+            }
+        }
+    }
+}

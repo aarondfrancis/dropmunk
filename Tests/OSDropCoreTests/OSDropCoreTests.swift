@@ -100,6 +100,7 @@ final class OSDropCoreTests: XCTestCase {
         )
 
         XCTAssertEqual(req.httpMethod, "POST")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "User-Agent"), "os-drop/\(AppUpdater.bundleShortVersion())")
         XCTAssertEqual(req.value(forHTTPHeaderField: "Content-Type"), "application/pdf")
         XCTAssertEqual(req.value(forHTTPHeaderField: "X-Drop-Filename"), "receipt%202026.pdf")
         XCTAssertEqual(req.value(forHTTPHeaderField: "X-Drop-Size"), "9")
@@ -148,6 +149,52 @@ final class OSDropCoreTests: XCTestCase {
         XCTAssertEqual(DropCorner.nearest(to: CGPoint(x: 900, y: 700), in: bounds), .topRight)
         XCTAssertEqual(DropCorner.nearest(to: CGPoint(x: 100, y: 100), in: bounds), .bottomLeft)
         XCTAssertEqual(DropCorner.nearest(to: CGPoint(x: 900, y: 100), in: bounds), .bottomRight)
+    }
+
+    @MainActor
+    func testAppearanceRestoresSmallSizesAndDistinguishesZeroDepthFromMissing() throws {
+        let suite = "OSDrop.appearance.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+        XCTAssertEqual(prefs.widgetSize, 148)
+        XCTAssertEqual(prefs.gravity, 1)
+        XCTAssertEqual(DropPreferences.widgetSizeRange, 48...220)
+        XCTAssertEqual(DropPreferences.depthRange, 0...1.8)
+
+        for (size, depth) in [(48.0, 0.0), (64, 0.15), (88, 0.35), (96, 0.4), (220, 1.8)] {
+            prefs.widgetSize = size
+            prefs.gravity = depth
+            let restored = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+            XCTAssertEqual(restored.widgetSize, size)
+            XCTAssertEqual(restored.gravity, depth)
+        }
+
+        defaults.set(-1, forKey: "osdrop.widgetSize")
+        defaults.set("invalid", forKey: "osdrop.gravity")
+        let invalid = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+        XCTAssertEqual(invalid.widgetSize, 148)
+        XCTAssertEqual(invalid.gravity, 1)
+    }
+
+    @MainActor
+    func testFloatWhenDraggingMigratesAlwaysAndPreservesDesktop() throws {
+        XCTAssertEqual(WindowLayerMode.allCases, [.autoFloat, .desktop])
+        let suite = "OSDrop.float.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "osdrop.windowLayer"
+        for saved in [nil, "floating", "auto_float", "desktop", "unknown"] {
+            defaults.set(saved, forKey: key)
+            let prefs = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+            XCTAssertEqual(prefs.windowLayer, saved == "desktop" ? .desktop : .autoFloat)
+            if saved == "floating" {
+                XCTAssertEqual(defaults.string(forKey: key), "auto_float")
+            }
+            prefs.windowLayer = prefs.windowLayer == .autoFloat ? .desktop : .autoFloat
+            let restored = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+            XCTAssertEqual(restored.windowLayer, prefs.windowLayer)
+        }
     }
 
     @MainActor
@@ -467,7 +514,7 @@ final class OSDropCoreTests: XCTestCase {
 
         // Trigger the HTTP callback BEFORE waitForCallback() is called (race condition test).
         let callbackURL = URL(string: "http://127.0.0.1:\(port)/callback?code=early_code_123&state=early_state_456")!
-        let (_, response) = try await URLSession.shared.data(from: callbackURL)
+        let (_, response) = try await loadLoopbackCallback(callbackURL)
         let http = try XCTUnwrap(response as? HTTPURLResponse)
         XCTAssertEqual(http.statusCode, 200)
 
@@ -843,11 +890,11 @@ final class OSDropCoreTests: XCTestCase {
                 ]
                 guard let strayURL = strayComps.url, let cbURL = cbComps.url else { return false }
                 Task.detached {
-                    if let (_, resp) = try? await URLSession.shared.data(from: strayURL),
+                    if let (_, resp) = try? await loadLoopbackCallback(strayURL),
                        let http = resp as? HTTPURLResponse {
                         XCTAssertEqual(http.statusCode, 400)
                     }
-                    _ = try? await URLSession.shared.data(from: cbURL)
+                    _ = try? await loadLoopbackCallback(cbURL)
                 }
                 return true
             }
@@ -895,7 +942,7 @@ final class OSDropCoreTests: XCTestCase {
                       var cbComps = URLComponents(string: redirectRaw) else { return false }
                 cbComps.queryItems = [URLQueryItem(name: "code", value: "code_partial"), URLQueryItem(name: "state", value: state)]
                 guard let cbURL = cbComps.url else { return false }
-                Task.detached { _ = try? await URLSession.shared.data(from: cbURL) }
+                Task.detached { _ = try? await loadLoopbackCallback(cbURL) }
                 return true
             }
             XCTFail("Expected missingDropPermission")
@@ -961,7 +1008,7 @@ final class OSDropCoreTests: XCTestCase {
                     URLQueryItem(name: "state", value: state),
                 ]
                 guard let cbURL = cbComps.url else { return false }
-                Task.detached { _ = try? await URLSession.shared.data(from: cbURL) }
+                Task.detached { _ = try? await loadLoopbackCallback(cbURL) }
                 return true
             }
         }
@@ -1009,7 +1056,7 @@ final class OSDropCoreTests: XCTestCase {
                     URLQueryItem(name: "state", value: state),
                 ]
                 guard let cbURL = cbComps.url else { return false }
-                Task.detached { _ = try? await URLSession.shared.data(from: cbURL) }
+                Task.detached { _ = try? await loadLoopbackCallback(cbURL) }
                 return true
             }
             XCTFail("Expected missing iss rejection when server advertises iss support")
@@ -1030,17 +1077,25 @@ final class OSDropCoreTests: XCTestCase {
                 URLQueryItem(name: "iss", value: "HTTPS://OS.EXAMPLE.COM:443"),
             ]
             guard let cbURL = cbComps.url else { return false }
-            Task.detached { _ = try? await URLSession.shared.data(from: cbURL) }
+            Task.detached { _ = try? await loadLoopbackCallback(cbURL) }
             return true
         }
         XCTAssertEqual(issResult.accessToken, "os_iss_tok")
     }
 
-    func testUpload403InsufficientScopeThrowsDedicatedError() async throws {
+    func testUploadDistinguishesScopeLossFromFileRejections() async throws {
         final class UploadStubProtocol: URLProtocol, @unchecked Sendable {
             override class func canInit(with request: URLRequest) -> Bool { true }
             override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
             override func startLoading() {
+                if request.url?.lastPathComponent == "receipts" {
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 415, httpVersion: nil, headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    let body = #"{"error":"unsupported_media_type","message":"This destination does not accept this type of file."}"#
+                    client?.urlProtocol(self, didLoad: Data(body.utf8))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
                 let resp = HTTPURLResponse(
                     url: request.url!,
                     statusCode: 403,
@@ -1078,6 +1133,16 @@ final class OSDropCoreTests: XCTestCase {
             XCTFail("Expected DropUploadError.insufficientScope")
         } catch DropUploadError.insufficientScope {
             // expected
+        }
+        do {
+            _ = try await uploader.uploadFile(
+                at: file, endpointRaw: "https://os.example.com/api/drops/receipts",
+                auth: .bearer("valid"), routeHeader: nil, onProgress: { _ in }
+            )
+            XCTFail("Expected file type rejection")
+        } catch let DropUploadError.httpFailure(status, detail) {
+            XCTAssertEqual(status, 415)
+            XCTAssertEqual(detail, "This destination does not accept this type of file.")
         }
     }
 }

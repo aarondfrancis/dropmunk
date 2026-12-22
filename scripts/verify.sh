@@ -17,4 +17,4 @@ sh scripts/install-app.test.sh
 echo "▸ Checking an isolated release bundle and both shader paths..."
 bash scripts/verify-packaged-app.sh
 
-echo "✓ All OS Drop checks passed."
+echo "✓ All Dropmunk checks passed."

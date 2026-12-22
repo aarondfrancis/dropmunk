@@ -1,0 +1,147 @@
+import AppKit
+import MetalKit
+import XCTest
+import OSDropCore
+@testable import OSDrop
+
+final class BrandTests: XCTestCase {
+    /// The app and the icon builder use one transparent render. Regenerate it
+    /// explicitly on a Metal Mac. Ordinary tests and CI never modify assets.
+    @MainActor
+    func testMascotPortrait() throws {
+        let output = ProcessInfo.processInfo.environment["DROPMUNK_ARTWORK_DIR"]
+        let snapshot = try WellSnapshot(side: output == nil ? 256 : 1024)
+        let portrait = try snapshot.image(MercuryUniforms(drag: 1))
+        let bitmap = NSBitmapImageRep(cgImage: portrait)
+        let center = snapshot.side / 2
+        let forehead = try XCTUnwrap(bitmap.colorAt(x: center, y: center))
+        XCTAssertGreaterThan(forehead.redComponent - forehead.blueComponent, 0.45)
+        XCTAssertGreaterThan(forehead.alphaComponent, 0.8)
+        XCTAssertEqual(bitmap.colorAt(x: 0, y: 0)?.alphaComponent, 0)
+        if let output {
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: URL(fileURLWithPath: output).appendingPathComponent("Dropmunk.png"), options: .atomic)
+        }
+    }
+
+    @MainActor
+    func testMenuMarkUsesTransparentStripesAndShipsWithPortrait() throws {
+        let image = DropmunkBrand.menuBarImage()
+        XCTAssertEqual(image.size, NSSize(width: 18, height: 18))
+        XCTAssertTrue(image.isTemplate)
+        let pixels = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(image.tiffRepresentation)))
+        let y = pixels.pixelsHigh / 3
+        let alpha = try (0..<pixels.pixelsWide).map { try XCTUnwrap(pixels.colorAt(x: $0, y: y)).alphaComponent }
+        let transitions = zip(alpha, alpha.dropFirst()).filter { $0 > 0.5 && $1 < 0.5 }
+        XCTAssertEqual(transitions.count, 4, "Three transparent stripes and the outside edge")
+        XCTAssertNotNil(DropmunkBrand.portrait)
+    }
+
+    @MainActor
+    func testWelcomeAppearsOnceAndSkipsPreviouslyConfiguredInstalls() throws {
+        let suite = "Dropmunk.welcome." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keychain = InMemorySecretStore()
+        let prefs = DropPreferences(defaults: defaults, keychain: keychain)
+        XCTAssertTrue(WelcomeWindow.takeLaunchHint(for: prefs, defaults: defaults))
+        let reopened = DropPreferences(defaults: defaults, keychain: keychain)
+        XCTAssertFalse(WelcomeWindow.takeLaunchHint(for: reopened, defaults: defaults))
+
+        defaults.removePersistentDomain(forName: suite)
+        defaults.set("https://example.com/file", forKey: "osdrop.endpointURL")
+        let migrated = DropPreferences(defaults: defaults, keychain: keychain)
+        XCTAssertFalse(WelcomeWindow.takeLaunchHint(for: migrated, defaults: defaults))
+        try migrated.removeWebhook(XCTUnwrap(migrated.webhookConnections.first?.id))
+        XCTAssertFalse(WelcomeWindow.takeLaunchHint(for: migrated, defaults: defaults))
+    }
+
+    @MainActor
+    func testFileGazeSleepsOnAStationaryDragAndClearsOnRelease() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Requires Metal") }
+        _ = NSApplication.shared
+        let panel = DropPanel(frame: NSRect(x: 0, y: 0, width: 148, height: 148))
+        let well = panel.mercuryView
+        well.setPresentation(visible: true, reduceMotion: false)
+        defer { well.setPresentation(visible: false, reduceMotion: false) }
+        let point = CGPoint(x: panel.frame.midX - 450, y: panel.frame.midY + 450)
+        well.watchFile(at: point)
+        XCTAssertFalse(well.isPaused)
+        for _ in 0..<7 { well.advanceAnimation(by: 0.1) }
+        XCTAssertGreaterThan(well.animationState.watching, 0.99)
+        XCTAssertEqual(well.animationState.cursor.x, -0.707, accuracy: 0.01)
+        XCTAssertEqual(well.animationState.cursor.y, 0.707, accuracy: 0.01)
+        XCTAssertTrue(well.isPaused)
+        well.watchFile(at: CGPoint(x: point.x + 1, y: point.y + 1))
+        XCTAssertTrue(well.isPaused, "A pixel at the far end of the display shouldn't start the display link")
+        well.watchFile(at: CGPoint(x: panel.frame.maxX + 300, y: panel.frame.midY))
+        for _ in 0..<7 { well.advanceAnimation(by: 0.1) }
+        XCTAssertGreaterThan(well.animationState.cursor.x, 0.99)
+        well.finishFileDrag()
+        for _ in 0..<7 { well.advanceAnimation(by: 0.1) }
+        XCTAssertEqual(well.animationState.watching, 0, accuracy: 0.001)
+        XCTAssertTrue(well.isPaused)
+
+        well.setPresentation(visible: true, reduceMotion: true)
+        well.watchFile(at: point)
+        well.advanceAnimation(by: 0.1)
+        XCTAssertEqual(well.animationState.watching, 0)
+        XCTAssertEqual(well.animationState.cursor, .zero)
+        well.triggerSuccessPulse()
+        XCTAssertEqual(well.animationState.pulse, 0)
+        XCTAssertTrue(well.isPaused)
+    }
+
+    @MainActor
+    func testPaperTucksOncePerUploadAndNeverOnResumeOrWithReducedMotion() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Requires Metal") }
+        let view = MercuryWellView(frame: .init(x: 0, y: 0, width: 148, height: 148))
+        view.setPresentation(visible: true, reduceMotion: false)
+        defer { view.setPresentation(visible: false, reduceMotion: false) }
+        view.setUploading(true, progress: 0.08)
+        view.advanceAnimation(by: 0.05)
+        let first = view.animationState.tuck
+        XCTAssertGreaterThan(first, 0)
+        XCTAssertLessThan(first, 1)
+        view.setUploading(true, progress: 0.09)
+        XCTAssertEqual(view.animationState.tuck, first)
+        for _ in 0..<4 { view.advanceAnimation(by: 0.1) }
+        XCTAssertEqual(view.animationState.tuck, 0)
+        view.triggerSuccessPulse()
+
+        view.setUploading(true, progress: 0.09, resuming: true)
+        XCTAssertEqual(view.animationState.tuck, 0)
+        XCTAssertEqual(view.animationState.progress, 0.09, accuracy: 0.001)
+        view.triggerErrorFlash()
+        view.setUploading(true, progress: 0.08)
+        XCTAssertEqual(view.animationState.tuck, 1)
+        view.setPresentation(visible: true, reduceMotion: true)
+        XCTAssertEqual(view.animationState.tuck, 0)
+        view.triggerSuccessPulse()
+        view.setUploading(true, progress: 0.08)
+        XCTAssertEqual(view.animationState.tuck, 0)
+        XCTAssertTrue(view.isPaused)
+    }
+
+    @MainActor
+    func testFeedbackNeverBleedsIntoTheNextBatch() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Requires Metal") }
+        let view = MercuryWellView(frame: .init(x: 0, y: 0, width: 148, height: 148))
+        view.setPresentation(visible: true, reduceMotion: false)
+        defer { view.setPresentation(visible: false, reduceMotion: false) }
+        view.setUploading(true, progress: 0.64)
+        view.advanceAnimation(by: 0.1)
+        view.triggerSuccessPulse()
+        view.advanceAnimation(by: 0.1)
+        XCTAssertEqual(view.animationState.progress, 1, "The ring should fade out full")
+        XCTAssertGreaterThan(view.animationState.pulse, 0)
+        view.setUploading(true, progress: 0.1)
+        XCTAssertEqual(view.animationState.pulse, 0)
+        XCTAssertLessThan(view.animationState.progress, 0.11)
+        view.triggerErrorFlash()
+        view.advanceAnimation(by: 0.1)
+        XCTAssertGreaterThan(view.animationState.error, 0)
+        view.setUploading(true, progress: 0.2)
+        XCTAssertEqual(view.animationState.error, 0)
+    }
+}

@@ -63,7 +63,7 @@ final class BlendTests: XCTestCase {
     }
 
     @MainActor
-    func testGlassAndAlwaysFloatingNeverLoadWallpaper() async throws {
+    func testGlassFloatsOnlyDuringFileDragsWhenEnabled() async throws {
         let loader = TestWallpaper()
         let (app, prefs) = try fixture(loader, allScreens: true)
         defer { app.reconcileDisplays([]) }
@@ -71,21 +71,29 @@ final class BlendTests: XCTestCase {
         for mode in WindowLayerMode.allCases {
             prefs.windowLayer = mode
             app.applyWindowLayers()
+            for well in app.wells {
+                XCTAssertLessThan(well.panel.level.rawValue, NSWindow.Level.normal.rawValue)
+            }
             app.mercuryViewDragEntered(view)
+            for well in app.wells {
+                if mode == .autoFloat {
+                    XCTAssertEqual(well.panel.level, .floating)
+                } else {
+                    XCTAssertLessThan(well.panel.level.rawValue, NSWindow.Level.normal.rawValue)
+                }
+            }
             app.mercuryViewDragEnded(view)
+            for well in app.wells {
+                XCTAssertLessThan(well.panel.level.rawValue, NSWindow.Level.normal.rawValue)
+            }
             app.mercuryViewDidBeginDragMove(view)
             app.mercuryViewDidEndDragMove(view)
         }
-        prefs.windowLayer = .floating
-        app.applyWindowLayers()
-        prefs.backdropMode = .wallpaper
-        app.refreshBackdrops()
         try await Task.sleep(for: .milliseconds(150))
         let requests = await loader.requests
         XCTAssertTrue(requests.isEmpty)
         for well in app.wells {
             XCTAssertNil(well.view.wallpaper)
-            XCTAssertEqual(well.panel.level, .floating)
             XCTAssertTrue(well.view.isPaused)
         }
     }
@@ -123,7 +131,7 @@ final class BlendTests: XCTestCase {
         app.applyWindowLayers()
         try await waitFor { first.view.wallpaper != nil }
         app.mercuryViewDragEntered(first.view)
-        XCTAssertNotNil(first.view.wallpaper, "Never keeps the well at desktop level")
+        XCTAssertNotNil(first.view.wallpaper, "Disabling Float when dragging keeps the wallpaper in place")
         app.mercuryViewDragEnded(first.view)
     }
 
@@ -192,7 +200,7 @@ final class BlendTests: XCTestCase {
         let well = try XCTUnwrap(app.wells.first)
         for invalidate in [
             { prefs.backdropMode = .glass; app.refreshBackdrops() },
-            { prefs.windowLayer = .floating; app.applyWindowLayers() },
+            { app.mercuryViewDragEntered(well.view) },
             { app.reconcileDisplays([]) }
         ] {
             await loader.suspendNext()
@@ -205,6 +213,8 @@ final class BlendTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(40))
             XCTAssertNil(well.view.wallpaper)
             XCTAssertEqual(well.wallpaperState, .glass)
+            prefs.backdropMode = .glass
+            app.mercuryViewDragEnded(well.view)
         }
     }
 }

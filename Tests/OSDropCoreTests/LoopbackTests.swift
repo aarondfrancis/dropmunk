@@ -3,6 +3,19 @@ import Network
 import XCTest
 @testable import OSDropCore
 
+// Test callbacks should go directly to the ephemeral listener. The shared
+// session can stall on system networking configuration before connecting.
+func loadLoopbackCallback(_ url: URL) async throws -> (Data, URLResponse) {
+    guard url.scheme == "http", url.host == "127.0.0.1" else { throw URLError(.badURL) }
+    let config = URLSessionConfiguration.ephemeral
+    config.connectionProxyDictionary = [:]
+    config.httpShouldSetCookies = false
+    config.urlCredentialStorage = nil
+    let browser = URLSession(configuration: config)
+    defer { browser.invalidateAndCancel() }
+    return try await browser.data(from: url)
+}
+
 final class LoopbackTests: XCTestCase {
     func testCancellationBeforeStartAndBeforeWait() async throws {
         let server = LoopbackCallbackServer()
@@ -66,7 +79,7 @@ final class LoopbackTests: XCTestCase {
             XCTFail("A server instance should only start once")
         } catch OAuthClientError.loopbackFailed {}
         let url = URL(string: "http://127.0.0.1:\(port)/callback?code=example")!
-        _ = try await URLSession.shared.data(from: url)
+        _ = try await loadLoopbackCallback(url)
         let result = try await server.waitForCallback(timeoutSeconds: 2)
         XCTAssertEqual(result.code, "example")
     }

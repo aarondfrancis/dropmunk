@@ -2,20 +2,24 @@
   "$schema": "https://raw.githubusercontent.com/aarondfrancis/os-plugins/main/schemas/plugin.v1.json",
   "schemaVersion": 1,
   "id": "os-drop",
-  "name": "OS Drop",
-  "summary": "Drag files from your Mac straight into your Laravel OS Inbox.",
-  "description": "OS Drop puts a small drop zone on your desktop. Drop a file onto it and watch the ring fill as the file uploads. Drag the drop zone to move it, or right-click it to check recent uploads.\n\nDownload the universal DMG from GitHub Releases, open it, and drag OS Drop into Applications. Enter your workspace URL and sign in with Laravel OS. OS Drop runs on Apple silicon and Intel Macs with macOS 14 or later.",
+  "name": "Dropmunk",
+  "summary": "Drop a file on the little glass chipmunk on your Mac to send it to Inbox, a Laravel OS plugin or a webhook.",
+  "description": "Dropmunk is a free Mac app that puts a chipmunk on each display. Drag a file, folder or image toward him and he’ll pop up above your windows. You’ll see where the file is going before you let go.\n\nSay you send most files to Inbox. If your workspace also offers Receipts, hold Option as you drop a PDF and click Receipts. The next file still goes to Inbox.\n\nDownload the universal DMG from GitHub Releases and drag the app into Applications. Open Dropmunk, click Connect a Server and enter your Laravel OS address. In your browser, choose which destinations Dropmunk can use. You can also add webhooks and connect other workspaces.\n\nRight-click the chipmunk to change the default, check on an upload or retry a failed drop. Drag him anywhere on your desktop. Each display remembers its own spot.\n\nRequires macOS 14 or later on an Apple silicon or Intel Mac.",
   "author": {
     "name": "Aaron Francis",
     "github": "aarondfrancis"
   },
   "category": "macOS 14+",
-  "keywords": ["desktop", "drag and drop", "files", "inbox"],
+  "keywords": ["macOS", "desktop", "drag and drop", "files", "inbox", "receipts", "webhook", "os drop"],
   "icon": "assets/icon.png",
   "screenshots": [
-    { "path": "store/drops-light.png", "alt": "OS Drop uploading a PDF alongside five completed uploads on a light desktop", "theme": "light" },
-    { "path": "store/drops-dark.png", "alt": "OS Drop uploading a PDF alongside five completed uploads on a dark desktop", "theme": "dark" },
-    { "path": "store/destination-light.png", "alt": "OS Drop connected to the Laravel OS Inbox on a light desktop", "theme": "light" },
-    { "path": "store/destination-dark.png", "alt": "OS Drop connected to the Laravel OS Inbox on a dark desktop", "theme": "dark" }
+    { "path": "store/choose-light.png", "alt": "Holding Option opens the destination picker. Receipts is highlighted and Inbox is checked as the default.", "theme": "light" },
+    { "path": "store/choose-dark.png", "alt": "Holding Option opens the destination picker. Receipts is highlighted and Inbox is checked as the default.", "theme": "dark" },
+    { "path": "store/destination-light.png", "alt": "One HomeOS sign-in offers Inbox and Receipts. Photo archive and Project files are separate webhooks.", "theme": "light" },
+    { "path": "store/destination-dark.png", "alt": "One HomeOS sign-in offers Inbox and Receipts. Photo archive and Project files are separate webhooks.", "theme": "dark" },
+    { "path": "store/drops-light.png", "alt": "Coffee shop.pdf went to Receipts. Interview.mov is uploading to Project files.", "theme": "light" },
+    { "path": "store/drops-dark.png", "alt": "Coffee shop.pdf went to Receipts. Interview.mov is uploading to Project files.", "theme": "dark" },
+    { "path": "store/appearance-light.png", "alt": "Appearance shows where the chipmunk sits and lets you adjust the size, corner inset and depth.", "theme": "light" },
+    { "path": "store/appearance-dark.png", "alt": "Appearance shows where the chipmunk sits and lets you adjust the size, corner inset and depth.", "theme": "dark" }
   ]
 }

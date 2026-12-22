@@ -5,13 +5,12 @@ import OSDropCore
 
 // MARK: - Design Tokens
 
-private enum PopoverTheme {
+enum PopoverTheme {
     static let width: CGFloat = 356
     static let height: CGFloat = 544
     static let horizontalInset: CGFloat = 14
 
     static let surface = Color(red: 30 / 255, green: 30 / 255, blue: 32 / 255)
-    static let heroSurface = Color(red: 21 / 255, green: 21 / 255, blue: 23 / 255)
     static let cardFill = Color.white.opacity(0.05)
     static let cardBorder = Color.white.opacity(0.08)
     static let hairline = Color.white.opacity(0.10)
@@ -24,462 +23,7 @@ private enum PopoverTheme {
     static let textSubtle = Color.white.opacity(0.45)
     static let textFooter = Color.white.opacity(0.40)
 
-    static let accentBlue = Color(red: 10 / 255, green: 132 / 255, blue: 255 / 255)
-    static let linkBlue = Color(red: 64 / 255, green: 156 / 255, blue: 255 / 255)
     static let guideAmber = Color(red: 240 / 255, green: 176 / 255, blue: 58 / 255)
-}
-
-// MARK: - Controller
-
-@MainActor
-final class SettingsController: ObservableObject {
-    let preferences: DropPreferences
-    private let uploader: DropUploader
-    private let oauthClient: OAuthClient
-    private let updater: AppUpdater
-
-    @Published var selectedTab: Tab = .destination
-    @Published var showKey: Bool = false
-    @Published var signingKeyDraft: String = ""
-    @Published var handshakeStatus: HandshakeResult?
-    @Published var testingHandshake: Bool = false
-    @Published var signingIn: Bool = false
-    @Published var signInError: String?
-    @Published private(set) var sessionIssue: SessionIssue?
-    @Published var retryConfirmation: LegacyRetryConfirmation?
-    @Published var launchAtLogin: Bool = false
-    @Published var launchAtLoginNotice: String?
-    @Published var updateInfo: UpdateInfo?
-    @Published var checkingForUpdates: Bool = false
-    @Published var installingUpdate: Bool = false
-    @Published var installingVersion: String?
-    let updateProgress = UpdateProgressModel()
-    @Published var updateInstallError: String?
-
-    private var accountGeneration: UInt64 = 0
-    private var signInTask: Task<Void, Never>?
-    private var handshakeTask: Task<Void, Never>?
-    private var updateCheckTask: Task<Void, Never>?
-    private var installTask: Task<Void, Never>?
-    private var pendingQuitReply: ((Bool) -> Void)?
-    private var backgroundUpdateTask: Task<Void, Never>?
-
-    var currentVersion: String { AppUpdater.bundleShortVersion() }
-
-    var onLayoutChanged: (() -> Void)?
-    var onRendererSettingsChanged: (() -> Void)?
-    var onCornerChanged: (() -> Void)?
-    var onBackdropModeChanged: (() -> Void)?
-    var onRetryWallpaper: ((DisplayWell) -> Void)?
-    var onWindowLayerChanged: (() -> Void)?
-    var onMenuBarVisibilityChanged: (() -> Void)?
-    var onRetryDrop: ((DropRecord, LegacyRetryConfirmation?) -> Void)?
-    var hasActiveUploads: (() -> Bool)?
-    var currentUpload: (() -> Task<Void, Never>?)?
-    var onQuit: (() -> Void)?
-
-    enum SessionIssue: String {
-        case expired = "Your session expired or was revoked."
-        case profile = "OS Drop needs permission to read your profile."
-        case inbox = "The server denied access to your Inbox."
-    }
-
-    enum Tab: String, CaseIterable, Identifiable {
-        case destination = "Destination"
-        case recent = "Drops"
-        case appearance = "Appearance"
-        case updates = "Updates"
-
-        var id: String { rawValue }
-    }
-
-    init(
-        preferences: DropPreferences,
-        uploader: DropUploader,
-        oauthClient: OAuthClient = OAuthClient(),
-        updater: AppUpdater = AppUpdater()
-    ) {
-        self.preferences = preferences
-        self.uploader = uploader
-        self.oauthClient = oauthClient
-        self.updater = updater
-        self.signingKeyDraft = preferences.signingKey
-        refreshSystemStatuses()
-    }
-
-    deinit {
-        signInTask?.cancel()
-        handshakeTask?.cancel()
-        updateCheckTask?.cancel()
-        backgroundUpdateTask?.cancel()
-        installTask?.cancel()
-    }
-
-    func stopBackgroundTasks() {
-        invalidateAccountOperations()
-        updateCheckTask?.cancel()
-        backgroundUpdateTask?.cancel()
-        updateCheckTask = nil
-        checkingForUpdates = false
-        backgroundUpdateTask = nil
-        installTask?.cancel()
-        installTask = nil
-    }
-
-    func refreshSystemStatuses() {
-        let status = SMAppService.mainApp.status
-        launchAtLogin = (status == .enabled)
-        launchAtLoginNotice = status == .requiresApproval
-            ? "Approve OS Drop in System Settings → General → Login Items."
-            : nil
-    }
-
-    func invalidateAccountOperations() {
-        accountGeneration &+= 1
-        signInTask?.cancel()
-        signInTask = nil
-        handshakeTask?.cancel()
-        handshakeTask = nil
-        signingIn = false
-        testingHandshake = false
-        handshakeStatus = nil
-        signInError = nil
-    }
-
-    func switchAuthMode(to mode: AuthMode) {
-        guard preferences.authMode != mode else { return }
-        if preferences.authMode == .customWebhook {
-            commitSigningKeyDraft()
-            showKey = false
-        }
-        invalidateAccountOperations()
-        preferences.authMode = mode
-        if mode == .customWebhook {
-            if preferences.lastKeychainError == nil { signingKeyDraft = preferences.signingKey }
-        }
-    }
-
-    @discardableResult
-    func commitSigningKeyDraft() -> Bool {
-        guard signingKeyDraft != preferences.signingKey else { return preferences.signingKeyAvailable }
-        return preferences.updateSigningKey(signingKeyDraft)
-    }
-
-    func startBackgroundUpdateChecks() {
-        guard AppUpdater.shouldRunBackgroundChecks() else { return }
-        backgroundUpdateTask?.cancel()
-        backgroundUpdateTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(AppUpdater.initialCheckDelaySeconds))
-            while !Task.isCancelled, self != nil {
-                self?.checkForUpdates(automatic: true)
-                try? await Task.sleep(for: .seconds(AppUpdater.checkIntervalSeconds))
-            }
-        }
-    }
-
-    func checkForUpdates(automatic: Bool = false) {
-        guard !checkingForUpdates, !installingUpdate else { return }
-        checkingForUpdates = true
-        if !automatic { updateInstallError = nil }
-        updateCheckTask = Task { [weak self, updater] in
-            let info = await updater.checkNow()
-            guard let self, !Task.isCancelled else { return }
-            self.updateInfo = info
-            self.checkingForUpdates = false
-            self.updateCheckTask = nil
-        }
-    }
-
-    /// Downloading can be cancelled promptly. Once verification starts, keep
-    /// the process alive until the exchange has either committed or rolled back.
-    func deferQuitDuringInstall(reply: @escaping (Bool) -> Void) -> Bool {
-        guard installingUpdate, let installTask else { return false }
-        pendingQuitReply = reply
-        if (updateProgress.value?.percent ?? 0) < 100 { installTask.cancel() }
-        return true
-    }
-
-    func installAvailableUpdate() {
-        guard !checkingForUpdates, !installingUpdate, let targetVersion = updateInfo?.newVersion else { return }
-        if hasActiveUploads?() == true {
-            updateInstallError = "Wait for active drops to finish before installing v\(targetVersion)."
-            return
-        }
-        installingUpdate = true
-        installingVersion = targetVersion
-        updateProgress.value = nil
-        updateInstallError = nil
-
-        installTask = Task { [weak self, updater] in
-            do {
-                _ = try await updater.downloadAndInstall(
-                    expectedVersion: targetVersion,
-                    launch: { try await UpdateRelaunch().launch($0) }
-                ) { @MainActor [weak self] progress in
-                    guard let self, self.installingVersion == targetVersion else { return }
-                    self.updateProgress.value = progress
-                }
-                self?.installTask = nil
-                self?.installingUpdate = false
-                if let reply = self?.pendingQuitReply {
-                    self?.pendingQuitReply = nil
-                    reply(true)
-                } else {
-                    NSApp.terminate(nil)
-                }
-            } catch {
-                guard let self else { return }
-                self.installTask = nil
-                self.installingUpdate = false
-                self.installingVersion = nil
-                self.updateProgress.value = nil
-                self.updateInstallError = Task.isCancelled ? nil : error.localizedDescription
-                let reply = self.pendingQuitReply
-                self.pendingQuitReply = nil
-                // On installation failure leave the recovery message visible.
-                reply?(Task.isCancelled)
-            }
-        }
-    }
-
-    func openUpdateDMG() {
-        guard let raw = updateInfo?.dmgURL, let url = URL(string: raw) else { return }
-        NSWorkspace.shared.open(url)
-    }
-
-    func startOAuthSignIn(
-        openBrowser: @escaping @Sendable (URL) async -> Bool = { url in
-            await MainActor.run { NSWorkspace.shared.open(url) }
-        }
-    ) {
-        guard preferences.authMode == .laravelOS, !signingIn else { return }
-        let rawURL = preferences.osBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawURL.isEmpty else {
-            signInError = "Enter your Laravel OS server URL first."
-            return
-        }
-
-        invalidateAccountOperations()
-        let gen = accountGeneration
-        signingIn = true
-
-        let macName = Host.current().localizedName ?? "Mac"
-        let clientName = "OS Drop (\(macName))"
-
-        signInTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await self.oauthClient.signIn(
-                    rawBaseURL: rawURL,
-                    clientName: clientName,
-                    openBrowser: openBrowser
-                )
-                let revokeAbandoned = {
-                    let client = self.oauthClient
-                    let baseURL = OAuthClient.normalizeBaseURL(result.baseURL)
-                    let clientID = result.clientID.isEmpty ? nil : result.clientID
-                    Task {
-                        _ = await client.revokeDetached(
-                            revocationEndpoint: result.revocationEndpoint,
-                            token: result.accessToken,
-                            baseURL: baseURL,
-                            clientID: clientID
-                        )
-                    }
-                }
-                if Task.isCancelled || gen != self.accountGeneration {
-                    revokeAbandoned()
-                    return
-                }
-                let previousToken = self.preferences.oauthAccessToken
-                let previousEndpoint = self.preferences.oauthRevocationEndpoint
-                let previousClient = self.preferences.oauthClientID
-                guard self.preferences.applyOAuthSignIn(result) else {
-                    self.signingIn = false
-                    self.signInError = self.preferences.lastKeychainError ?? "Could not save session token to Keychain."
-                    revokeAbandoned()
-                    return
-                }
-                // Retire the previous token only after the replacement is safely stored.
-                if !previousToken.isEmpty, previousToken != result.accessToken {
-                    let upload = self.currentUpload?()
-                    Task { [oauthClient] in
-                        // The server can recheck authorization when committing an in-flight file.
-                        await upload?.value
-                        await oauthClient.revoke(
-                            revocationEndpoint: previousEndpoint, token: previousToken,
-                            baseURL: OAuthClient.normalizeBaseURL(rawURL),
-                            clientID: previousClient.isEmpty ? nil : previousClient
-                        )
-                    }
-                }
-                self.signingIn = false
-                self.sessionIssue = nil
-                self.signInError = nil
-                self.handshakeStatus = HandshakeResult(
-                    ok: true,
-                    statusCode: 200,
-                    latencyMs: 0,
-                    message: "Connected"
-                )
-            } catch is CancellationError {
-                if gen == self.accountGeneration {
-                    self.signingIn = false
-                }
-            } catch OAuthClientError.cancelled {
-                if gen == self.accountGeneration {
-                    self.signingIn = false
-                }
-            } catch {
-                guard gen == self.accountGeneration else { return }
-                self.signingIn = false
-                self.signInError = error.localizedDescription
-            }
-        }
-    }
-
-    func cancelOAuthSignIn() {
-        invalidateAccountOperations()
-    }
-
-    func signOut() {
-        let token = preferences.oauthAccessToken
-        let revokeURL = preferences.oauthRevocationEndpoint
-        let clientID = preferences.oauthClientID.isEmpty ? nil : preferences.oauthClientID
-        let baseURL = OAuthClient.normalizeBaseURL(preferences.osBaseURL)
-        invalidateAccountOperations()
-        let gen = accountGeneration
-        sessionIssue = nil
-        let clearedLocally = preferences.clearOAuthSession()
-        if !clearedLocally {
-            signInError = "Signed out locally. Keychain could not remove the saved token. " + (preferences.lastKeychainError ?? "")
-        }
-        Task { [weak self] in
-            guard let self else { return }
-            let revokedRemotely = await self.oauthClient.revoke(
-                revocationEndpoint: revokeURL,
-                token: token,
-                baseURL: baseURL,
-                clientID: clientID
-            )
-            guard !revokedRemotely, gen == self.accountGeneration else { return }
-            if self.signInError == nil {
-                self.signInError = "Signed out locally, but Laravel OS could not confirm remote token revocation."
-            }
-        }
-    }
-
-    func requestRetry(_ record: DropRecord, confirming confirmation: LegacyRetryConfirmation? = nil) {
-        if record.authMode == .laravelOS, preferences.authMode == .laravelOS,
-           signingIn || sessionIssue != nil || !preferences.isSignedInToOS {
-            selectedTab = .destination
-        } else if confirmation == nil, let pending = preferences.legacyRetryConfirmation(for: record) {
-            retryConfirmation = pending
-        } else {
-            onRetryDrop?(record, confirmation)
-        }
-    }
-
-    func reportRejectedUpload(_ error: DropUploadError, job: QueuedDropJob) {
-        guard job.authMode == .laravelOS, preferences.canStart(job) else { return }
-        switch error {
-        case .unauthorized(isOAuth: true): sessionIssue = .expired
-        case .insufficientScope: sessionIssue = .inbox
-        default: return
-        }
-        signInError = nil
-        handshakeStatus = nil
-    }
-
-    func runHandshake() {
-        guard !signingIn else { return }
-        if preferences.authMode == .customWebhook, !commitSigningKeyDraft() { return }
-        handshakeTask?.cancel()
-        accountGeneration &+= 1
-        let gen = accountGeneration
-        testingHandshake = true
-        handshakeStatus = nil
-        signInError = nil
-
-        switch preferences.authMode {
-        case .laravelOS:
-            let endpoint = preferences.discoveredDropsEndpoint
-            let token = preferences.oauthAccessToken
-            let base = preferences.osBaseURL
-            handshakeTask = Task { [weak self] in
-                guard let self else { return }
-                guard let baseURL = OAuthClient.normalizeBaseURL(base) else {
-                    self.testingHandshake = false
-                    self.signInError = OAuthClientError.invalidURL.localizedDescription
-                    self.handshakeStatus = HandshakeResult(ok: false, statusCode: 0, latencyMs: 0, message: "Invalid URL")
-                    return
-                }
-                let res = await self.uploader.testHandshake(endpointRaw: endpoint, auth: .bearer(token))
-                guard !Task.isCancelled, gen == self.accountGeneration else { return }
-
-                defer {
-                    if gen == self.accountGeneration { self.testingHandshake = false }
-                }
-                guard res.ok else {
-                    switch res.statusCode {
-                    case 401: self.sessionIssue = .expired
-                    case 403: self.sessionIssue = .inbox
-                    default:
-                        if self.sessionIssue != nil {
-                            self.signInError = "Could not verify your connection. Please try again."
-                        } else {
-                            self.handshakeStatus = res
-                        }
-                    }
-                    return
-                }
-                do {
-                    let snap = try await self.oauthClient.fetchAccount(
-                        meEndpoint: baseURL.appendingPathComponent("api/me").absoluteString,
-                        token: token,
-                        baseURL: baseURL
-                    )
-                    guard !Task.isCancelled, gen == self.accountGeneration else { return }
-                    self.preferences.applyAccountSnapshot(snap)
-                    self.sessionIssue = nil
-                    self.handshakeStatus = res
-                } catch {
-                    guard !Task.isCancelled, gen == self.accountGeneration else { return }
-                    switch error {
-                    case OAuthClientError.unauthorized: self.sessionIssue = .expired
-                    case OAuthClientError.missingProfilePermission: self.sessionIssue = .profile
-                    case OAuthClientError.missingDropPermission: self.sessionIssue = .inbox
-                    default: self.signInError = "Could not verify your Laravel OS profile."
-                    }
-                }
-            }
-        case .customWebhook:
-            let endpoint = preferences.endpointURL
-            let key = preferences.signingKey
-            handshakeTask = Task { [weak self] in
-                guard let self else { return }
-                let res = await self.uploader.testHandshake(endpointRaw: endpoint, auth: .hmacSecret(key))
-                guard !Task.isCancelled, gen == self.accountGeneration else { return }
-                self.testingHandshake = false
-                self.handshakeStatus = res
-            }
-        }
-    }
-
-    func setLaunchAtLogin(_ enabled: Bool) {
-        launchAtLoginNotice = nil
-        do {
-            if enabled {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
-            }
-            refreshSystemStatuses()
-        } catch {
-            refreshSystemStatuses()
-            launchAtLoginNotice = "Could not update Login Items: \(error.localizedDescription)"
-        }
-    }
 }
 
 // MARK: - Main Popover Shell
@@ -489,8 +33,6 @@ struct SettingsPopoverView: View {
     @ObservedObject var prefs: DropPreferences
     @ObservedObject private var well: DisplayWell
 
-    @FocusState private var isURLFieldFocused: Bool
-    @FocusState private var isSigningKeyFocused: Bool
     @State private var confirmClearSavedImages = false
     @State private var confirmHistoryRecovery = false
 
@@ -536,7 +78,7 @@ struct SettingsPopoverView: View {
                                     }
                                 }
                             } message: {
-                                Text("OS Drop will try reading the history again. If it is damaged, OS Drop will save a backup and start a new history. Saved images will be kept.")
+                                Text("Dropmunk will try reading the history again. If it is damaged, Dropmunk will save a backup and start a new history. Saved images will be kept.")
                             }
                     }
                 }
@@ -546,13 +88,13 @@ struct SettingsPopoverView: View {
             Group {
                 switch controller.selectedTab {
                 case .destination:
-                    destinationPane
+                    DestinationsPane(controller: controller, prefs: prefs)
                 case .recent:
                     recentDropsPane
                         .alert(item: $controller.retryConfirmation) { confirmation in
                             Alert(
                                 title: Text("Send “\(confirmation.record.filename)” to the Inbox?"),
-                                message: Text("OS Drop didn’t save the original account for this file. Confirm the destination before sending.\n\n\(confirmation.email)\n\(confirmation.workspace) · \(confirmation.server)"),
+                                message: Text("Dropmunk didn’t save the original account for this file. Confirm the destination before sending.\n\n\(confirmation.email)\n\(confirmation.workspace) · \(confirmation.server)"),
                                 primaryButton: .default(Text("Send to Inbox")) {
                                     controller.requestRetry(confirmation.record, confirming: confirmation)
                                 },
@@ -571,26 +113,24 @@ struct SettingsPopoverView: View {
         }
         .frame(width: PopoverTheme.width, height: PopoverTheme.height)
         .background(PopoverTheme.surface)
+        .tint(DropmunkBrand.persimmon)
         .preferredColorScheme(.dark)
     }
 
     // MARK: - Header & Segmented Tabs
 
     private var header: some View {
-        let needsSignIn = prefs.authMode == .laravelOS && controller.sessionIssue != nil
+        let needsSignIn = controller.sessionIssue?.blocksUpload == true
         return HStack(spacing: 8) {
-            ZStack {
-                Circle()
-                    .strokeBorder(Color.white.opacity(0.55), lineWidth: 1.5)
-                    .frame(width: 18, height: 18)
-                Circle()
-                    .fill(Color(red: 12 / 255, green: 12 / 255, blue: 13 / 255))
-                    .frame(width: 11, height: 11)
-            }
+            DropmunkMark.silhouette
+                .foregroundStyle(DropmunkBrand.persimmon)
+                .frame(width: 20, height: 20)
+                .accessibilityHidden(true)
 
-            Text("OS Drop")
+            Text("Dropmunk")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.90))
+                .fixedSize()
 
             Spacer()
 
@@ -598,7 +138,7 @@ struct SettingsPopoverView: View {
                 Circle()
                     .fill(needsSignIn ? PopoverTheme.guideAmber : (prefs.isConfigured ? Color.green : Color.white.opacity(0.28)))
                     .frame(width: 6, height: 6)
-                Text(needsSignIn ? "Sign-in required" : (prefs.isConfigured ? prefs.endpointHostLabel : "Not connected"))
+                Text(needsSignIn ? "Sign-in required" : (prefs.isConfigured ? prefs.activeDestinationLabel + " · " + prefs.endpointHostLabel : "No default"))
                     .font(.system(size: 11, weight: .regular))
                     .foregroundStyle(PopoverTheme.textSecondary)
                     .lineLimit(1)
@@ -624,501 +164,13 @@ struct SettingsPopoverView: View {
                         .background(Capsule().fill(Color.white.opacity(0.14)))
                 } else if tab == .updates && controller.updateInfo?.available == true {
                     Circle()
-                        .fill(PopoverTheme.accentBlue)
+                        .fill(DropmunkBrand.persimmon)
                         .frame(width: 5, height: 5)
                 }
             }
         }
         .padding(.horizontal, PopoverTheme.horizontalInset)
         .padding(.bottom, 14)
-    }
-
-    // MARK: - Destination Pane
-
-    private var destinationPane: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            Group {
-                if prefs.authMode == .laravelOS {
-                    laravelOSPane
-                } else {
-                    customWebhookPane
-                }
-            }
-            .padding(.horizontal, PopoverTheme.horizontalInset)
-            .padding(.bottom, 12)
-            .frame(width: PopoverTheme.width, alignment: .leading)
-        }
-    }
-
-    private var laravelOSPane: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if prefs.isSignedInToOS {
-                connectedLaravelOSView
-            } else {
-                Text("Connect to Laravel OS")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(PopoverTheme.textPrimary)
-
-                Text("Files you drop go straight to your Inbox.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(PopoverTheme.textSecondary)
-                    .padding(.top, 4)
-
-                Text("Server URL")
-                    .font(.system(size: 11))
-                    .foregroundStyle(PopoverTheme.textSecondary)
-                    .padding(.top, 20)
-                    .padding(.bottom, 5)
-
-                let focused = isURLFieldFocused
-                ZStack(alignment: .leading) {
-                    if prefs.osBaseURL.isEmpty {
-                        Text(verbatim: "https://os.yourdomain.com")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Color.white.opacity(0.28))
-                            .allowsHitTesting(false)
-                    }
-                    TextField("", text: $prefs.osBaseURL)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .foregroundStyle(Color.white.opacity(0.90))
-                        .focused($isURLFieldFocused)
-                        .onChange(of: prefs.osBaseURL) { _, _ in
-                            if controller.signingIn || controller.testingHandshake || controller.handshakeStatus != nil {
-                                controller.invalidateAccountOperations()
-                            }
-                        }
-                        .onSubmit {
-                            if !controller.signingIn {
-                                controller.startOAuthSignIn()
-                            }
-                        }
-                }
-                .padding(.horizontal, 7)
-                .frame(height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(Color.white.opacity(0.05))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6.5)
-                        .stroke(PopoverTheme.accentBlue.opacity(focused ? 0.45 : 0), lineWidth: 3)
-                        .padding(-1.5)
-                )
-                .onAppear {
-                    if !prefs.isSignedInToOS && prefs.authMode == .laravelOS {
-                        isURLFieldFocused = true
-                    }
-                }
-
-                Group {
-                    if controller.signingIn { approvalRow }
-                    else { signInButton("Sign In…") }
-                }
-                .padding(.top, 14)
-
-                if let err = controller.signInError ?? prefs.lastKeychainError {
-                    Text(err)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 10)
-                }
-
-                HStack {
-                    Spacer()
-                    Button("Use a Custom Webhook…") {
-                        controller.switchAuthMode(to: .customWebhook)
-                    }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .font(.system(size: 12))
-                    .foregroundStyle(PopoverTheme.linkBlue)
-                    Spacer()
-                }
-                .padding(.top, 12)
-            }
-        }
-    }
-
-    private var approvalRow: some View {
-        HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
-            Text("Approve in your browser…")
-                .font(.system(size: 12))
-                .foregroundStyle(PopoverTheme.textSecondary)
-            Spacer()
-            Button("Cancel") {
-                controller.cancelOAuthSignIn()
-            }
-            .buttonStyle(.plain)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(PopoverTheme.linkBlue)
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 32)
-        .background(
-            RoundedRectangle(cornerRadius: 7)
-                .fill(PopoverTheme.cardFill)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .strokeBorder(PopoverTheme.cardBorder, lineWidth: 0.5)
-                )
-        )
-    }
-
-    private func signInButton(_ title: String) -> some View {
-        Button {
-            controller.startOAuthSignIn()
-        } label: {
-            Text(title)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .frame(height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(PopoverTheme.accentBlue)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [.white.opacity(0.12), .clear],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                        )
-                )
-                .shadow(color: .black.opacity(0.30), radius: 1, x: 0, y: 0.5)
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-    }
-
-    private var connectedLaravelOSView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            MacGroupedCard {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .center, spacing: 8) {
-                        Circle()
-                            .fill(controller.sessionIssue == nil ? Color.green : PopoverTheme.guideAmber)
-                            .frame(width: 7, height: 7)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(prefs.workspaceName.isEmpty ? "Laravel OS" : prefs.workspaceName)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(PopoverTheme.textPrimary)
-                            Text(prefs.accountEmail.isEmpty ? prefs.osBaseURL : prefs.accountEmail)
-                                .font(.system(size: 11))
-                                .foregroundStyle(PopoverTheme.textSecondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        Button("Sign Out") {
-                            controller.signOut()
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.80))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5)
-                                .fill(Color.white.opacity(0.10))
-                        )
-                    }
-                    .padding(10)
-
-                    Rectangle()
-                        .fill(PopoverTheme.hairline)
-                        .frame(height: 0.5)
-                        .padding(.horizontal, 10)
-
-                    HStack {
-                        Text("Server")
-                            .font(.system(size: 12))
-                            .foregroundStyle(PopoverTheme.textSecondary)
-                        Spacer()
-                        Text(prefs.osBaseURL)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(PopoverTheme.textValue)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    Rectangle()
-                        .fill(PopoverTheme.hairline)
-                        .frame(height: 0.5)
-                        .padding(.horizontal, 10)
-
-                    HStack {
-                        Text("Destination")
-                            .font(.system(size: 12))
-                            .foregroundStyle(PopoverTheme.textSecondary)
-                        Spacer()
-                        Text("Inbox")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(PopoverTheme.textPrimary)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                }
-            }
-
-            if controller.signingIn {
-                approvalRow
-            } else {
-                if let err = controller.signInError ?? prefs.lastKeychainError {
-                    Text(err)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if let issue = controller.sessionIssue {
-                    Text(issue.rawValue)
-                        .font(.system(size: 12))
-                        .foregroundStyle(PopoverTheme.guideAmber)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                HStack(spacing: 10) {
-                    if controller.sessionIssue != nil {
-                        signInButton("Sign In Again…")
-                    }
-                    testConnectionButton
-                    if controller.sessionIssue == nil {
-                        Spacer()
-                        if let res = controller.handshakeStatus {
-                            Text(res.message)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(res.ok ? Color.green : Color.red)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
-
-            HStack {
-                Spacer()
-                Button("Use a Custom Webhook…") {
-                    controller.switchAuthMode(to: .customWebhook)
-                }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .font(.system(size: 12))
-                .foregroundStyle(PopoverTheme.linkBlue)
-                Spacer()
-            }
-            .padding(.top, 4)
-        }
-    }
-
-    private var testConnectionButton: some View {
-        Button {
-            controller.runHandshake()
-        } label: {
-            HStack(spacing: 6) {
-                if controller.testingHandshake {
-                    ProgressView().controlSize(.small)
-                }
-                Text(controller.testingHandshake ? "Checking…" : "Test Connection")
-            }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(PopoverTheme.textPrimary)
-            .padding(.horizontal, 10)
-            .frame(height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.white.opacity(0.12))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
-                    )
-            )
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .disabled(controller.testingHandshake)
-    }
-
-    private var customWebhookPane: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Button("← Connect to Laravel OS") {
-                    controller.switchAuthMode(to: .laravelOS)
-                }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .font(.system(size: 12))
-                .foregroundStyle(PopoverTheme.linkBlue)
-                Spacer()
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text("Endpoint URL")
-                        .font(.system(size: 11))
-                        .foregroundStyle(PopoverTheme.textSecondary)
-                    Spacer()
-                    Text("HTTPS or localhost")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(PopoverTheme.textFooter)
-                }
-                TextField("http://127.0.0.1:8787/drops", text: $prefs.endpointURL)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundStyle(PopoverTheme.textPrimary)
-                    .onChange(of: prefs.endpointURL) { _, _ in
-                        if controller.testingHandshake || controller.handshakeStatus != nil {
-                            controller.invalidateAccountOperations()
-                        }
-                    }
-                    .padding(.horizontal, 7)
-                    .frame(height: 26)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(Color.white.opacity(0.05))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
-                            )
-                    )
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text("Signing Key")
-                        .font(.system(size: 11))
-                        .foregroundStyle(PopoverTheme.textSecondary)
-                    Spacer()
-                    Text("Keychain · HMAC-SHA256")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(PopoverTheme.textFooter)
-                }
-                HStack(spacing: 6) {
-                    Group {
-                        if controller.showKey {
-                            TextField("Optional shared secret", text: $controller.signingKeyDraft)
-                        } else {
-                            SecureField("Optional shared secret", text: $controller.signingKeyDraft)
-                        }
-                    }
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundStyle(PopoverTheme.textPrimary)
-                    .disabled(!prefs.signingKeyAvailable)
-                    .focused($isSigningKeyFocused)
-                    .onChange(of: controller.signingKeyDraft) { _, _ in
-                        if controller.testingHandshake || controller.handshakeStatus != nil {
-                            controller.invalidateAccountOperations()
-                        }
-                    }
-                    .onSubmit {
-                        controller.commitSigningKeyDraft()
-                    }
-                    .onChange(of: isSigningKeyFocused) { _, focused in
-                        if !focused {
-                            controller.commitSigningKeyDraft()
-                        }
-                    }
-
-                    Button(controller.showKey ? "Hide" : "Show") {
-                        controller.commitSigningKeyDraft()
-                        controller.showKey.toggle()
-                    }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(PopoverTheme.linkBlue)
-                }
-                .padding(.horizontal, 7)
-                .frame(height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(Color.white.opacity(0.05))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5)
-                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
-                        )
-                )
-
-                if !prefs.signingKeyAvailable {
-                    Button("Retry Keychain access") {
-                        prefs.reloadSigningKey()
-                        if prefs.signingKeyAvailable { controller.signingKeyDraft = prefs.signingKey }
-                    }
-                }
-                if let keychainErr = prefs.lastKeychainError {
-                    Text(keychainErr)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .onDisappear {
-                controller.commitSigningKeyDraft()
-            }
-
-            MacGroupedCard {
-                HStack(spacing: 10) {
-                    Text("Route")
-                        .font(.system(size: 13))
-                        .foregroundStyle(PopoverTheme.textRow)
-                        .frame(width: 60, alignment: .leading)
-
-                    MacSegmentedControl(
-                        items: DropRoute.allCases,
-                        selection: $prefs.route,
-                        style: .control
-                    ) { r in
-                        Text(r.label)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-            }
-
-            HStack {
-                Button {
-                    controller.runHandshake()
-                } label: {
-                    HStack(spacing: 6) {
-                        if controller.testingHandshake {
-                            ProgressView().controlSize(.small)
-                        }
-                        Text(controller.testingHandshake ? "Testing…" : "Test Handshake")
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(PopoverTheme.textPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 24)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(Color.white.opacity(0.12))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .disabled(controller.testingHandshake)
-
-                Spacer()
-
-                if let res = controller.handshakeStatus {
-                    Text(res.message)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(res.ok ? Color.green : Color.red)
-                        .lineLimit(1)
-                }
-            }
-        }
     }
 
     // MARK: - Drops Pane
@@ -1129,13 +181,16 @@ struct SettingsPopoverView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Spacer(minLength: 0)
 
-                    DropsEmptyIllustration()
+                    DropmunkPortrait()
+                        .frame(height: 176)
+                        .background(DropmunkBrand.backdrop)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text("No drops yet")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(PopoverTheme.textPrimary)
-                        Text("Drag any file, folder, or image onto OS Drop on your desktop. They'll show up here.")
+                        Text("Drag a file, folder, or image onto the chipmunk on your desktop. You’ll see each drop here.")
                             .font(.system(size: 12))
                             .lineSpacing(2)
                             .foregroundStyle(PopoverTheme.textSecondary)
@@ -1209,6 +264,10 @@ struct SettingsPopoverView: View {
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(PopoverTheme.textPrimary)
                     .lineLimit(1)
+                Text([drop.routeLabel, drop.sourceLabel].compactMap { $0 }.joined(separator: " · "))
+                    .font(.system(size: 11))
+                    .foregroundStyle(PopoverTheme.textValue)
+                    .lineLimit(1)
                 HStack(spacing: 5) {
                     Text(drop.formattedSize)
                     Text("·")
@@ -1233,7 +292,7 @@ struct SettingsPopoverView: View {
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(PopoverTheme.linkBlue)
+                    .foregroundStyle(DropmunkBrand.link)
                     .disabled(controller.installingUpdate)
                     .help(drop.statusDetail ?? "Retry this drop")
                 } else {
@@ -1268,9 +327,6 @@ struct SettingsPopoverView: View {
                 ? "Glass replaces screen snapshots. Wallpaper now uses a static image."
                 : "See through the well as windows move behind it."
         }
-        if prefs.windowLayer == .floating {
-            return "Set Float to When dragging or Never to use Wallpaper."
-        }
         if well.wallpaperState == .unavailable {
             return "Using Glass. No matching static wallpaper is available on this display."
         }
@@ -1285,6 +341,7 @@ struct SettingsPopoverView: View {
                     corner: position.corner,
                     isCustomPosition: position.offset != nil,
                     widgetSize: prefs.widgetSize,
+                    depth: prefs.gravity,
                     cornerInset: prefs.cornerInset
                 ) { selectedCorner in
                     prefs.selectCorner(selectedCorner, displayID: well.displayID)
@@ -1327,7 +384,7 @@ struct SettingsPopoverView: View {
                                     .buttonStyle(.plain)
                                     .focusEffectDisabled()
                                     .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(PopoverTheme.accentBlue)
+                                    .foregroundStyle(DropmunkBrand.link)
                                     .padding(.leading, 96)
                                     .padding(.top, 3)
                             }
@@ -1338,33 +395,25 @@ struct SettingsPopoverView: View {
 
                         rowDivider
 
-                        // Float row (+ help text)
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack(spacing: 10) {
-                                Text("Float")
+                        Toggle(isOn: Binding(
+                            get: { prefs.windowLayer == .autoFloat },
+                            set: { prefs.windowLayer = $0 ? .autoFloat : .desktop }
+                        )) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Float when dragging")
                                     .font(.system(size: 13))
                                     .foregroundStyle(PopoverTheme.textRow)
-                                    .frame(width: 86, alignment: .leading)
-
-                                MacSegmentedControl(
-                                    items: WindowLayerMode.allCases,
-                                    selection: $prefs.windowLayer,
-                                    style: .control
-                                ) { mode in
-                                    Text(mode.title)
-                                }
-                                .onChange(of: prefs.windowLayer) { _, _ in
-                                    controller.onWindowLayerChanged?()
-                                }
+                                Text("Bring Dropmunk above your windows when dragging files.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(PopoverTheme.textSubtle)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            .frame(height: 22)
-
-                            Text(prefs.windowLayer.subtitle)
-                                .font(.system(size: 11))
-                                .foregroundStyle(PopoverTheme.textSubtle)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.leading, 96)
-                                .padding(.top, 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .onChange(of: prefs.windowLayer) { _, _ in
+                            controller.onWindowLayerChanged?()
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
@@ -1375,7 +424,7 @@ struct SettingsPopoverView: View {
                         sliderRow(
                             title: "Size",
                             value: $prefs.widgetSize,
-                            range: 96...220,
+                            range: DropPreferences.widgetSizeRange,
                             step: 4,
                             formatted: "\(Int(prefs.widgetSize)) pt"
                         ) {
@@ -1388,9 +437,10 @@ struct SettingsPopoverView: View {
                         sliderRow(
                             title: "Corner inset",
                             value: $prefs.cornerInset,
-                            range: 0...56,
-                            step: 4,
-                            formatted: "\(Int(prefs.cornerInset)) pt"
+                            range: DropPreferences.cornerInsetRange,
+                            step: 1,
+                            formatted: "\(Int(prefs.cornerInset)) pt",
+                            isApplied: position.offset == nil
                         ) {
                             if position.offset != nil {
                                 prefs.selectCorner(position.corner, displayID: well.displayID)
@@ -1403,7 +453,7 @@ struct SettingsPopoverView: View {
                         sliderRow(
                             title: "Depth",
                             value: $prefs.gravity,
-                            range: 0.4...1.8,
+                            range: DropPreferences.depthRange,
                             step: 0.05,
                             formatted: String(format: "%.2f×", prefs.gravity)
                         ) {
@@ -1484,18 +534,14 @@ struct SettingsPopoverView: View {
                 MacGroupedCard {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 10) {
-                            ZStack {
-                                Circle()
-                                    .strokeBorder(Color.white.opacity(0.55), lineWidth: 1.75)
-                                    .frame(width: 30, height: 30)
-                                Circle()
-                                    .fill(Color(red: 12 / 255, green: 12 / 255, blue: 13 / 255))
-                                    .frame(width: 19, height: 19)
-                            }
+                            DropmunkMark.silhouette
+                                .foregroundStyle(DropmunkBrand.persimmon)
+                                .frame(width: 31, height: 31)
+                                .accessibilityHidden(true)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
-                                    Text("OS Drop")
+                                    Text("Dropmunk")
                                         .font(.system(size: 13.5, weight: .semibold))
                                         .foregroundStyle(PopoverTheme.textPrimary)
                                     Text("v\(controller.currentVersion)")
@@ -1548,13 +594,13 @@ struct SettingsPopoverView: View {
                                             controller.installAvailableUpdate()
                                         } label: {
                                             Text(controller.installingUpdate ? "Installing…" : "Install v\(targetVer) & Relaunch")
-                                                .font(.system(size: 12.5, weight: .medium))
-                                                .foregroundStyle(.white)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundStyle(DropmunkBrand.ink)
                                                 .frame(maxWidth: .infinity)
                                                 .frame(height: 26)
                                                 .background(
                                                     RoundedRectangle(cornerRadius: 6)
-                                                        .fill(PopoverTheme.accentBlue)
+                                                        .fill(DropmunkBrand.persimmon)
                                                         .overlay(
                                                             RoundedRectangle(cornerRadius: 6)
                                                                 .fill(
@@ -1578,7 +624,7 @@ struct SettingsPopoverView: View {
                                             .buttonStyle(.plain)
                                             .focusEffectDisabled()
                                             .font(.system(size: 12))
-                                            .foregroundStyle(PopoverTheme.linkBlue)
+                                            .foregroundStyle(DropmunkBrand.link)
                                             .disabled(controller.installingUpdate)
                                         }
                                     }
@@ -1659,7 +705,7 @@ struct SettingsPopoverView: View {
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
                     .font(.system(size: 11))
-                    .foregroundStyle(PopoverTheme.linkBlue)
+                    .foregroundStyle(DropmunkBrand.link)
                 }
                 .padding(.horizontal, 2)
                 .padding(.bottom, 14)
@@ -1684,11 +730,11 @@ struct SettingsPopoverView: View {
             if info.available, let newVer = info.newVersion {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(PopoverTheme.accentBlue)
+                        .fill(DropmunkBrand.persimmon)
                         .frame(width: 6, height: 6)
                     Text("v\(newVer) is available")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(PopoverTheme.linkBlue)
+                        .foregroundStyle(DropmunkBrand.link)
                 }
             } else {
                 HStack(spacing: 5) {
@@ -1736,6 +782,7 @@ struct SettingsPopoverView: View {
         range: ClosedRange<Double>,
         step: Double,
         formatted: String,
+        isApplied: Bool = true,
         onChange: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 10) {
@@ -1744,9 +791,9 @@ struct SettingsPopoverView: View {
                 .foregroundStyle(PopoverTheme.textRow)
                 .frame(width: 86, alignment: .leading)
 
-            MacSlider(value: value, range: range, step: step, onChange: onChange)
+            MacSlider(value: value, range: range, step: step, isApplied: isApplied, onChange: onChange)
 
-            Text(formatted)
+            Text(isApplied ? formatted : "—")
                 .font(.system(size: 11).monospacedDigit())
                 .foregroundStyle(PopoverTheme.textValue)
                 .frame(width: 40, alignment: .trailing)
@@ -1796,7 +843,7 @@ struct SettingsPopoverView: View {
 
 // MARK: - Reusable Native macOS Controls
 
-private struct MacGroupedCard<Content: View>: View {
+struct MacGroupedCard<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
@@ -1938,6 +985,7 @@ private struct MacSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     let step: Double
+    let isApplied: Bool
     let onChange: () -> Void
 
     private var fraction: CGFloat {
@@ -1959,7 +1007,7 @@ private struct MacSlider: View {
                     .frame(height: 4)
 
                 Capsule()
-                    .fill(PopoverTheme.accentBlue)
+                    .fill(DropmunkBrand.persimmon)
                     .frame(width: max(4, thumbX), height: 4)
 
                 Circle()
@@ -1978,7 +1026,8 @@ private struct MacSlider: View {
                         let rawVal = range.lowerBound + rawFrac * (range.upperBound - range.lowerBound)
                         let snapped = (rawVal / step).rounded() * step
                         let clamped = min(range.upperBound, max(range.lowerBound, snapped))
-                        if abs(clamped - value) > 1e-6 {
+                        // Pressing the current inset also snaps a manually placed well.
+                        if !isApplied || abs(clamped - value) > 1e-6 {
                             value = clamped
                             onChange()
                         }
@@ -1989,170 +1038,13 @@ private struct MacSlider: View {
     }
 }
 
-// MARK: - Empty Drops Illustration (frame:gnmrgj5cn2)
-
-private struct DropsEmptyIllustration: View {
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            PopoverTheme.heroSurface
-
-            // Mini macOS menu bar strip
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(Color.white.opacity(0.14))
-                    .frame(width: 6, height: 6)
-                ForEach(0..<3, id: \.self) { _ in
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(Color.white.opacity(0.14))
-                        .frame(width: 14, height: 3)
-                }
-                Spacer()
-                Circle()
-                    .fill(Color(red: 17 / 255, green: 17 / 255, blue: 17 / 255))
-                    .overlay(
-                        Circle()
-                            .strokeBorder(Color(red: 138 / 255, green: 138 / 255, blue: 138 / 255), lineWidth: 1.5)
-                    )
-                    .frame(width: 8, height: 8)
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 14)
-            .background(Color.white.opacity(0.05))
-
-            // Dashed trajectory curve & arrowhead
-            Canvas { ctx, _ in
-                var curve = Path()
-                curve.move(to: CGPoint(x: 110, y: 92))
-                curve.addCurve(
-                    to: CGPoint(x: 270, y: 128),
-                    control1: CGPoint(x: 170, y: 70),
-                    control2: CGPoint(x: 240, y: 80)
-                )
-                ctx.stroke(
-                    curve,
-                    with: .color(Color.white.opacity(0.22)),
-                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [3, 5])
-                )
-
-                var head = Path()
-                head.move(to: CGPoint(x: 262, y: 122))
-                head.addLine(to: CGPoint(x: 271, y: 130))
-                head.addLine(to: CGPoint(x: 273, y: 118))
-                ctx.stroke(
-                    head,
-                    with: .color(Color.white.opacity(0.30)),
-                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
-                )
-            }
-
-            // Concentric Mercury Well target in bottom-right
-            ZStack {
-                Circle()
-                    .fill(Color.white.opacity(0.025))
-                    .frame(width: 76, height: 76)
-                Circle()
-                    .fill(Color.white.opacity(0.04))
-                    .frame(width: 60, height: 60)
-                Circle()
-                    .fill(Color(red: 17 / 255, green: 17 / 255, blue: 17 / 255))
-                    .overlay(
-                        Circle()
-                            .strokeBorder(Color(red: 138 / 255, green: 138 / 255, blue: 138 / 255), lineWidth: 3)
-                    )
-                    .frame(width: 48, height: 48)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-            .padding(.trailing, 6)
-            .padding(.bottom, 4)
-
-            // "OS Drop" caption beside well
-            Text("OS Drop")
-                .font(.system(size: 10))
-                .tracking(0.2)
-                .foregroundStyle(PopoverTheme.textSubtle)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                .padding(.trailing, 76)
-                .padding(.bottom, 32)
-
-            // Tilted dragged file card
-            VStack(alignment: .leading, spacing: 0) {
-                ZStack {
-                    Color(red: 74 / 255, green: 90 / 255, blue: 110 / 255)
-                    Canvas { ctx, _ in
-                        var peaks = Path()
-                        peaks.move(to: CGPoint(x: 0, y: 44))
-                        peaks.addLine(to: CGPoint(x: 18, y: 24))
-                        peaks.addLine(to: CGPoint(x: 30, y: 34))
-                        peaks.addLine(to: CGPoint(x: 40, y: 26))
-                        peaks.addLine(to: CGPoint(x: 58, y: 40))
-                        peaks.addLine(to: CGPoint(x: 58, y: 44))
-                        peaks.closeSubpath()
-                        ctx.fill(peaks, with: .color(Color(red: 107 / 255, green: 127 / 255, blue: 150 / 255)))
-
-                        let moon = Path(ellipseIn: CGRect(x: 39, y: 7, width: 10, height: 10))
-                        ctx.fill(moon, with: .color(Color(red: 201 / 255, green: 212 / 255, blue: 224 / 255)))
-                    }
-                }
-                .frame(width: 58, height: 44)
-
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.white.opacity(0.35))
-                    .frame(width: 34, height: 3)
-                    .padding(.top, 8)
-                    .padding(.leading, 6)
-
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.white.opacity(0.15))
-                    .frame(width: 20, height: 3)
-                    .padding(.top, 5)
-                    .padding(.leading, 6)
-
-                Spacer(minLength: 0)
-            }
-            .frame(width: 58, height: 72)
-            .background(Color(red: 58 / 255, green: 58 / 255, blue: 60 / 255))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.45), radius: 10, x: 0, y: 8)
-            .rotationEffect(.degrees(-8))
-            .offset(x: 52, y: 40)
-
-            // macOS arrow cursor
-            Canvas { ctx, _ in
-                var p = Path()
-                p.move(to: CGPoint(x: 1, y: 1))
-                p.addLine(to: CGPoint(x: 1, y: 14))
-                p.addLine(to: CGPoint(x: 4.5, y: 10.8))
-                p.addLine(to: CGPoint(x: 7, y: 16.5))
-                p.addLine(to: CGPoint(x: 9.2, y: 15.5))
-                p.addLine(to: CGPoint(x: 6.8, y: 10))
-                p.addLine(to: CGPoint(x: 11.5, y: 10))
-                p.closeSubpath()
-                ctx.fill(p, with: .color(.white))
-                ctx.stroke(p, with: .color(.black), style: StrokeStyle(lineWidth: 1, lineJoin: .round))
-            }
-            .frame(width: 14, height: 18)
-            .offset(x: 98, y: 96)
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 168)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.white.opacity(0.07), lineWidth: 1)
-        )
-    }
-}
-
 // MARK: - Interactive Appearance Desktop Preview (frame:wz9hd2qh46)
 
 private struct AppearanceDesktopPreview: View {
     let corner: DropCorner
     let isCustomPosition: Bool
     let widgetSize: Double
+    let depth: Double
     let cornerInset: Double
     let onSelectCorner: (DropCorner) -> Void
 
@@ -2165,10 +1057,13 @@ private struct AppearanceDesktopPreview: View {
                 let w = geo.size.width
                 let h = geo.size.height
 
-                // Scale preview well smoothly around 48pt (for default 148pt)
-                let wellD: CGFloat = CGFloat(36 + ((widgetSize - 96) / 124.0) * 24)
-                // Scale inset smoothly around 12pt (for default 24pt)
-                let insetPx: CGFloat = CGFloat(max(4, min(22, 4 + (cornerInset / 56.0) * 18)))
+                let sizes = DropPreferences.widgetSizeRange
+                let fraction = (widgetSize - sizes.lowerBound) / (sizes.upperBound - sizes.lowerBound)
+                let wellD = CGFloat(24 + fraction * 36)
+                // Leave room around the ears for the dashed snap target.
+                let ringD = wellD * 1.16 + 3
+                let margin = isCustomPosition ? (ringD - wellD) / 2 + 1 : 4
+                let insetPx = margin + (22 - margin) * CGFloat(cornerInset / DropPreferences.cornerInsetRange.upperBound)
 
                 let wellX: CGFloat = corner.isRight ? (w - insetPx - wellD) : insetPx
                 let wellY: CGFloat = corner.isTop ? (menuBarHeight + insetPx) : (h - insetPx - wellD)
@@ -2231,68 +1126,57 @@ private struct AppearanceDesktopPreview: View {
                     .frame(width: 156, height: 92)
                     .offset(x: 44, y: 32)
 
-                    // Clickable dashed corner targets placed ABOVE decorative Canvas/labels so clicks always register
                     Group {
-                        // Live amber dashed inset guides + inset label
-                        Canvas { ctx, _ in
-                            var vGuide = Path()
-                            if corner.isTop {
-                                vGuide.move(to: CGPoint(x: wellX + wellD / 2, y: menuBarHeight))
-                                vGuide.addLine(to: CGPoint(x: wellX + wellD / 2, y: wellY))
-                            } else {
-                                vGuide.move(to: CGPoint(x: wellX + wellD / 2, y: wellY + wellD))
-                                vGuide.addLine(to: CGPoint(x: wellX + wellD / 2, y: h))
+                        // An inset only describes a snapped well.
+                        if !isCustomPosition {
+                            Canvas { ctx, _ in
+                                var vGuide = Path()
+                                if corner.isTop {
+                                    vGuide.move(to: CGPoint(x: wellX + wellD / 2, y: menuBarHeight))
+                                    vGuide.addLine(to: CGPoint(x: wellX + wellD / 2, y: wellY))
+                                } else {
+                                    vGuide.move(to: CGPoint(x: wellX + wellD / 2, y: wellY + wellD))
+                                    vGuide.addLine(to: CGPoint(x: wellX + wellD / 2, y: h))
+                                }
+
+                                var hGuide = Path()
+                                if corner.isRight {
+                                    hGuide.move(to: CGPoint(x: wellX + wellD, y: wellY + wellD / 2))
+                                    hGuide.addLine(to: CGPoint(x: w, y: wellY + wellD / 2))
+                                } else {
+                                    hGuide.move(to: CGPoint(x: 0, y: wellY + wellD / 2))
+                                    hGuide.addLine(to: CGPoint(x: wellX, y: wellY + wellD / 2))
+                                }
+
+                                let style = StrokeStyle(lineWidth: 1, dash: [3, 2])
+                                ctx.stroke(vGuide, with: .color(PopoverTheme.guideAmber.opacity(0.70)), style: style)
+                                ctx.stroke(hGuide, with: .color(PopoverTheme.guideAmber.opacity(0.70)), style: style)
                             }
 
-                            var hGuide = Path()
-                            if corner.isRight {
-                                hGuide.move(to: CGPoint(x: wellX + wellD, y: wellY + wellD / 2))
-                                hGuide.addLine(to: CGPoint(x: w, y: wellY + wellD / 2))
-                            } else {
-                                hGuide.move(to: CGPoint(x: 0, y: wellY + wellD / 2))
-                                hGuide.addLine(to: CGPoint(x: wellX, y: wellY + wellD / 2))
+                            Text("\(Int(cornerInset)) pt")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(PopoverTheme.guideAmber)
+                                .offset(
+                                    x: corner.isRight ? max(10, wellX - 30) : min(w - 40, wellX + wellD + 6),
+                                    y: corner.isTop ? max(12, wellY - 10) : min(h - 14, wellY + wellD - 2)
+                                )
+                        }
+
+                        DropmunkMark.silhouette
+                            .foregroundStyle(LinearGradient(
+                                colors: [Color.black.opacity(0.38), Color.white.opacity(0.59)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing
+                            ))
+                            .overlay {
+                                DropmunkMark().stroke(LinearGradient(
+                                    colors: [.black.opacity(0.50), .white.opacity(0.86)],
+                                    startPoint: .topLeading, endPoint: .bottomTrailing
+                                ), lineWidth: 0.85)
                             }
-
-                            let style = StrokeStyle(lineWidth: 1, dash: [3, 2])
-                            ctx.stroke(vGuide, with: .color(PopoverTheme.guideAmber.opacity(0.70)), style: style)
-                            ctx.stroke(hGuide, with: .color(PopoverTheme.guideAmber.opacity(0.70)), style: style)
-                        }
-
-                        // Amber corner inset readout
-                        Text("\(Int(cornerInset)) pt")
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(PopoverTheme.guideAmber)
-                            .offset(
-                                x: corner.isRight ? max(10, wellX - 30) : min(w - 40, wellX + wellD + 6),
-                                y: corner.isTop ? max(12, wellY - 10) : min(h - 14, wellY + wellD - 2)
-                            )
-
-                        // Miniature Mercury Well preview
-                        ZStack {
-                            Circle()
-                                .fill(Color.white.opacity(0.05))
-                                .frame(width: wellD + 12, height: wellD + 12)
-                            Circle()
-                                .fill(
-                                    RadialGradient(
-                                        stops: [
-                                            .init(color: Color(red: 20 / 255, green: 24 / 255, blue: 33 / 255), location: 0.0),
-                                            .init(color: Color(red: 31 / 255, green: 38 / 255, blue: 54 / 255), location: 0.55),
-                                            .init(color: Color(red: 52 / 255, green: 64 / 255, blue: 90 / 255), location: 1.0)
-                                        ],
-                                        center: UnitPoint(x: 0.5, y: 0.45),
-                                        startRadius: 2,
-                                        endRadius: wellD * 0.52
-                                    )
-                                )
-                                .overlay(
-                                    Circle()
-                                        .strokeBorder(Color.white.opacity(0.70), lineWidth: 2)
-                                )
-                                .shadow(color: .black.opacity(0.35), radius: 6, x: 0, y: 4)
-                                .frame(width: wellD, height: wellD)
-                        }
-                        .offset(x: wellX - 6, y: wellY - 6)
+                            .frame(width: wellD, height: wellD)
+                            .opacity(0.35 + 0.65 * min(1, depth / 0.4))
+                            .offset(x: wellX, y: wellY)
+                            .allowsHitTesting(false)
 
                         // Live well size readout
                         Text("\(Int(widgetSize)) pt")
@@ -2305,11 +1189,13 @@ private struct AppearanceDesktopPreview: View {
                     }
                     .allowsHitTesting(false)
 
+                    // For a custom position, wrap its nearest snap target around the preview.
                     ForEach(DropCorner.allCases) { targetCorner in
-                        if targetCorner != corner || isCustomPosition {
-                            let cx: CGFloat = targetCorner.isRight ? (w - 12 - 9) : (12 + 9)
-                            let cy: CGFloat = targetCorner.isTop ? (22 + 9) : (h - 10 - 9)
-                            CornerTargetButton(label: targetCorner.sentenceLabel) {
+                        let current = targetCorner == corner
+                        if !current || isCustomPosition {
+                            let cx = current ? wellX + wellD / 2 : (targetCorner.isRight ? w - 21 : 21)
+                            let cy = current ? wellY + wellD / 2 : (targetCorner.isTop ? 31 : h - 19)
+                            CornerTargetButton(label: targetCorner.sentenceLabel, diameter: current ? ringD : 18) {
                                 onSelectCorner(targetCorner)
                             }
                             .position(x: cx, y: cy)
@@ -2326,6 +1212,14 @@ private struct AppearanceDesktopPreview: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.85))
                 Spacer()
+                if isCustomPosition {
+                    Button("Snap to \(corner.sentenceLabel.lowercased())") {
+                        onSelectCorner(corner)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(DropmunkBrand.link)
+                }
             }
             .padding(.horizontal, 12)
             .frame(height: 28)
@@ -2342,6 +1236,7 @@ private struct AppearanceDesktopPreview: View {
 
 private struct CornerTargetButton: View {
     let label: String
+    let diameter: CGFloat
     let action: () -> Void
     @State private var hovered = false
     @State private var pushedCursor = false
@@ -2351,16 +1246,16 @@ private struct CornerTargetButton: View {
             ZStack {
                 Circle()
                     .fill(Color.white.opacity(hovered ? 0.12 : 0.001))
-                    .frame(width: 24, height: 24)
+                    .frame(width: diameter + 6, height: diameter + 6)
                 Circle()
                     .stroke(
                         Color.white.opacity(hovered ? 0.72 : 0.32),
                         style: StrokeStyle(lineWidth: hovered ? 1.25 : 1, dash: [3, 2.5])
                     )
-                    .frame(width: 18, height: 18)
+                    .frame(width: diameter, height: diameter)
             }
-            .frame(width: 36, height: 36)
-            .contentShape(Rectangle())
+            .frame(width: max(36, diameter), height: max(36, diameter))
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
@@ -2452,7 +1347,7 @@ private struct MarkdownReleaseNotesView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .tint(PopoverTheme.linkBlue)
+        .tint(DropmunkBrand.link)
         .textSelection(.enabled)
     }
 
@@ -2549,7 +1444,7 @@ private struct UpdateBarStyle: ProgressViewStyle {
                 .fill(Color.white.opacity(0.14))
                 .overlay(alignment: .leading) {
                     Capsule()
-                        .fill(PopoverTheme.accentBlue)
+                        .fill(DropmunkBrand.persimmon)
                         .frame(width: geometry.size.width * (configuration.fractionCompleted ?? 0))
                 }
         }

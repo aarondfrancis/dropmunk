@@ -68,9 +68,11 @@ fi
 # Also keep raw shader in Resources as fallback
 cp "$METAL_SRC" "$RES_DIR/MercuryWell.metal"
 
-# Generate bespoke Mercury Well macOS .icns app icon
+cp "$ROOT/Sources/OSDrop/Resources/Dropmunk.png" "$RES_DIR/Dropmunk.png"
+
+# Generate the macOS .icns from the same portrait used during setup.
 if command -v iconutil >/dev/null 2>&1; then
-  echo "▸ Generating OS Drop app icon..."
+  echo "▸ Generating Dropmunk app icon..."
   ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
   rm -rf "$ICONSET_DIR"
   swift "$ROOT/scripts/generate-icon.swift" "$ICONSET_DIR"
@@ -86,7 +88,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>OS Drop</string>
+    <string>Dropmunk</string>
     <key>CFBundleExecutable</key>
     <string>OSDrop</string>
     <key>CFBundleIconFile</key>
@@ -96,7 +98,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>OS Drop</string>
+    <string>Dropmunk</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

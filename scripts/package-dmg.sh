@@ -86,7 +86,7 @@ SIZE_MB="$(( (APP_KB / 1024) + 32 ))"
 echo "▸ Creating read-write disk image (${SIZE_MB}m)..."
 hdiutil create \
   -srcfolder "$STAGING_DIR" \
-  -volname "OS Drop" \
+  -volname "Dropmunk" \
   -fs HFS+ \
   -fsargs "-c c=64,a=16,e=16" \
   -format UDRW \

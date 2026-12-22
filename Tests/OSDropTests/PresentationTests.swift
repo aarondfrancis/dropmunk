@@ -7,51 +7,16 @@ import OSDropCore
 final class PresentationTests: XCTestCase {
     @MainActor
     func testGlassIgnoresBoundPixelsAndDepthChangesItsShading() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires a Metal device") }
-        let pipeline = try XCTUnwrap(MercuryWellView.pipeline(device: device, fromSource: true))
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let side = 128
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
-        )
-        // A shared buffer also works on Intel Macs without shared textures.
-        desc.storageMode = .private
-        desc.usage = .renderTarget
-        let output = try XCTUnwrap(device.makeTexture(descriptor: desc))
+        let renderer = try WellSnapshot()
+        let draw = renderer.draw
+        let side = renderer.side
         let byteCount = side * side * 4
-        let readback = try XCTUnwrap(device.makeBuffer(length: byteCount, options: .storageModeShared))
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = output
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-
-        func draw(_ input: UInt8, _ uniforms: MercuryUniforms) throws -> Data {
-            let image = WallpaperBitmap(bytes: Data([input, 0, 0, 255]), width: 1, height: 1, luma: 0.5)
-            let texture = try XCTUnwrap(image.makeTexture(device: device))
-            let command = try XCTUnwrap(queue.makeCommandBuffer())
-            let encoder = try XCTUnwrap(command.makeRenderCommandEncoder(descriptor: pass))
-            encoder.setRenderPipelineState(pipeline)
-            var values = uniforms
-            encoder.setFragmentBytes(&values, length: MemoryLayout<MercuryUniforms>.stride, index: 0)
-            encoder.setFragmentTexture(texture, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
-            encoder.endEncoding()
-            let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
-            blit.copy(from: output, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
-                      sourceSize: MTLSize(width: side, height: side, depth: 1), to: readback,
-                      destinationOffset: 0, destinationBytesPerRow: side * 4, destinationBytesPerImage: byteCount)
-            blit.endEncoding()
-            command.commit()
-            command.waitUntilCompleted()
-            XCTAssertEqual(command.status, .completed)
-            return Data(bytes: readback.contents(), count: byteCount)
-        }
-
         let centerAlpha = (side / 2 * side + side / 2) * 4 + 3
         let glass = try draw(0, MercuryUniforms())
         XCTAssertLessThan(glass[centerAlpha], 100)
         XCTAssertGreaterThan(glass[centerAlpha], 0)
-        for state in [MercuryUniforms(), MercuryUniforms(hover: 1), MercuryUniforms(drag: 1),
+        for state in [MercuryUniforms(), MercuryUniforms(hover: 1), MercuryUniforms(watching: 1),
+                      MercuryUniforms(drag: 1), MercuryUniforms(upload: 1, progress: 0.1, tuck: 0.75),
                       MercuryUniforms(upload: 1, progress: 0.62), MercuryUniforms(pulse: 0.42), MercuryUniforms(error: 1)] {
             let pixels = try draw(0, state)
             XCTAssertEqual(pixels, try draw(255, state))
@@ -64,6 +29,167 @@ final class PresentationTests: XCTestCase {
         }
         let wallpaper = MercuryUniforms(hasWallpaper: 1)
         XCTAssertNotEqual(try draw(0, wallpaper), try draw(255, wallpaper))
+    }
+
+    @MainActor
+    func testShallowWellFadesAtRestAndKeepsInteractionFeedback() throws {
+        let renderer = try WellSnapshot(side: 48)
+        func coverage(_ depth: Float) throws -> Int {
+            let pixels = try renderer.draw(0, MercuryUniforms(gravity: depth))
+            return stride(from: 3, to: pixels.count, by: 4).reduce(0) { $0 + Int(pixels[$1]) }
+        }
+        let flat = try coverage(0)
+        let shallow = try coverage(0.2)
+        XCTAssertGreaterThan(flat, 0)
+        XCTAssertLessThan(flat, shallow)
+        XCTAssertLessThan(shallow, try coverage(0.4))
+        let glass = try renderer.draw(0, MercuryUniforms(gravity: 0))
+        XCTAssertEqual(glass, try renderer.draw(255, MercuryUniforms(gravity: 0, hasWallpaper: 1)))
+        for var state in [MercuryUniforms(hover: 1), MercuryUniforms(watching: 1), MercuryUniforms(drag: 1),
+                          MercuryUniforms(upload: 1, progress: 0.5), MercuryUniforms(pulse: 1), MercuryUniforms(error: 1)] {
+            state.gravity = 0
+            let active = try renderer.draw(0, state)
+            XCTAssertNotEqual(active, glass)
+            state.gravity = 0.4
+            XCTAssertEqual(active, try renderer.draw(0, state))
+        }
+    }
+
+    @MainActor
+    func testSmallestWellHasAUsableCircularHitTarget() throws {
+        let panel = try makePanel()
+        defer { panel.contentView = nil }
+        let size = DropPreferences.widgetSizeRange.lowerBound
+        panel.setContentSize(NSSize(width: size, height: size))
+        let view = panel.mercuryView
+        XCTAssertEqual(view.bounds.width, size)
+        let center = NSPoint(x: size / 2, y: size / 2)
+        for offset in [-22.0, 0, 22] {
+            XCTAssertTrue(view.hitTest(NSPoint(x: center.x + offset, y: center.y)) === view)
+            XCTAssertTrue(view.hitTest(NSPoint(x: center.x, y: center.y + offset)) === view)
+        }
+        XCTAssertNil(view.hitTest(.zero))
+    }
+
+    @MainActor
+    func testRestingWellUsesTheTransparentMarginWithoutClippingTheDropTarget() throws {
+        let panel = try makePanel()
+        let view = panel.mercuryView
+        defer {
+            view.setPresentation(visible: false, reduceMotion: false)
+            panel.contentView = nil
+        }
+        let desktop = CGRect(x: -1365, y: -200, width: 1365, height: 2048)
+        view.desktopBounds = desktop
+        view.gravity = 0.1
+        let renderer = try WellSnapshot(side: 120)
+        for corner in DropCorner.allCases {
+            let frame = corner.windowFrame(size: 60, inset: 0, in: desktop)
+            panel.setFrame(frame, display: false)
+            XCTAssertEqual(view.restingFrame(for: frame), corner.windowFrame(size: 42, inset: 0, in: desktop))
+            let state = view.animationState
+            XCTAssertEqual(state.centerOffset.x, corner.isRight ? 0.3 : -0.3, accuracy: 0.001)
+            XCTAssertEqual(state.centerOffset.y, corner.isTop ? 0.3 : -0.3, accuracy: 0.001)
+            XCTAssertTrue(desktop.contains(panel.frame))
+            let nearEar = NSPoint(x: corner.isRight ? 50 : 10, y: corner.isTop ? 50 : 10)
+            XCTAssertTrue(view.hitTest(nearEar) === view)
+            let pixels = try renderer.draw(0, state)
+            // Measure the drawn silhouette at 2x, leaving room for the soft shadow.
+            let ink = stride(from: 3, to: pixels.count, by: 4).filter { pixels[$0] > 20 }
+            let xGap = try XCTUnwrap(ink.map { ($0 / 4) % 120 }.map { corner.isRight ? 119 - $0 : $0 }.min())
+            let yGap = try XCTUnwrap(ink.map { ($0 / 4) / 120 }.map { corner.isTop ? $0 : 119 - $0 }.min())
+            XCTAssertTrue((4...18).contains(xGap), "Horizontal margin was \(xGap) px")
+            XCTAssertTrue((4...18).contains(yGap), "Vertical margin was \(yGap) px")
+        }
+        view.setPresentation(visible: true, reduceMotion: true)
+        view.setUploading(true, progress: 0.5)
+        view.advanceAnimation(by: 0.1)
+        XCTAssertEqual(view.animationState.centerOffset, .zero)
+        view.setUploading(false, progress: 1)
+        view.advanceAnimation(by: 0.1)
+        XCTAssertNotEqual(view.animationState.centerOffset, .zero)
+        panel.setFrame(DropCorner.topRight.windowFrame(size: 60, inset: 24, in: desktop), display: false)
+        XCTAssertEqual(view.animationState.centerOffset, .zero)
+    }
+
+    @MainActor
+    func testOpenPopoverTracksTheRestingWellWhenSizeAndInsetChange() throws {
+        _ = NSApplication.shared
+        guard let desktop = NSScreen.screens.first?.visibleFrame else { throw XCTSkip("Requires a display") }
+        let panel = try makePanel()
+        let well = panel.mercuryView
+        well.desktopBounds = desktop
+        let popover = NSPopover()
+        popover.animates = false
+        let content = HiddenPopoverContent()
+        content.view = NSView(frame: CGRect(x: 0, y: 0, width: 356, height: 120))
+        popover.contentViewController = content
+        let anchor = PopoverAnchorPanel(popover: popover)
+        anchor.alphaValue = 0
+        let view = try XCTUnwrap(anchor.contentView)
+        defer {
+            popover.close()
+            anchor.orderOut(nil)
+            panel.contentView = nil
+        }
+
+        for corner in DropCorner.allCases {
+            func restingFrame(_ size: CGFloat, _ inset: CGFloat) -> CGRect {
+                well.restingFrame(for: corner.windowFrame(size: size, inset: inset, in: desktop))
+            }
+            anchor.setFrame(restingFrame(60, 0), display: false)
+            anchor.orderFrontRegardless()
+            popover.show(relativeTo: view.bounds, of: view, preferredEdge: corner.isTop ? .minY : .maxY)
+            XCTAssertEqual(popover.positioningRect.width, 42)
+
+            // The opening rectangle would put the tip 16 pt off center at 80/18.
+            for frame in [restingFrame(80, 18), restingFrame(80, 24), restingFrame(60, 0)] {
+                anchor.setFrame(frame, display: false)
+                XCTAssertTrue(popover.isShown)
+                XCTAssertEqual(popover.positioningRect, view.bounds)
+                XCTAssertEqual(anchor.convertToScreen(view.convert(popover.positioningRect, to: nil)), frame)
+            }
+            popover.close()
+        }
+    }
+
+    @MainActor
+    func testSettingsDismissesOnOutsidePressAndPreservesMenusAndToggles() throws {
+        _ = NSApplication.shared
+        let settings = PopoverAnchorPanel()
+        let child = PopoverAnchorPanel()
+        let status = PopoverAnchorPanel()
+        let other = PopoverAnchorPanel()
+        let well = try makePanel()
+        settings.addChildWindow(child, ordered: .above)
+        defer {
+            settings.removeChildWindow(child)
+            well.contentView = nil
+        }
+        func dismiss(
+            _ type: NSEvent.EventType, in target: NSWindow, global: Bool = false, flags: NSEvent.ModifierFlags = []
+        ) throws -> Bool {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: target.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+            return AppDelegate.shouldDismissSettings(on: event, global: global, window: settings, statusWindow: status)
+        }
+
+        for button in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
+            XCTAssertTrue(try dismiss(button, in: other, global: true))
+            XCTAssertTrue(try dismiss(button, in: other))
+            XCTAssertFalse(try dismiss(button, in: settings))
+            XCTAssertFalse(try dismiss(button, in: child))
+        }
+        XCTAssertFalse(try dismiss(.leftMouseUp, in: other, global: true))
+        XCTAssertFalse(try dismiss(.leftMouseDown, in: status))
+        XCTAssertTrue(try dismiss(.rightMouseDown, in: status))
+        XCTAssertFalse(try dismiss(.rightMouseDown, in: well))
+        XCTAssertFalse(try dismiss(.leftMouseDown, in: well, flags: .control))
+        XCTAssertTrue(try dismiss(.leftMouseDown, in: well))
+        other.level = .popUpMenu
+        XCTAssertFalse(try dismiss(.leftMouseDown, in: other))
     }
 
     @MainActor
@@ -247,6 +373,14 @@ final class PresentationTests: XCTestCase {
             XCTAssertTrue(well.isPaused)
             XCTAssertTrue(well.enableSetNeedsDisplay)
         }
+    }
+}
+
+private final class HiddenPopoverContent: NSViewController {
+    override func viewWillAppear() {
+        super.viewWillAppear()
+        view.window?.alphaValue = 0
+        view.window?.ignoresMouseEvents = true
     }
 }
 

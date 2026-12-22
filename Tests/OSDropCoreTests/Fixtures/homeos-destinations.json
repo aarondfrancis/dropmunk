@@ -1,0 +1,24 @@
+{
+  "user": { "id": 42, "name": "Alex", "email": "alex@example.com" },
+  "workspace": { "name": "HomeOS", "url": "https://home.example.com" },
+  "client": { "scopes": ["profile:read", "drops:write"] },
+  "drops": {
+    "endpoint": "https://home.example.com/api/drops",
+    "max_bytes": 104857600,
+    "default_destination_id": "inbox",
+    "destinations": [
+      {
+        "id": "inbox",
+        "name": "Inbox",
+        "endpoint": "https://home.example.com/api/drops",
+        "max_bytes": 104857600
+      },
+      {
+        "id": "receipts",
+        "name": "Receipts",
+        "endpoint": "https://home.example.com/api/drops/receipts",
+        "max_bytes": 10485760
+      }
+    ]
+  }
+}

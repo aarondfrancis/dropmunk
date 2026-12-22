@@ -16,17 +16,20 @@ struct MercuryUniforms {
     var gravity: Float = 1.0
     var bgLuma: Float = 0.3
     var hasWallpaper: Float = 0
+    var watching: Float = 0
+    var tuck: Float = 0
+    var centerOffset: SIMD2<Float> = .zero
 }
 
 @MainActor
 protocol MercuryWellInteractionDelegate: AnyObject {
     @discardableResult
-    func mercuryView(_ view: MercuryWellView, didReceive items: [DroppedFileItem]) -> Bool
+    func mercuryView(_ view: MercuryWellView, didReceive items: [DroppedFileItem], choosingDestination: Bool) -> Bool
     func mercuryViewDidRequestSettings(from view: MercuryWellView)
     func mercuryViewDidBeginDragMove(_ view: MercuryWellView)
     func mercuryView(_ view: MercuryWellView, didMoveTo origin: CGPoint)
     func mercuryViewDidEndDragMove(_ view: MercuryWellView)
-    func mercuryViewDragEntered(_ view: MercuryWellView)
+    func mercuryViewDragEntered(_ view: MercuryWellView, choosingDestination: Bool)
     func mercuryViewDragExited(_ view: MercuryWellView)
     func mercuryViewDragEnded(_ view: MercuryWellView)
     func mercuryView(_ view: MercuryWellView, hoverChanged hovered: Bool)
@@ -44,11 +47,18 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     // Target physics state
     var gravity: Float = 1.0 { didSet { requestStaticFrame() } }
     var ambientSpeed: Float = 1.0
+    var desktopBounds: CGRect = .zero {
+        didSet { if desktopBounds != oldValue { requestStaticFrame() } }
+    }
 
     private var targetHover: Float = 0
     private var targetDrag: Float = 0
+    private var targetWatching: Float = 0
+    private var choosingDestination = false
+    var dropModifiers: () -> NSEvent.ModifierFlags = { NSEvent.modifierFlags }
     private var targetUpload: Float = 0
     private var targetProgress: Float = 0
+    private var tuckVal: Float = 0
     private var pulseVal: Float = 0
     private var errorVal: Float = 0
     private var cursorTarget = SIMD2<Float>(0, 0)
@@ -56,6 +66,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     // Smoothed physics state
     private var sHover: Float = 0
     private var sDrag: Float = 0
+    private var sWatching: Float = 0
     private var sUpload: Float = 0
     private var sProgress: Float = 0
     private var sError: Float = 0
@@ -118,11 +129,8 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         }
     }
 
-    /// The SwiftPM accessor traps if a packaged app lacks the generated
-    /// resource bundle. A shipped app always uses Contents/Resources.
     private static var shaderSource: String? {
-        let bundle = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main : Bundle.module
-        guard let url = bundle.url(forResource: "MercuryWell", withExtension: "metal") else { return nil }
+        guard let url = Bundle.dropmunkResources.url(forResource: "MercuryWell", withExtension: "metal") else { return nil }
         return try? String(contentsOf: url, encoding: .utf8)
     }
 
@@ -190,19 +198,36 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         updateFrameRateMode()
     }
 
-    func setUploading(_ active: Bool, progress: Double) {
-        targetUpload = active ? 1.0 : 0.0
+    func setUploading(_ active: Bool, progress: Double, resuming: Bool = false) {
         targetProgress = Float(max(0.0, min(1.0, progress)))
+        if active && targetUpload == 0 {
+            // A new batch can start immediately after the last one's feedback.
+            pulseVal = 0
+            errorVal = 0
+            sError = 0
+            // Moving an existing upload to a different display shouldn't replay the drop.
+            sProgress = resuming ? targetProgress : 0
+            tuckVal = isPresented && !reduceMotion && !resuming ? 1 : 0
+        } else if !active {
+            tuckVal = 0
+        }
+        targetUpload = active ? 1.0 : 0.0
         updateFrameRateMode()
     }
 
     func triggerSuccessPulse() {
+        tuckVal = 0
+        errorVal = 0
+        sError = 0
         pulseVal = reduceMotion ? 0 : 1.0
+        sProgress = 1
         targetUpload = 0.0
         updateFrameRateMode()
     }
 
     func triggerErrorFlash() {
+        tuckVal = 0
+        pulseVal = 0
         errorVal = reduceMotion ? 0 : 1.0
         targetUpload = 0.0
         updateFrameRateMode()
@@ -214,6 +239,10 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         isPresented = presented
         self.reduceMotion = reduceMotion
         if !isPresented || reduceMotion {
+            if targetWatching > 0 && targetDrag == 0 { cursorTarget = .zero }
+            targetWatching = 0
+            sWatching = 0
+            tuckVal = 0
             pulseVal = 0
             errorVal = 0
             sError = 0
@@ -228,9 +257,10 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var animationFrameRate: Int? {
         guard isPresented, !reduceMotion else { return nil }
         let moving = abs(sHover - targetHover) > 0.01 || abs(sDrag - targetDrag) > 0.01
+            || abs(sWatching - targetWatching) > 0.01
             || abs(sUpload - targetUpload) > 0.01 || (targetUpload > 0 && abs(sProgress - targetProgress) > 0.01)
             || simd_distance_squared(sCursor, cursorTarget) > 0.0001
-            || pulseVal > 0 || errorVal > 0 || sError > 0.01 || didDragWindow
+            || tuckVal > 0 || pulseVal > 0 || errorVal > 0 || sError > 0.01 || didDragWindow
         if moving { return 120 }
         // A stationary pointer can sleep. Keep the drop target and upload ring alive.
         return targetDrag > 0 || targetUpload > 0 ? 30 : nil
@@ -268,12 +298,37 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         trackingArea = area
     }
 
+    /// Use the transparent animation margin near the desktop edges. Both the
+    /// resting artwork and the popover arrow follow the center of this rect.
+    func restingFrame(for panel: CGRect) -> CGRect {
+        guard !panel.isEmpty, !desktopBounds.isEmpty else { return panel }
+        func shift(_ gap: CGFloat) -> CGFloat {
+            // Taper to zero at the default 24 pt inset and leave room for hover.
+            min(panel.width * 0.15, max(0, (24 - gap) / 2))
+        }
+        let dx = shift(desktopBounds.maxX - panel.maxX) - shift(panel.minX - desktopBounds.minX)
+        let dy = shift(desktopBounds.maxY - panel.maxY) - shift(panel.minY - desktopBounds.minY)
+        return panel.insetBy(dx: abs(dx), dy: abs(dy)).offsetBy(dx: dx, dy: dy)
+    }
+
+    private var restingOffset: SIMD2<Float> {
+        guard let panel = window?.frame, !panel.isEmpty else { return .zero }
+        let rest = restingFrame(for: panel)
+        // Shader coordinates run from -1 to 1 across the panel.
+        return SIMD2(Float(2 * (rest.midX - panel.midX) / panel.width),
+                     Float(2 * (rest.midY - panel.midY) / panel.height))
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        let dist = hypot(local.x - center.x, local.y - center.y)
-        // Responsive circular hit zone slightly larger than the visible meniscus well
-        return dist <= bounds.width * 0.44 ? self : nil
+        guard bounds.contains(local) else { return nil }
+        let dx = local.x - bounds.midX
+        let dy = local.y - bounds.midY
+        // Retain the full centered drop target as well as the resting ears.
+        if hypot(dx, dy) <= max(22, bounds.width * 0.44) { return self }
+        let offset = restingOffset
+        return hypot(dx - CGFloat(offset.x) * bounds.midX, dy - CGFloat(offset.y) * bounds.midY)
+            <= bounds.width * 0.32 ? self : nil
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -284,6 +339,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        guard !reduceMotion else { return }
         updateCursor(fromWindowPoint: event.locationInWindow)
         updateFrameRateMode()
     }
@@ -335,11 +391,43 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         dragStartWindowOrigin = nil
     }
 
+    /// The existing file-drag monitor supplies screen coordinates. Once the file
+    /// enters this well, AppKit's draggingUpdated provides the precise position.
+    func watchFile(at point: CGPoint?) {
+        guard let point, !reduceMotion, let window, bounds.width > 0 else {
+            guard targetWatching != 0 else { return }
+            targetWatching = 0
+            if targetDrag == 0 { cursorTarget = .zero }
+            updateFrameRateMode()
+            return
+        }
+        guard targetDrag == 0 else { return }
+        let center = window.frame
+        let offset = SIMD2<Float>(Float(point.x - center.midX), Float(point.y - center.midY))
+        let gaze = offset / max(Float(bounds.width * 0.5), simd_length(offset))
+        // Ignore subpixel eye movements and avoid waking a settled view.
+        guard targetWatching == 0 || simd_distance_squared(gaze, cursorTarget) > 0.0004 else { return }
+        targetWatching = 1
+        cursorTarget = gaze
+        updateFrameRateMode()
+    }
+
+    /// The drag source can disappear while the pointer is over the target. End
+    /// visual tracking even if AppKit didn't deliver a matching draggingExited.
+    func finishFileDrag() {
+        guard targetWatching > 0 || targetDrag > 0 else { return }
+        targetWatching = 0
+        targetDrag = 0
+        cursorTarget = .zero
+        updateFrameRateMode()
+    }
+
     private func updateCursor(fromWindowPoint pt: CGPoint) {
         let local = convert(pt, from: nil)
         guard bounds.width > 0, bounds.height > 0 else { return }
-        let nx = Float((local.x - bounds.midX) / (bounds.width * 0.5))
-        let ny = Float((local.y - bounds.midY) / (bounds.height * 0.5))
+        let offset = targetDrag > 0 ? SIMD2<Float>.zero : restingOffset
+        let nx = Float((local.x - bounds.midX) / (bounds.width * 0.5)) - offset.x
+        let ny = Float((local.y - bounds.midY) / (bounds.height * 0.5)) - offset.y
         cursorTarget = SIMD2<Float>(max(-1.2, min(1.2, nx)), max(-1.2, min(1.2, ny)))
     }
 
@@ -365,7 +453,13 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             endDropHover(ended: false)
             return []
         }
-        if targetDrag == 0 { interactionDelegate?.mercuryViewDragEntered(self) }
+        let option = dropModifiers().contains(.option)
+        if targetDrag == 0 || choosingDestination != option {
+            choosingDestination = option
+            interactionDelegate?.mercuryViewDragEntered(self, choosingDestination: option)
+        } else if reduceMotion {
+            return .copy
+        }
         targetDrag = 1.0
         updateCursor(fromWindowPoint: sender.draggingLocation)
         updateFrameRateMode()
@@ -373,9 +467,16 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     private func endDropHover(ended: Bool) {
-        defer { if ended { interactionDelegate?.mercuryViewDragEnded(self) } }
+        defer {
+            if ended {
+                choosingDestination = false
+                finishFileDrag()
+                interactionDelegate?.mercuryViewDragEnded(self)
+            }
+        }
         guard targetDrag > 0 else { return }
         targetDrag = 0
+        choosingDestination = false
         cursorTarget = .zero
         interactionDelegate?.mercuryViewDragExited(self)
         updateFrameRateMode()
@@ -390,6 +491,8 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        // Capture the last preview as well as a late Option press at mouse-up.
+        let choose = choosingDestination || dropModifiers().contains(.option)
         endDropHover(ended: true)
         guard hasSupportedDropContent(sender) else { return false }
         let pb = sender.draggingPasteboard
@@ -408,7 +511,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         }
 
         guard !items.isEmpty else { return false }
-        return interactionDelegate?.mercuryView(self, didReceive: items) ?? false
+        return interactionDelegate?.mercuryView(self, didReceive: items, choosingDestination: choose) ?? false
     }
 
     // MARK: - MTKViewDelegate
@@ -428,6 +531,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         let dt: Float = isPaused ? 0 : elapsed
         simClock += dt * ambientSpeed
 
+        tuckVal = max(0, tuckVal - dt / 0.36)
         if pulseVal > 0 {
             pulseVal = max(0, pulseVal - dt * 1.12)
         }
@@ -438,8 +542,9 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         let rate: Float = enableSetNeedsDisplay ? 1 : 1.0 - exp(-dt * 10.5)
         sHover += (targetHover - sHover) * rate
         sDrag += (targetDrag - sDrag) * rate
+        sWatching += (targetWatching - sWatching) * rate
         sUpload += (targetUpload - sUpload) * rate
-        sProgress = targetUpload > 0.01 ? (sProgress + (targetProgress - sProgress) * rate) : (sProgress * (1.0 - rate))
+        if targetUpload > 0 { sProgress += (targetProgress - sProgress) * rate }
         sError += (errorVal - sError) * rate
         sCursor += (cursorTarget - sCursor) * rate
 
@@ -461,20 +566,9 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         let current = wallpaper.flatMap { frame in
             frame.displayID == window?.screen?.displayID && frame.windowFrame == window?.frame ? frame : nil
         }
-        var uniforms = MercuryUniforms(
-            cursor: sCursor,
-            time: simClock,
-            phase: simPhase,
-            hover: sHover,
-            drag: sDrag,
-            upload: sUpload,
-            progress: sProgress,
-            pulse: pulseVal,
-            error: sError,
-            gravity: gravity,
-            bgLuma: current?.luma ?? 0.3,
-            hasWallpaper: current == nil ? 0 : 1
-        )
+        var uniforms = animationState
+        uniforms.bgLuma = current?.luma ?? 0.3
+        uniforms.hasWallpaper = current == nil ? 0 : 1
 
         guard let cmd = commandQueue.makeCommandBuffer(),
               let enc = cmd.makeRenderCommandEncoder(descriptor: passDesc) else { return }
@@ -488,5 +582,25 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
         cmd.present(drawable)
         cmd.commit()
+    }
+
+    var animationState: MercuryUniforms {
+        // Recenter as a file approaches so the progress ring and pulse fit.
+        let activity = max(sWatching, sDrag, sUpload, min(1, max(pulseVal, sError) * 5))
+        return MercuryUniforms(
+            cursor: reduceMotion ? .zero : sCursor,
+            time: simClock,
+            phase: simPhase,
+            hover: sHover,
+            drag: sDrag,
+            upload: sUpload,
+            progress: sProgress,
+            pulse: pulseVal,
+            error: sError,
+            gravity: gravity,
+            watching: sWatching,
+            tuck: tuckVal,
+            centerOffset: restingOffset * (1 - activity)
+        )
     }
 }

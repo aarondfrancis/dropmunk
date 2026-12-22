@@ -5,12 +5,14 @@ public struct HandshakeResult: Equatable, Sendable {
     public let statusCode: Int?
     public let latencyMs: Int
     public let message: String
+    public let insufficientScope: Bool
 
-    public init(ok: Bool, statusCode: Int?, latencyMs: Int, message: String) {
+    public init(ok: Bool, statusCode: Int?, latencyMs: Int, message: String, insufficientScope: Bool = false) {
         self.ok = ok
         self.statusCode = statusCode
         self.latencyMs = latencyMs
         self.message = message
+        self.insufficientScope = insufficientScope
     }
 }
 
@@ -56,7 +58,7 @@ public enum DropUploadError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidEndpoint:
-            return "Sign in with Laravel OS (or configure an endpoint) in Settings."
+            return "Choose an available destination in Settings."
         case .unauthorized(let isOAuth):
             return isOAuth
                 ? "Session expired or revoked — sign in again in Settings."
@@ -87,7 +89,7 @@ public final class DropUploader: Sendable {
         self.session = URLSession(configuration: configuration)
     }
 
-    /// Builds an authenticated URLRequest for uploading a file (Bearer OAuth or OS Drop HMAC-SHA256 webhook).
+    /// Builds an authenticated URLRequest for uploading a file (Bearer OAuth or Dropmunk HMAC-SHA256 webhook).
     public static func buildUploadRequest(
         endpoint: URL,
         fileURL: URL,
@@ -107,6 +109,7 @@ public final class DropUploader: Sendable {
         request.setValue(WebhookSigner.encodeFilenameHeader(displayFilename), forHTTPHeaderField: "X-Drop-Filename")
         request.setValue(String(meta.byteCount), forHTTPHeaderField: "X-Drop-Size")
         request.setValue(meta.sha256Hex, forHTTPHeaderField: "X-Drop-SHA256")
+        // Preserve the identifier used by existing webhook receivers.
         request.setValue("os-drop/\(AppUpdater.bundleShortVersion())", forHTTPHeaderField: "User-Agent")
         if let routeHeader, !routeHeader.isEmpty {
             request.setValue(routeHeader, forHTTPHeaderField: "X-Drop-Route")
@@ -155,7 +158,7 @@ public final class DropUploader: Sendable {
 
         try await onPrepared?(staged.displayName, meta.byteCount)
         try Task.checkCancellation()
-        let delegate = UploadDelegate(snippetLimit: 240, onProgress: onProgress)
+        let delegate = UploadDelegate(onProgress: onProgress)
         let (data, response): (Data, URLResponse)
         do {
             let task = session.uploadTask(with: request, fromFile: staged.payloadURL)
@@ -176,20 +179,14 @@ public final class DropUploader: Sendable {
             throw DropUploadError.unauthorized(isOAuth: isOAuth)
         }
 
-        let snippet = String(decoding: data, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if http.statusCode == 403, case .bearer = auth {
-            let wwwAuth = http.value(forHTTPHeaderField: "WWW-Authenticate")?.lowercased() ?? ""
-            if wwwAuth.contains("insufficient_scope") || snippet.contains("insufficient_scope") {
-                throw DropUploadError.insufficientScope
-            }
-        }
-
         guard (200...299).contains(http.statusCode) else {
-            throw DropUploadError.httpFailure(http.statusCode, snippet)
+            let failure = ServerFailure(http, data: data, auth: auth, limit: 240)
+            if failure.insufficientScope { throw DropUploadError.insufficientScope }
+            throw DropUploadError.httpFailure(http.statusCode, failure.detail)
         }
 
+        let snippet = String(decoding: data.prefix(240), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return UploadResponse(
             statusCode: http.statusCode,
             webhookID: meta.webhookID,
@@ -201,7 +198,7 @@ public final class DropUploader: Sendable {
     }
 
     /// Sends a ping handshake using Bearer OAuth or HMAC signing to verify connectivity & auth.
-    public func testHandshake(endpointRaw: String, auth: UploadAuth) async -> HandshakeResult {
+    public func testHandshake(endpointRaw: String, auth: UploadAuth, routeHeader: String? = nil) async -> HandshakeResult {
         guard let endpoint = WebhookSigner.validateEndpoint(endpointRaw) else {
             return HandshakeResult(
                 ok: false,
@@ -218,6 +215,7 @@ public final class DropUploader: Sendable {
         request.httpBody = payload
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "X-Drop-Ping")
+        request.setValue(routeHeader, forHTTPHeaderField: "X-Drop-Route")
 
         switch auth {
         case .bearer(let token):
@@ -232,7 +230,7 @@ public final class DropUploader: Sendable {
         }
 
         let started = CFAbsoluteTimeGetCurrent()
-        let delegate = UploadDelegate(snippetLimit: 120, onProgress: { _ in })
+        let delegate = UploadDelegate(onProgress: { _ in })
         do {
             let (data, response) = try await delegate.send(session.dataTask(with: request))
             let ms = max(1, Int(round((CFAbsoluteTimeGetCurrent() - started) * 1000)))
@@ -247,13 +245,14 @@ public final class DropUploader: Sendable {
                     message: "\(http.statusCode) OK · \(ms)ms"
                 )
             }
-            let body = String(decoding: data, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let failure = ServerFailure(http, data: data, auth: auth, limit: 120)
             return HandshakeResult(
                 ok: false,
                 statusCode: http.statusCode,
                 latencyMs: ms,
-                message: body.isEmpty ? "HTTP \(http.statusCode) · \(ms)ms" : "HTTP \(http.statusCode): \(body)"
+                message: failure.detail.isEmpty
+                    ? "HTTP \(http.statusCode) · \(ms)ms" : "HTTP \(http.statusCode): \(failure.detail)",
+                insufficientScope: failure.insufficientScope
             )
         } catch {
             let ms = max(1, Int(round((CFAbsoluteTimeGetCurrent() - started) * 1000)))
@@ -350,11 +349,33 @@ public final class DropUploader: Sendable {
     }
 }
 
-/// URLSession's async upload convenience collects the entire response. Use a
-/// per-task delegate to keep only the diagnostic prefix, including for pings.
+/// A policy rejection and a revoked scope can both return 403. Only an explicit
+/// OAuth scope error should disable a destination, for uploads and pings alike.
+private struct ServerFailure {
+    let detail: String
+    let insufficientScope: Bool
+
+    init(_ response: HTTPURLResponse, data: Data, auth: UploadAuth, limit: Int) {
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let message = (json?["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let plain = String(decoding: data.prefix(limit), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        detail = message.isEmpty ? plain : String(message.prefix(limit))
+
+        if response.statusCode == 403, case .bearer = auth {
+            let challenge = response.value(forHTTPHeaderField: "WWW-Authenticate")?.lowercased() ?? ""
+            insufficientScope = challenge.contains("insufficient_scope") ||
+                (json?["error"] as? String ?? plain) == "insufficient_scope"
+        } else {
+            insufficientScope = false
+        }
+    }
+}
+
+/// Keep enough bytes to decode small JSON errors before clipping their display
+/// text, without buffering an unbounded response from a webhook.
 /// Delegate callbacks run on the session's serial queue after send() resumes the task.
 private final class UploadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let snippetLimit: Int
+    private let snippetLimit = 4096
     private var snippet = Data()
     private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
     private let onProgress: @Sendable (Double) -> Void
@@ -363,8 +384,7 @@ private final class UploadDelegate: NSObject, URLSessionDataDelegate, @unchecked
     private var lastReportedPercent: Int = -1
     private var lastReportedTime: CFTimeInterval = 0
 
-    init(snippetLimit: Int, onProgress: @escaping @Sendable (Double) -> Void) {
-        self.snippetLimit = snippetLimit
+    init(onProgress: @escaping @Sendable (Double) -> Void) {
         self.onProgress = onProgress
     }
 

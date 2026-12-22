@@ -242,9 +242,9 @@ public enum AppUpdaterError: LocalizedError, Equatable, Sendable {
         case .alreadyInstalling:
             return "An update is already being installed."
         case .notRunningFromAppBundle:
-            return "In-app updates only work from an installed OS Drop.app bundle."
+            return "Open the installed copy of Dropmunk to use in-app updates."
         case .alreadyUpToDate(let v):
-            return "OS Drop \(v) is already up to date."
+            return "Dropmunk \(v) is already up to date."
         case .versionMismatch(let expected, let actual):
             return "Version \(expected) is no longer the latest release (now \(actual)). Check for updates again."
         case .networkError(let msg):

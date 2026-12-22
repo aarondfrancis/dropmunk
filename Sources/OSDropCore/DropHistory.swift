@@ -5,8 +5,8 @@ public enum DroppedFileItem: Sendable {
     case png(Data)
 }
 
-/// Prefer stable profile IDs. Older profiles fall back to email and workspace
-/// name, or the original client registration when no email is available.
+/// Prefer stable profile IDs. Older profiles fall back to email or the original
+/// client registration. Keep the workspace label for older journals.
 public struct DropAccount: Codable, Equatable, Sendable {
     let email: String
     let workspace: String
@@ -31,9 +31,12 @@ public struct DropRecord: Identifiable, Codable, Equatable, Sendable {
     public var status: Status
     public var statusDetail: String?
     public let sourcePath: String?
-    public let endpointURL: String?
+    public internal(set) var endpointURL: String?
     public let routeHeader: String?
     public let authMode: AuthMode?
+    public internal(set) var destinationID: DropDestinationID?
+    public internal(set) var endpointFingerprint: String?
+    public internal(set) var sourceLabel: String?
     public internal(set) var account: DropAccount?
 
     public init(
@@ -49,6 +52,9 @@ public struct DropRecord: Identifiable, Codable, Equatable, Sendable {
         endpointURL: String? = nil,
         routeHeader: String? = nil,
         authMode: AuthMode? = nil,
+        destinationID: DropDestinationID? = nil,
+        endpointFingerprint: String? = nil,
+        sourceLabel: String? = nil,
         account: DropAccount? = nil
     ) {
         self.id = id
@@ -63,7 +69,19 @@ public struct DropRecord: Identifiable, Codable, Equatable, Sendable {
         self.endpointURL = endpointURL
         self.routeHeader = routeHeader
         self.authMode = authMode
+        self.destinationID = destinationID
+        self.endpointFingerprint = endpointFingerprint
+        self.sourceLabel = sourceLabel
         self.account = account
+    }
+
+    /// Webhook URLs in older journals can include capability tokens.
+    @discardableResult
+    mutating func redactWebhookURL() -> Bool {
+        guard authMode == .customWebhook, let endpointURL else { return false }
+        if endpointFingerprint == nil { endpointFingerprint = DropDestination.fingerprint(endpointURL) }
+        self.endpointURL = nil
+        return true
     }
 
     public var formattedSize: String {
@@ -80,6 +98,7 @@ public struct LegacyRetryConfirmation: Identifiable, Equatable, Sendable {
     public let workspace: String
     public let server: String
     let account: DropAccount
+    let destinationID: DropDestinationID
 }
 
 /// Immutable snapshot of an accepted drop's source and destination captured at drop time
@@ -94,6 +113,8 @@ public struct QueuedDropJob: Identifiable, Sendable, Equatable {
     public let destinationLabel: String
     public let hostLabel: String
     public let authMode: AuthMode
+    public let destinationID: DropDestinationID?
+    public let maxBytes: Int64?
     public let account: DropAccount?
 
     public init(
@@ -106,6 +127,8 @@ public struct QueuedDropJob: Identifiable, Sendable, Equatable {
         destinationLabel: String,
         hostLabel: String,
         authMode: AuthMode,
+        destinationID: DropDestinationID? = nil,
+        maxBytes: Int64? = nil,
         account: DropAccount? = nil
     ) {
         self.id = id
@@ -117,6 +140,8 @@ public struct QueuedDropJob: Identifiable, Sendable, Equatable {
         self.destinationLabel = destinationLabel
         self.hostLabel = hostLabel
         self.authMode = authMode
+        self.destinationID = destinationID
+        self.maxBytes = maxBytes
         self.account = account
     }
 }
@@ -127,12 +152,14 @@ extension QueuedDropJob {
         return DropRecord(
             id: id, filename: displayFilename, byteSize: -1, fileExtension: ext.isEmpty ? "file" : ext,
             routeLabel: destinationLabel, status: .uploading, sourcePath: sourceURL.path,
-            endpointURL: endpointURL, routeHeader: routeHeader, authMode: authMode, account: account
+            endpointURL: authMode == .customWebhook ? nil : endpointURL,
+            routeHeader: routeHeader, authMode: authMode, destinationID: destinationID,
+            endpointFingerprint: DropDestination.fingerprint(endpointURL), sourceLabel: hostLabel, account: account
         )
     }
 }
 
-/// OS Drop writes a small atomic journal before acknowledging each batch. Image-only
+/// Dropmunk writes a small atomic journal before acknowledging each batch. Image-only
 /// drags have no original URL, so keep a private copy until delivery or Clear History.
 struct DropHistory {
     private let directory: URL
@@ -151,9 +178,9 @@ struct DropHistory {
         }
     }
 
-    func backUp(_ data: Data) throws -> URL {
+    func backUp(_ data: Data, prefix: String = "drops", fileExtension: String = "json") throws -> URL {
         try createDirectory(directory)
-        let url = directory.appendingPathComponent("drops-backup-\(UUID().uuidString).json")
+        let url = directory.appendingPathComponent("\(prefix)-backup-\(UUID().uuidString).\(fileExtension)")
         try data.write(to: url, options: .withoutOverwriting)
         guard try Data(contentsOf: url) == data else { throw CocoaError(.fileWriteUnknown) }
         return url

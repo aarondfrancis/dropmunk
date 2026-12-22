@@ -36,6 +36,41 @@ final class DropHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testResizingDraggedWellsKeepsTheirGapsToTheNearestEdges() throws {
+        let (_, defaults, prefs) = try fixture()
+        let screen = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        prefs.widgetSize = 96
+        prefs.cornerInset = 0
+        // The right edge is flush and the top edge is six points below the desktop.
+        prefs.saveCustomOrigin(CGPoint(x: 2464, y: 1338), displayID: 42, screenFrame: screen)
+        prefs.widgetSize = 60
+        let restored = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+        XCTAssertEqual(restored.windowFrame(displayID: 42, screenFrame: screen, visibleFrame: screen),
+                       CGRect(x: 2500, y: 1374, width: 60, height: 60))
+
+        let left = CGRect(x: -1365, y: -180, width: 1365, height: 2048)
+        let visible = left.insetBy(dx: 12, dy: 32)
+        for corner in DropCorner.allCases {
+            let origin = corner.windowFrame(size: 60, inset: 3, in: visible).origin
+            restored.saveCustomOrigin(origin, displayID: 41, screenFrame: left)
+            for size in [48.0, 220, 96, 60] {
+                restored.widgetSize = size
+                XCTAssertEqual(restored.windowFrame(displayID: 41, screenFrame: left, visibleFrame: visible),
+                               corner.windowFrame(size: size, inset: 3, in: visible))
+            }
+        }
+        XCTAssertEqual(restored.position(displayID: 42, screenFrame: screen).offset, CGPoint(x: 2500, y: 1374))
+        restored.selectCorner(.topRight, displayID: 42)
+        XCTAssertEqual(restored.windowFrame(displayID: 42, screenFrame: screen, visibleFrame: screen),
+                       CGRect(x: 2500, y: 1380, width: 60, height: 60))
+        restored.cornerInset = 1
+        XCTAssertEqual(restored.windowFrame(displayID: 42, screenFrame: screen, visibleFrame: screen),
+                       CGRect(x: 2499, y: 1379, width: 60, height: 60))
+        XCTAssertEqual(restored.windowFrame(displayID: 41, screenFrame: left, visibleFrame: visible),
+                       DropCorner.bottomRight.windowFrame(size: 60, inset: 3, in: visible))
+    }
+
+    @MainActor
     func testDisplaysKeepSeparateCustomPositionsAndSnappedCornersAcrossLaunches() throws {
         let (_, defaults, prefs) = try fixture()
         let left = CGRect(x: -1365, y: 0, width: 1365, height: 2048)

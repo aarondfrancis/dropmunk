@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Local receiver for OS Drop's v1 HMAC-SHA256 format (UTF-8 secret, hex digest).
+// Local receiver for Dropmunk's v1 HMAC-SHA256 format (UTF-8 secret, hex digest).
 // DROP_SECRET=dev-secret node scripts/test-receiver.mjs
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -105,7 +105,7 @@ if (fileURLToPath(import.meta.url) === path.resolve(process.argv[1] || '')) {
   const outDir = process.env.DROP_DIR || '/tmp/os-drop-inbox';
   const server = createTestReceiver({ secret, outDir });
   server.listen(port, '127.0.0.1', () => {
-    console.log(`OS Drop test receiver listening on http://127.0.0.1:${server.address().port}/drops`);
+    console.log(`Dropmunk test receiver listening on http://127.0.0.1:${server.address().port}/drops`);
     console.log(`Saving drops to ${outDir}`);
     console.log(secret ? 'HMAC verification ENABLED' : 'HMAC verification DISABLED (set DROP_SECRET to enforce)');
   });

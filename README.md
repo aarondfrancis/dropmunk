@@ -1,44 +1,87 @@
-# OS Drop
+# Dropmunk
 
-A translucent macOS desktop drop zone for **Laravel OS**, built with native Swift, AppKit, and Metal.
+Dropmunk is a free Mac app by [Aaron Francis](https://aaronfrancis.com). It puts a little glass chipmunk on each of your displays. Drop a file on him and he'll send it to Laravel OS or a webhook.
 
-Drag a file over the glass well on any display. It turns dark as you approach, shows upload progress around the rim, and ripples when the file reaches your Laravel OS **Inbox**.
+He'll also stuff it in his cheek.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="store/drops-dark.png">
-    <img src="store/drops-light.png" width="400" alt="The Drops tab shows a PDF uploading and five completed uploads beside the desktop drop zone.">
-  </picture>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="store/destination-dark.png">
-    <img src="store/destination-light.png" width="400" alt="The Destination tab shows OS Drop connected to the Laravel OS Inbox.">
+    <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="store/choose-dark.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="store/choose-light.png">
+    <img src="store/dropmunk.gif" width="480" alt="The chipmunk watches a PDF approach. Option-dropping it opens a picker. Receipts gets the file and Inbox stays checked as the default.">
   </picture>
 </p>
 
-## Install
+## Send your first file
 
-Download the latest universal macOS DMG (`OSDrop_<version>_universal.dmg`) from [GitHub Releases](https://github.com/aarondfrancis/os-drop/releases/latest), open it, and drag **OS Drop** into **Applications**. Releases are Developer ID signed and notarized for Apple Silicon and Intel Macs (macOS 14+).
+[Download Dropmunk for Mac](https://github.com/aarondfrancis/os-drop/releases/latest). Open the universal DMG, drag the app into **Applications** and open it. You'll need macOS 14 or later on an Apple silicon or Intel Mac.
 
-OS Drop checks GitHub Releases (`latest.json`) automatically in the background, or you can check anytime by right-clicking OS Drop → **Updates**.
+On the [welcome screen](store/welcome.png), pick where your files should go.
 
-## Features
+- **Connect a Server** to use Laravel OS or another server that supports [OAuth drop destinations](docs/oauth-destinations.md). Enter your server URL, click **Sign In…** and approve the destinations in your browser.
+- **Add a Webhook** to send files straight to a URL. Give it a name, paste the URL and add a signing key if your server expects one. Click **Save**. You can [try this locally](#local-webhook-test-receiver) without a Laravel OS account.
 
-- **Glass** is the default. The desktop and windows show through the well as they change. Adjust **Depth** in **Appearance** to change the shading and highlights. OS Drop takes no screenshots, requires no Screen Recording permission, and never polls your window list.
-- **Wallpaper** bends a static image from your desktop wallpaper file. The well switches to Glass while floating above windows, moving, or changing Spaces. If OS Drop can’t match the image to a display, that display uses Glass.
-- **Idle power use** stays low because the well stops animating when it settles. With Reduce Motion enabled, it draws on demand without animations.
-- **Laravel OS OAuth 2.1 + PKCE Sign-In**: Enter your Laravel OS URL and click **Sign in with Laravel OS** — uses RFC 7591 Dynamic Client Registration + RFC 8252 loopback callback (`127.0.0.1`), confirms Inbox access through `/api/me`, stores the revocable Bearer token in the **macOS login keychain**, and streams dropped files directly into your **Inbox** (with custom HMAC-SHA256 webhook mode also available under *Use custom webhook*).
-- **Appearance** lets you position each well independently, choose when it floats (**Always**, **When dragging**, or **Never**), show a menu bar icon, and launch at login.
-- **Signed Auto-Updater**: Checks `latest.json` on GitHub Releases, verifies SHA-256 checksum, macOS code signature (`codesign --verify --deep --strict`), bundle identifier (`com.aarondfrancis.osdrop`), version, and Apple Developer Team ID before atomically swapping the `.app` bundle. OS Drop waits for the new app to launch and restores the previous copy if startup fails. Use the DMG for manual updates from an ad-hoc build.
+Now drag a file, folder or image toward the chipmunk. He'll pop up above your windows and show you where the file will go. Drop it on him. The orange ring tracks the upload, and his cheeks fill up as it goes.
+
+Right-click the chipmunk and open **Drops** to see what went where.
+
+## Send this one somewhere else
+
+Say you send just about everything to **Inbox**. Every once in a while you have a PDF you want to send straight to **Receipts**.
+
+Hold **⌥ Option** as you drop the PDF. Click **Receipts** in the list under the chipmunk. That's it! The next file still goes to **Inbox**.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="store/destination-dark.png">
+    <img src="store/destination-light.png" width="365" alt="Inbox is the default. Receipts is on the same HomeOS account. Photo archive and Project files use webhooks.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="store/drops-dark.png">
+    <img src="store/drops-light.png" width="365" alt="Drops shows Coffee shop.pdf delivered to Receipts and Interview.mov uploading to Project files.">
+  </picture>
+</p>
+
+To change the default, right-click the chipmunk, open **Destinations** and click a destination. That choice applies to every display. Use **Add** to connect more servers and webhooks.
+
+Laravel OS can offer Inbox and destinations from enabled plugins. If you signed in before you added a plugin, choose **Sign In Again…** from the server menu to approve the new destination. The refresh button reloads the destinations you've already approved. If your default disappears, Dropmunk asks where to send the next file.
+
+[Try the HomeOS demo](docs/oauth-destinations.md#try-it-locally) to play with Inbox and Receipts on your Mac.
+
+## Make yourself at home
+
+Drag the chipmunk anywhere on your desktop. Each display remembers its own position. Right-click and open **Appearance** to pick a corner, adjust the inset or shrink the chipmunk down to 48 points. Slide **Depth** all the way to zero for the faintest outline.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="store/appearance-dark.png">
+    <img src="store/appearance-light.png" width="460" alt="Appearance shows a preview of the top right corner, Glass and Wallpaper, Float when dragging, and the size, corner inset and depth sliders.">
+  </picture>
+</p>
+
+By default the chipmunk rests on the desktop and floats above your windows when you drag a file. Turn off **Float when dragging** to keep him on the desktop. You can also turn on **Launch at Login** and **Show Menu Bar Icon** here.
+
+**Glass** lets you see windows moving behind the chipmunk. **Wallpaper** bends a still image from your wallpaper file. Dropmunk switches back to Glass while floating above windows, moving or changing Spaces, and on displays where it can't find the wallpaper.
+
+Dropmunk takes no screenshots and needs no Screen Recording permission. The chipmunk stops animating when he settles. With Reduce Motion enabled, he draws on demand.
+
+## Updating from OS Drop
+
+Dropmunk used to be called OS Drop. We kept the `OS Drop.app` filename and the `OSDrop_` release filenames so existing installations can update in place. Your Laravel OS account and saved webhook appear together in **Destinations**, with your previous choice as the default.
+
+Dropmunk checks for updates automatically. You can also check manually from **Updates**. Before replacing the app, Dropmunk verifies the download checksum, code signature, bundle ID, version and Apple Developer Team ID. If startup fails, it restores the previous version.
 
 ## Retrying a drop
 
-Open **Drops** after a failed transfer or restart. Check whether the receiver already got an interrupted upload before clicking **Retry**. OS Drop never resends interrupted work automatically. A retry uses the original route and requires the original destination and account. To send somewhere else, drop the item again.
+Open **Drops** after a failed transfer or restart. Check whether the receiver already got an interrupted upload before clicking **Retry**. Dropmunk never resends interrupted work automatically. A retry uses the original destination, account, endpoint and route, even after you change the default. To send somewhere else, drop the item again.
 
-Some older Inbox drops saved the server endpoint without the account. If the endpoint still matches, **Retry** asks you to confirm the signed-in account before sending. Check the email, workspace, and server, then choose **Send to Inbox**. OS Drop remembers that account for future retries of that file.
+Some older Inbox drops saved the server endpoint without the account. If the endpoint still matches, **Retry** asks you to confirm the signed-in account before sending. Check the email, workspace, and server, then choose **Send to Inbox**. Dropmunk remembers that account for future retries of that file.
 
-Keep the original file or folder in place until the upload finishes. OS Drop makes a temporary copy or ZIP when it prepares the transfer. Image-only drops are saved in `~/Library/Application Support/com.aarondfrancis.osdrop/Pending Images/` until delivery or **Clear History**. The history retains the last 40 deliveries and all unresolved drops. Clearing history keeps active uploads and removes saved copies of failed images.
+Keep the original file or folder in place until the upload finishes. Dropmunk makes a temporary copy or ZIP when it prepares the transfer. Image-only drops are saved in `~/Library/Application Support/com.aarondfrancis.osdrop/Pending Images/` until delivery or **Clear History**. The history retains the last 40 deliveries and all unresolved drops. Clearing history keeps active uploads and removes saved copies of failed images.
 
-The app uses the Mac's login keychain for both the token and the optional webhook signing key. Existing items keep their access controls. If the saved key is unreadable, webhook uploads pause until the key is available again.
+Sign-in uses your browser, PKCE and a local callback. Each account has its own bearer token. Dropmunk stores account tokens, webhook URLs and signing keys in your Mac's login Keychain. If it can't read a credential, it disables that connection. Other destinations keep working.
+
+If Dropmunk can't read the saved destination list, open **Destinations** and choose **Back Up and Reset…**. Dropmunk saves a copy of the damaged settings and shows it in Finder. Sign in again and add your webhooks. Your drop history and Keychain items stay on your Mac.
 
 ## Building from Source
 
@@ -59,9 +102,21 @@ bash scripts/package-dmg.sh
 LAUNCH=1 sh scripts/install-app.sh
 ```
 
+### Refresh the artwork
+
+Run `bash scripts/generate-gallery.sh` on a Mac with Metal and FFmpeg to rebuild the screenshots in `store/` and the animated demo above. The script renders the app’s views and shader with sample data. It leaves your accounts and drop history alone.
+
+The welcome screen and app icon use a still from the same Metal shader that draws the chipmunk on your desktop. Builds use the PNG in the repo. After changing the face in `MercuryWell.metal`, run these commands on a Mac with Metal to update the portrait and marketplace icon.
+
+```sh
+DROPMUNK_ARTWORK_DIR="$PWD/Sources/OSDrop/Resources" swift test --filter BrandTests.testMascotPortrait
+swift scripts/generate-icon.swift .build/Dropmunk.iconset
+cp .build/Dropmunk.iconset/icon_512x512.png assets/icon.png
+```
+
 ## Releases & Signing
 
-Releases run through `.github/workflows/release.yml` (`workflow_dispatch` on `main` with a `vX.Y.Z` tag):
+Use `workflow_dispatch` in `.github/workflows/release.yml` on `main` with a `vX.Y.Z` tag. The workflow runs these checks and builds.
 
 1. Preflights Apple notarization credentials (`xcrun notarytool history`).
 2. Verifies a passing CI run on the release commit, creates an immutable annotated tag, and opens a draft GitHub Release.
@@ -69,7 +124,7 @@ Releases run through `.github/workflows/release.yml` (`workflow_dispatch` on `ma
 4. Checks the DMG layout, then extracts the update archive using the in-app installer. Verifies the manifest, digest, signatures, versions, architectures and notarization.
 5. Downloads the draft assets again and checks the bytes and release notes before publishing. Only a newer stable version becomes `latest`.
 
-Required GitHub Actions repository secrets (same set as [Fleet](https://github.com/aarondfrancis/fleet)):
+Configure these GitHub Actions repository secrets.
 
 | Secret | Description |
 | --- | --- |
@@ -91,12 +146,12 @@ Required GitHub Actions repository secrets (same set as [Fleet](https://github.c
 
 ## Local Webhook Test Receiver
 
-OS Drop uses Laravel OS's custom webhook format. It signs the UTF-8 prefix `{Webhook-Id}.{Webhook-Timestamp}.` followed by the raw body bytes, using the literal UTF-8 signing key. The `Webhook-Signature` header contains `v1,` followed by the lowercase hexadecimal HMAC-SHA256 digest.
+Dropmunk sends the file as the raw POST body. If you set a signing key, it uses the original OS Drop webhook signature format. It signs the UTF-8 prefix `{Webhook-Id}.{Webhook-Timestamp}.` followed by the raw body bytes, using the literal UTF-8 signing key. The `Webhook-Signature` header contains `v1,` followed by the lowercase hexadecimal HMAC-SHA256 digest.
 
-Run the local receiver to verify signed Finder drops before connecting to Laravel OS.
+Run the local receiver to verify signed Finder drops.
 
 ```sh
 DROP_SECRET=dev-secret node scripts/test-receiver.mjs
 ```
 
-Then open **OS Drop → Destination → Use a Custom Webhook…**, enter `http://127.0.0.1:8787/drops` and `dev-secret`, click **Test Handshake**, and drop any file onto OS Drop.
+Open **Destinations → Add a Webhook**. Name it **Local files**, enter `http://127.0.0.1:8787/drops` and `dev-secret`, and click **Save**. Click **Test** beside the webhook. Hold **Option** when you drop a file and pick **Local files**. The receiver saves it in `/tmp/os-drop-inbox`.

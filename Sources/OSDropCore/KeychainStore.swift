@@ -21,7 +21,7 @@ public enum KeychainError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Stores OS Drop secrets in the macOS login keychain (`kSecClassGenericPassword`).
+/// Stores Dropmunk secrets in the macOS login keychain (`kSecClassGenericPassword`).
 ///
 /// Note: Legacy file-based login keychain items do not use `kSecAttrAccessible` (which Apple
 /// restricts to Data Protection / iCloud keychain queries); access control is governed by the

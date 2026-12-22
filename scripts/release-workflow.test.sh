@@ -57,6 +57,7 @@ case "$1" in
     printf '%s\n' "$2" >> "$RUNNER_TEMP/changes"
     while [[ "$#" -gt 0 ]]; do
       case "$1" in
+        --title) printf '%s' "$2" > "$RUNNER_TEMP/title" ;;
         --notes-file) cp "$2" "$RUNNER_TEMP/body.md"; exit 0 ;;
         --generate-notes) echo 'Generated notes' > "$RUNNER_TEMP/body.md"; exit 0 ;;
       esac
@@ -72,6 +73,7 @@ chmod +x "$root/gh"
 export REPOSITORY=fixture/os-drop RELEASE_TAG=v1.2.3 TARGET_SHA=0123456789abcdef0123456789abcdef01234567
 draft=".github/scripts/prepare-draft-release.sh"
 DRAFT_STATE="" CUSTOM_NOTES="" bash "$draft"
+[[ "$(cat "$RUNNER_TEMP/title")" == "Dropmunk $RELEASE_TAG" ]]
 [[ "$(cat "$RUNNER_TEMP/body.md")" == "Generated notes" ]]
 notes=$'Multiline\nEOF\n- One\n- Two\n'
 DRAFT_STATE=true CUSTOM_NOTES="$notes" bash "$draft"
