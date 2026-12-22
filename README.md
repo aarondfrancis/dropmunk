@@ -1,6 +1,6 @@
 # Dropmunk
 
-[Dropmunk](https://dropmunk.com) is a free Mac app by [Aaron Francis](https://aaronfrancis.com). It puts a little glass chipmunk on each of your displays. Drop a file on him and he'll send it to Laravel OS, a webhook or an S3 bucket.
+[Dropmunk](https://dropmunk.com) is a free, open-source Mac app by [Aaron Francis](https://aaronfrancis.com). It puts a little glass chipmunk on each of your displays. Drop a file on him and he'll send it to Laravel OS, a webhook or an S3 bucket.
 
 He'll also stuff it in his cheek.
 
@@ -169,3 +169,7 @@ DROP_SECRET=dev-secret node scripts/test-receiver.mjs
 ```
 
 Open **Destinations → Add a Webhook**. Name it **Local files**, enter `http://127.0.0.1:8787/drops` and `dev-secret`, and click **Save**. Click **Test** beside the webhook. Hold **Option** when you drop a file and pick **Local files**. Look for your file in the folder the receiver printed at startup.
+
+## License
+
+Dropmunk is open-source software licensed under the [MIT license](LICENSE).
