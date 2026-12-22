@@ -9,6 +9,7 @@
     "name": "Aaron Francis",
     "github": "aarondfrancis"
   },
+  "website": "https://dropmunk.com",
   "category": "macOS 14+",
   "keywords": ["macOS", "desktop", "drag and drop", "files", "inbox", "receipts", "webhook", "os drop"],
   "icon": "assets/icon.png",
