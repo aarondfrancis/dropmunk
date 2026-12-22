@@ -430,7 +430,7 @@ struct DestinationsPane: View {
 }
 
 /// Edits stay local until Save. A partially typed URL must never receive a drop.
-private struct WebhookEditor: View {
+struct WebhookEditor: View {
     let prefs: DropPreferences
     let id: UUID?
     let done: () -> Void

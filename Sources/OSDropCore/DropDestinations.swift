@@ -123,6 +123,7 @@ public enum DestinationError: LocalizedError {
     case unavailable
     case invalidName
     case invalidEndpoint
+    case requiresHTTPS
     case changedAccount
     case invalidCatalog
     case missingSecret
@@ -134,6 +135,7 @@ public enum DestinationError: LocalizedError {
         case .unavailable: return "This destination is unavailable. Check Destinations and try again."
         case .invalidName: return "Enter a name between 1 and 64 characters on one line."
         case .invalidEndpoint: return "Enter a valid HTTPS or local upload URL."
+        case .requiresHTTPS: return "macOS requires HTTPS for .test and .internal addresses."
         case .changedAccount: return "This is a different account. Add it as a new connection."
         case .invalidCatalog: return "Couldn’t read your saved destinations. Your settings haven’t been replaced."
         case .missingSecret: return "The saved credentials are missing. Reconnect or restore Keychain access."

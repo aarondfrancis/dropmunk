@@ -460,6 +460,74 @@ final class DestinationTests: XCTestCase {
     }
 
     @MainActor
+    func testSavingWebhookRejectsHTTPHostsBlockedByATS() throws {
+        let (prefs, _, _) = try fixture()
+        for endpoint in ["http://app.test/drops", "HTTP://APP.TEST/drops", " http://a.b.test ",
+                         "http://os.home.internal:8080/drops"] {
+            XCTAssertThrowsError(try prefs.saveWebhook(name: "Local", endpoint: endpoint, signingKey: ""), endpoint) {
+                assertRequiresHTTPS($0)
+            }
+        }
+        XCTAssertTrue(prefs.webhookConnections.isEmpty)
+        XCTAssertNil(prefs.defaultDestinationID)
+    }
+
+    @MainActor
+    func testSavingWebhookAllowsHTTPSAndHTTPHostsATSPermits() throws {
+        let (prefs, _, _) = try fixture()
+        let endpoints = [
+            "https://app.test/drops", "https://os.home.internal/drops",
+            "http://mac-mini.local/drops", "http://app.test.local/drops", "http://os.internal.local/drops",
+            "http://localhost:8787/drops", "http://127.0.0.1:8787/drops", "http://[::1]:8787/drops",
+            "http://localhost/app.test"
+        ]
+        for endpoint in endpoints {
+            let id = try prefs.saveWebhook(name: endpoint, endpoint: endpoint, signingKey: "")
+            XCTAssertEqual(prefs.webhookSettings(for: id)?.endpoint, endpoint)
+            XCTAssertEqual(prefs.destination(.webhook(id))?.isAvailable, true, endpoint)
+        }
+    }
+
+    @MainActor
+    func testRejectedHTTPEditKeepsTheSavedWebhook() throws {
+        let (prefs, _, _) = try fixture()
+        let id = try prefs.saveWebhook(name: "Files", endpoint: "https://app.test/drops", signingKey: "key", route: .receipts)
+        XCTAssertThrowsError(try prefs.saveWebhook(id: id, name: "Renamed", endpoint: "http://app.test/drops", signingKey: "other")) {
+            assertRequiresHTTPS($0)
+        }
+        XCTAssertEqual(prefs.webhookConnections.map(\.name), ["Files"])
+        XCTAssertEqual(prefs.webhookConnections.first?.route, .receipts)
+        XCTAssertEqual(prefs.webhookSettings(for: id)?.endpoint, "https://app.test/drops")
+        XCTAssertEqual(prefs.webhookSettings(for: id)?.signingKey, "key")
+    }
+
+    /// Webhooks saved before the check stay listed after a relaunch, and can be switched to HTTPS.
+    @MainActor
+    func testPreviouslySavedHTTPWebhookLoadsAndCanMoveToHTTPS() throws {
+        let secrets = InMemorySecretStore()
+        let (old, defaults, dir) = try fixture(secrets: secrets)
+        let hook = WebhookConnection(id: UUID(), name: "Legacy", route: .auto, signed: false)
+        try old.destinationStore.store(hook, settings: .init(endpoint: "http://app.test/drops", signingKey: ""), makeDefault: true)
+
+        let prefs = DropPreferences(defaults: defaults, keychain: secrets, historyDirectory: dir)
+        XCTAssertEqual(prefs.defaultDestinationID, hook.destinationID)
+        XCTAssertEqual(prefs.destination(hook.destinationID)?.isAvailable, true)
+        XCTAssertThrowsError(try prefs.saveWebhook(id: hook.id, name: "Renamed", endpoint: "http://app.test/drops", signingKey: "")) {
+            assertRequiresHTTPS($0)
+        }
+        try prefs.saveWebhook(id: hook.id, name: "Renamed", endpoint: "https://app.test/drops", signingKey: "")
+        XCTAssertEqual(prefs.webhookConnections.map(\.name), ["Renamed"])
+        XCTAssertEqual(prefs.webhookSettings(for: hook.id)?.endpoint, "https://app.test/drops")
+        XCTAssertEqual(prefs.defaultDestinationID, hook.destinationID)
+    }
+
+    private func assertRequiresHTTPS(_ error: Error, file: StaticString = #filePath, line: UInt = #line) {
+        guard case DestinationError.requiresHTTPS = error else {
+            return XCTFail("Unexpected error: \(error)", file: file, line: line)
+        }
+    }
+
+    @MainActor
     func testCatalogRecoveryRequiresVerifiedBackupAndPreservesHistoryAndSecrets() throws {
         let store = InMemorySecretStore()
         let (prefs, defaults, dir) = try fixture(secrets: store)

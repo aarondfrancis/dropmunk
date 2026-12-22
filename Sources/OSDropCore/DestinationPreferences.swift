@@ -62,6 +62,11 @@ extension DropPreferences {
         let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard DropDestination.validName(label) else { throw DestinationError.invalidName }
         guard let url = WebhookSigner.validateEndpoint(endpoint) else { throw DestinationError.invalidEndpoint }
+        // App Transport Security blocks HTTP to these hosts. Checked only here so webhooks saved earlier still load.
+        if url.scheme?.lowercased() == "http", let host = url.host?.lowercased(),
+           host.hasSuffix(".test") || host.hasSuffix(".internal") {
+            throw DestinationError.requiresHTTPS
+        }
         guard !webhookConnections.contains(where: {
             $0.id != id && ($0.name.isEmpty ? $0.route.label : $0.name).lowercased() == label.lowercased()
         }) else { throw DestinationError.duplicateName }

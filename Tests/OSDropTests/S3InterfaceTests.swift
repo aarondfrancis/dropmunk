@@ -205,7 +205,7 @@ final class S3InterfaceTests: XCTestCase {
 
 /// Hosts views in their own windows. Every copy goes to a private pasteboard.
 @MainActor
-private final class S3Screen {
+final class S3Screen {
     let prefs: DropPreferences
     let board = NSPasteboard.withUniqueName()
     private let suite = "Dropmunk.interface.\(UUID())"
