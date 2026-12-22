@@ -304,7 +304,12 @@ final class MultiDisplayTests: XCTestCase {
         let well = try XCTUnwrap(app.wells.first)
         app.chooseDestination = { _ in receipt }
         XCTAssertTrue(app.mercuryView(well.view, didReceive: [.png(Data([1]))], choosingDestination: true))
-        try await waitForUploads(prefs)
+        // History shows failure before the journal write finishes and the well accepts hints again.
+        let deadline = ContinuousClock.now + .seconds(6)
+        while well.hud.current?.kind != .error, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(well.hud.current?.kind, .error)
         XCTAssertEqual(prefs.recentDrops.first?.status, .failed)
         well.hud.hide(immediate: true)
         well.isVisible = true
