@@ -18,7 +18,7 @@ enum DropmunkBrand {
         startPoint: .topLeading, endPoint: .bottomTrailing
     )
 
-    static let portrait = Bundle.dropmunkResources.url(forResource: "Dropmunk", withExtension: "png")
+    @MainActor static let portrait = Bundle.dropmunkResources.url(forResource: "Dropmunk", withExtension: "png")
         .flatMap(NSImage.init(contentsOf:))
 
     static func menuBarImage() -> NSImage {
