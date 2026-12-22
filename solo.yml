@@ -2,7 +2,7 @@ name: "Dropmunk App"
 icon: assets/icon.png
 processes:
   Build & run app:
-    command: pkill -x OSDrop 2>/dev/null || true; bash scripts/build-app.sh && open "${BUILD_DIR:-build}/Dropmunk.app"
+    command: sh scripts/quit-app.sh && bash scripts/build-app.sh && open "${BUILD_DIR:-build}/Dropmunk.app"
     working_dir: .
     auto_start: false
   Build universal DMG:

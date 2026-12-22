@@ -118,7 +118,7 @@ struct DestinationsPane: View {
     }
 
     private func edit(_ newEditor: Editor?) {
-        controller.invalidateAccountOperations()
+        guard controller.beginDestinationEdit() else { return }
         localError = nil
         if newEditor == .server { server = prefs.oauthConnections.isEmpty ? prefs.osBaseURL : "" }
         editor = newEditor

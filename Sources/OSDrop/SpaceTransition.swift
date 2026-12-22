@@ -6,15 +6,36 @@ import AppKit
 final class SpaceTransition {
     var onBegin: (() -> Void)?
     var onSettle: (() -> Void)?
-    var isActive: Bool { timer != nil }
+    var isActive: Bool { pending != nil }
 
-    private var timer: Timer?
+    /// Runs the block after a delay and returns a function that cancels it.
+    typealias Schedule = @MainActor (TimeInterval, @escaping @MainActor @Sendable () -> Void) -> @MainActor () -> Void
+    private let schedule: Schedule
+    private var pending: (@MainActor () -> Void)?
     private var origin: (count: Int, point: CGPoint)?
     private var swiping = false
 
     // The system may take over the gesture or cancel it without an end event.
     // A confirmed Space change shortens this fallback to the settling delay below.
     private let swipeTimeout: TimeInterval = 0.8
+
+    init(schedule: @escaping Schedule) {
+        self.schedule = schedule
+    }
+
+    convenience init() {
+        self.init(schedule: { Self.runLoopTimer(after: $0, $1) })
+    }
+
+    private static func runLoopTimer(
+        after interval: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void
+    ) -> @MainActor () -> Void {
+        let timer = Timer(timeInterval: interval, repeats: false) { _ in
+            MainActor.assumeIsolated { action() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        return { timer.invalidate() }
+    }
 
     func observe(_ event: NSEvent) {
         if event.type == .swipe {
@@ -64,24 +85,18 @@ final class SpaceTransition {
     }
 
     private func holdGlass(for interval: TimeInterval) {
-        if let timer {
-            timer.fireDate = Date(timeIntervalSinceNow: interval)
-            return
+        let wasActive = isActive
+        pending?()
+        pending = schedule(interval) { [weak self] in
+            self?.cancel()
+            self?.onSettle?()
         }
-        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.cancel()
-                self?.onSettle?()
-            }
-        }
-        self.timer = timer
-        RunLoop.main.add(timer, forMode: .common)
-        onBegin?()
+        if !wasActive { onBegin?() }
     }
 
     func cancel() {
-        timer?.invalidate()
-        timer = nil
+        pending?()
+        pending = nil
         resetTouches()
     }
 }

@@ -27,10 +27,28 @@ public enum KeychainError: LocalizedError, Equatable, Sendable {
 /// restricts to Data Protection / iCloud keychain queries); access control is governed by the
 /// signed app's designated requirement and macOS login keychain lock state.
 public final class KeychainSecretStore: SecretStore {
-    private let service: String
+    /// The Security calls, replaceable so tests never touch a real keychain.
+    struct Calls: Sendable {
+        var update: @Sendable (CFDictionary, CFDictionary) -> OSStatus = { SecItemUpdate($0, $1) }
+        var add: @Sendable (CFDictionary) -> OSStatus = { SecItemAdd($0, nil) }
+        var copy: @Sendable (CFDictionary) -> (OSStatus, CFTypeRef?) = { query in
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(query, &item)
+            return (status, item)
+        }
+        var delete: @Sendable (CFDictionary) -> OSStatus = { SecItemDelete($0) }
+    }
 
-    public init(service: String = "com.aarondfrancis.osdrop") {
+    private let service: String
+    private let calls: Calls
+
+    public convenience init(service: String = "com.aarondfrancis.osdrop") {
+        self.init(service: service, calls: Calls())
+    }
+
+    init(service: String, calls: Calls) {
         self.service = service
+        self.calls = calls
     }
 
     public func saveSecret(_ secret: String, account: String) throws {
@@ -45,11 +63,11 @@ public final class KeychainSecretStore: SecretStore {
             kSecValueData as String: data
         ]
 
-        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        let status = calls.update(query as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
             var addQuery = query
             addQuery[kSecValueData as String] = data
-            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            let addStatus = calls.add(addQuery as CFDictionary)
             guard addStatus == errSecSuccess else {
                 throw KeychainError.unexpectedStatus(addStatus)
             }
@@ -67,8 +85,7 @@ public final class KeychainSecretStore: SecretStore {
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
 
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let (status, item) = calls.copy(query as CFDictionary)
         if status == errSecItemNotFound {
             return nil
         }
@@ -85,7 +102,7 @@ public final class KeychainSecretStore: SecretStore {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        let status = SecItemDelete(query as CFDictionary)
+        let status = calls.delete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.unexpectedStatus(status)
         }

@@ -31,7 +31,10 @@ public struct DropRecord: Identifiable, Codable, Equatable, Sendable {
     public var status: Status
     public var statusDetail: String?
     public var objectKey: String?
-    public let sourcePath: String?
+    var naming: S3Filename?
+    var source: UploadSource?
+    var originalFolderPath: String?
+    public internal(set) var sourcePath: String?
     public internal(set) var endpointURL: String?
     public let routeHeader: String?
     public let authMode: AuthMode?
@@ -78,8 +81,15 @@ public struct DropRecord: Identifiable, Codable, Equatable, Sendable {
 
     /// Webhook URLs in older journals can include capability tokens.
     @discardableResult
-    mutating func redactWebhookURL() -> Bool {
-        guard authMode == .customWebhook, let endpointURL else { return false }
+    mutating func redactSensitiveFields() -> Bool {
+        // An HTTP error can echo a private URL, even in a JSON message.
+        var changed = false
+        if authMode != .s3, let detail = statusDetail, detail.hasPrefix("HTTP "),
+           let code = Int(detail.dropFirst(5).prefix(3)), (100...599).contains(code) {
+            statusDetail = "Server returned HTTP \(code)"
+            changed = true
+        }
+        guard authMode == .customWebhook, let endpointURL else { return changed }
         if endpointFingerprint == nil { endpointFingerprint = DropDestination.fingerprint(endpointURL) }
         self.endpointURL = nil
         return true
@@ -107,6 +117,9 @@ public struct LegacyRetryConfirmation: Identifiable, Equatable, Sendable {
 public struct QueuedDropJob: Identifiable, Sendable, Equatable {
     public let id: UUID
     public let sourceURL: URL
+    public let source: UploadSource?
+    public let acceptedAt: Date
+    public let objectKey: String?
     public let displayFilename: String
     public let endpointURL: String
     public let auth: UploadAuth
@@ -121,6 +134,8 @@ public struct QueuedDropJob: Identifiable, Sendable, Equatable {
     public init(
         id: UUID = UUID(),
         sourceURL: URL,
+        source: UploadSource? = nil,
+        acceptedAt: Date = .now,
         displayFilename: String? = nil,
         endpointURL: String,
         auth: UploadAuth,
@@ -134,7 +149,16 @@ public struct QueuedDropJob: Identifiable, Sendable, Equatable {
     ) {
         self.id = id
         self.sourceURL = sourceURL
+        self.source = source ?? (try? UploadSource.read(sourceURL))
+        self.acceptedAt = acceptedAt
         self.displayFilename = displayFilename ?? sourceURL.lastPathComponent
+        if case .s3(let settings) = auth {
+            let name = self.displayFilename
+            let payload = self.source?.directory == true && !name.hasSuffix(".zip") ? name + ".zip" : name
+            self.objectKey = try? settings.objectKey(for: payload, date: acceptedAt, id: id)
+        } else {
+            self.objectKey = nil
+        }
         self.endpointURL = endpointURL
         self.auth = auth
         self.routeHeader = routeHeader
@@ -150,19 +174,23 @@ public struct QueuedDropJob: Identifiable, Sendable, Equatable {
 extension QueuedDropJob {
     var record: DropRecord {
         let ext = sourceURL.pathExtension.lowercased()
-        return DropRecord(
+        var record = DropRecord(
             id: id, filename: displayFilename, byteSize: -1, fileExtension: ext.isEmpty ? "file" : ext,
-            routeLabel: destinationLabel, status: .uploading, sourcePath: sourceURL.path,
+            routeLabel: destinationLabel, timestamp: acceptedAt, status: .uploading, sourcePath: sourceURL.path,
             endpointURL: authMode == .laravelOS ? endpointURL : nil,
             routeHeader: routeHeader, authMode: authMode, destinationID: destinationID,
             endpointFingerprint: DropDestination.fingerprint(endpointURL), sourceLabel: hostLabel, account: account
         )
+        record.source = source
+        record.objectKey = objectKey
+        if case .s3(let settings) = auth { record.naming = settings.filename }
+        return record
     }
 }
 
 /// Dropmunk writes a small atomic journal before acknowledging each batch. Image-only
 /// drags have no original URL, so keep a private copy until delivery or Clear History.
-struct DropHistory {
+struct DropHistory: Sendable {
     private let directory: URL
     private var journal: URL { directory.appendingPathComponent("drops.json") }
     private var images: URL { directory.appendingPathComponent("Pending Images", isDirectory: true) }
@@ -207,6 +235,45 @@ struct DropHistory {
 
     private func imageURL(id: UUID) -> URL {
         images.appendingPathComponent("\(id.uuidString).png")
+    }
+
+    private func archiveURL(id: UUID) -> URL {
+        directory.appendingPathComponent("Pending Archives", isDirectory: true)
+            .appendingPathComponent("\(id.uuidString).zip")
+    }
+
+    /// ditto produces different bytes on each run. Journal the exact archive
+    /// before sending so a lost response can be retried with the same digest.
+    func storeArchive(_ staged: URL, id: UUID) async throws -> URL {
+        let destination = archiveURL(id: id)
+        try createDirectory(destination.deletingLastPathComponent())
+        try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            // The transfer won't start until the journal points to the copy.
+            // A crash during copying may have left an unreferenced partial file.
+            if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+            do {
+                try fm.copyItem(at: staged, to: destination)
+            } catch {
+                try? fm.removeItem(at: destination)
+                throw error
+            }
+        }.value
+        return destination
+    }
+
+    func savedPayload(for record: DropRecord) -> URL? {
+        if let image = savedImage(for: record) { return image }
+        let archive = archiveURL(id: record.id)
+        return record.sourcePath == archive.path ? archive : nil
+    }
+
+    func discardPayload(for record: DropRecord) {
+        discardImage(id: record.id, sourcePath: record.sourcePath)
+        // Also reclaim any archive interrupted before its journal commit.
+        if record.source?.directory == true || record.sourcePath == archiveURL(id: record.id).path {
+            try? FileManager.default.removeItem(at: archiveURL(id: record.id))
+        }
     }
 
     func savedImage(for record: DropRecord) -> URL? {

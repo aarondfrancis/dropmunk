@@ -16,6 +16,7 @@ extension S3Expiry {
 struct S3ShareActions: View {
     @ObservedObject var prefs: DropPreferences
     let record: DropRecord
+    var board: NSPasteboard = .general
 
     private struct Confirmation {
         let id = UUID()
@@ -135,7 +136,7 @@ struct S3ShareActions: View {
     @MainActor
     private func copy(_ action: S3Copy, expiry: S3Expiry? = nil) {
         do {
-            let label = try S3Clipboard.copyDelivered(record, from: prefs, action: action, expiry: expiry)
+            let label = try S3Clipboard.copyDelivered(record, from: prefs, action: action, expiry: expiry, to: board)
             errorMessage = nil
             copied = Confirmation(action: action, expiry: expiry,
                                   message: expiry.map { "\(label) · Expires in \($0.label)" } ?? label)

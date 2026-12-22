@@ -1,6 +1,6 @@
 # Dropmunk
 
-Dropmunk is a free Mac app by [Aaron Francis](https://aaronfrancis.com). It puts a little glass chipmunk on each of your displays. Drop a file on him and he'll send it to Laravel OS, a webhook or an S3 bucket.
+[Dropmunk](https://dropmunk.com) is a free Mac app by [Aaron Francis](https://aaronfrancis.com). It puts a little glass chipmunk on each of your displays. Drop a file on him and he'll send it to Laravel OS, a webhook or an S3 bucket.
 
 He'll also stuff it in his cheek.
 
@@ -14,9 +14,7 @@ He'll also stuff it in his cheek.
 
 ## Send your first file
 
-[Download Dropmunk for Mac](https://github.com/aarondfrancis/os-drop/releases/latest). Open the universal DMG, drag **Dropmunk** into **Applications** and open it. You'll need macOS 14 or later on an Apple silicon or Intel Mac.
-
-Already have **OS Drop** in Applications? [Update it in place](#updating-from-os-drop) to avoid installing a second copy.
+[Download Dropmunk for Mac](../../releases/latest). Open the universal DMG, drag **Dropmunk** into **Applications** and open it. You'll need macOS 14 or later on an Apple silicon or Intel Mac.
 
 On the [welcome screen](store/welcome.png), pick where your files should go.
 
@@ -80,11 +78,9 @@ By default the chipmunk rests on the desktop and floats above your windows when 
 
 Dropmunk takes no screenshots and needs no Screen Recording permission. The chipmunk stops animating when he settles. With Reduce Motion enabled, he draws on demand.
 
-## Updating from OS Drop
+## Updates
 
-Dropmunk used to be called OS Drop. Open your existing copy and check for updates in **Updates**. In-app updates keep the filename you already have, so Finder may still show `OS Drop.app`. Your Laravel OS account and saved webhook appear together in **Destinations**, with your previous choice as the default.
-
-Dropmunk checks for updates automatically. You can also check manually from **Updates**. Before replacing the app, Dropmunk verifies the download checksum, code signature, bundle ID, version and Apple Developer Team ID. If startup fails, it restores the previous version.
+Dropmunk checks for updates automatically. You can also check manually from **Updates**. Before replacing the app, Dropmunk verifies the download checksum, code signature, notarization, bundle ID, version and Apple Developer Team ID. If startup fails, it restores the previous version.
 
 ## Retrying a drop
 
@@ -92,7 +88,9 @@ Open **Drops** after a failed transfer or restart. Check whether the receiver al
 
 Some older Inbox drops saved the server endpoint without the account. If the endpoint still matches, **Retry** asks you to confirm the signed-in account before sending. Check the email, workspace, and server, then choose **Send to Inbox**. Dropmunk remembers that account for future retries of that file.
 
-Keep the original file or folder in place until the upload finishes. Dropmunk makes a temporary copy or ZIP when it prepares the transfer. Image-only drops are saved in `~/Library/Application Support/com.aarondfrancis.osdrop/Pending Images/` until delivery or **Clear History**. The history retains the last 40 deliveries and all unresolved drops. Clearing history keeps active uploads and removes saved copies of failed images.
+Keep the original file in place. If you change it while it’s queued, drop it again to send the new version. Dropmunk zips folders when their turn comes and keeps the ZIP for retries. To include later changes, drop the folder again.
+
+**Drops** keeps the last 40 deliveries and all unresolved drops. Dropmunk stores image-only drops and prepared ZIPs in Application Support until delivery. **Clear History** removes saved copies for failed drops and leaves active uploads and original files alone.
 
 Sign-in uses your browser, PKCE and a local callback. Each account has its own bearer token. Dropmunk stores account tokens, webhook URLs and signing keys in your Mac's login Keychain. If it can't read a credential, it disables that connection. Other destinations keep working.
 
@@ -113,7 +111,7 @@ bash scripts/build-app.sh
 bash scripts/build-app.sh --universal
 bash scripts/package-dmg.sh
 
-# Build, install in /Applications and launch (updates an existing OS Drop.app in place)
+# Build, install in /Applications and launch
 LAUNCH=1 sh scripts/install-app.sh
 ```
 
@@ -124,7 +122,7 @@ Run `bash scripts/generate-gallery.sh` on a Mac with Metal and FFmpeg to rebuild
 The welcome screen and app icon use a still from the same Metal shader that draws the chipmunk on your desktop. Builds use the PNG in the repo. After changing the face in `MercuryWell.metal`, run these commands on a Mac with Metal to update the portrait and marketplace icon.
 
 ```sh
-DROPMUNK_ARTWORK_DIR="$PWD/Sources/OSDrop/Resources" swift test --filter BrandTests.testMascotPortrait
+DROPMUNK_ARTWORK_DIR="$(dirname "$PWD"/Sources/*/Resources/Dropmunk.png)" swift test --filter BrandTests.testMascotPortrait
 swift scripts/generate-icon.swift .build/Dropmunk.iconset
 cp .build/Dropmunk.iconset/icon_512x512.png assets/icon.png
 ```
@@ -135,7 +133,7 @@ Use `workflow_dispatch` in `.github/workflows/release.yml` on `main` with a `vX.
 
 1. Preflights Apple notarization credentials (`xcrun notarytool history`).
 2. Verifies a passing CI run on the release commit, creates an immutable annotated tag, and opens a draft GitHub Release.
-3. Builds, signs, notarizes and staples a universal `Dropmunk.app` and `Dropmunk_<version>_universal.dmg`. The updater archive keeps the `OS Drop.app` folder name that older clients expect. The workflow publishes its URL and checksum in `latest.json`.
+3. Builds, signs, notarizes and staples a universal `Dropmunk.app` and `Dropmunk_<version>_universal.dmg`. The workflow publishes the update archive’s URL and checksum in `latest.json`.
 4. Checks the DMG layout, then extracts the update archive using the in-app installer. Verifies the manifest, digest, signatures, versions, architectures and notarization.
 5. Downloads the draft assets again and checks the bytes and release notes before publishing. Only a newer stable version becomes `latest`.
 
@@ -154,14 +152,15 @@ Configure these GitHub Actions repository secrets.
 
 | Variable | Effect |
 | --- | --- |
-| `OS_DROP_UPDATE_URL` | Override the GitHub Releases `latest.json` manifest URL (allows `http://127.0.0.1` / `http://localhost` for testing). |
 | `BUILD_DIR` | Set the output directory for builds, packaging and installation. Relative paths start at the repository root. |
 | `REQUIRE_STYLED_DMG` | Set to `1` to fail packaging if Finder cannot apply the layout or the saved positions and artwork do not match. Releases always enable this. |
 | `SIGN_IDENTITY` | Override code signing identity for local `build-app.sh` / `package-dmg.sh` runs (set `-` for ad-hoc). |
 
+To test updates locally, look up the environment variable name in `AppUpdater.swift` under `updateURLEnvKey`. Set that variable to the URL of your `latest.json` file. You can use HTTP on `127.0.0.1` or `localhost`.
+
 ## Local Webhook Test Receiver
 
-Dropmunk sends the file as the raw POST body. If you set a signing key, it uses the original OS Drop webhook signature format. It signs the UTF-8 prefix `{Webhook-Id}.{Webhook-Timestamp}.` followed by the raw body bytes, using the literal UTF-8 signing key. The `Webhook-Signature` header contains `v1,` followed by the lowercase hexadecimal HMAC-SHA256 digest.
+Dropmunk sends the file as the raw POST body. Each drop has a unique `Webhook-Id`. Retries keep that ID and get a fresh signature timestamp. After verifying the request, use the ID to avoid processing a file twice if your first response got lost. If you set a signing key, Dropmunk signs the UTF-8 prefix `{Webhook-Id}.{Webhook-Timestamp}.` followed by the raw body bytes, using the literal UTF-8 signing key. The `Webhook-Signature` header contains `v1,` followed by the lowercase hexadecimal HMAC-SHA256 digest.
 
 Run the local receiver to verify signed Finder drops.
 
@@ -169,4 +168,4 @@ Run the local receiver to verify signed Finder drops.
 DROP_SECRET=dev-secret node scripts/test-receiver.mjs
 ```
 
-Open **Destinations → Add a Webhook**. Name it **Local files**, enter `http://127.0.0.1:8787/drops` and `dev-secret`, and click **Save**. Click **Test** beside the webhook. Hold **Option** when you drop a file and pick **Local files**. The receiver saves it in `/tmp/os-drop-inbox`.
+Open **Destinations → Add a Webhook**. Name it **Local files**, enter `http://127.0.0.1:8787/drops` and `dev-secret`, and click **Save**. Click **Test** beside the webhook. Hold **Option** when you drop a file and pick **Local files**. Look for your file in the folder the receiver printed at startup.

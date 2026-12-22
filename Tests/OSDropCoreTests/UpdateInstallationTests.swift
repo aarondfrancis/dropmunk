@@ -46,6 +46,30 @@ final class UpdateInstallationTests: XCTestCase {
         XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: root.path)), [old.lastPathComponent, new.lastPathComponent])
     }
 
+    /// The PID is live in every case. Only its start time tells a real installer
+    /// from an unrelated process that reused the number after a crash.
+    func testMarkerWrittenBeforeItsProcessStartedIsReclaimed() async throws {
+        let lock = root.appendingPathComponent(".OS Drop.app.install.lock")
+        let target = old
+        try Data("\(getpid())\n".utf8).write(to: lock)
+        XCTAssertEqual(AppUpdater.installingProcessID(for: target), getpid())
+        do {
+            try await AppUpdater.atomicSwapApp(extractedApp: new, destination: target, verifyStaged: { _ in }) { _ in
+                XCTFail("Unexpected launch")
+            }
+            XCTFail("Expected the live installer to keep its lock")
+        } catch AppUpdaterError.installFailed {}
+        XCTAssertTrue(fm.fileExists(atPath: lock.path))
+
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -30 * 86_400)], ofItemAtPath: lock.path)
+        XCTAssertNil(AppUpdater.installingProcessID(for: target))
+        try await AppUpdater.atomicSwapApp(extractedApp: new, destination: target, verifyStaged: { _ in }) { app in
+            XCTAssertEqual(AppUpdater.installingProcessID(for: app), getpid())
+        }
+        XCTAssertFalse(fm.fileExists(atPath: lock.path))
+        XCTAssertEqual(try String(contentsOf: target.appendingPathComponent("Contents/version"), encoding: .utf8), "Replacement.app")
+    }
+
     func testLaunchFailureRestoresOldCopy() async throws {
         do {
             try await AppUpdater.atomicSwapApp(extractedApp: new, destination: old, verifyStaged: { _ in }) { app in
@@ -122,7 +146,7 @@ final class UpdateInstallationTests: XCTestCase {
         XCTAssertNil(AppUpdater.installingProcessID(for: installed))
     }
 
-    func testReleaseArchiveRoundTrip() throws {
+    func testReleaseArchiveRoundTrip() async throws {
         let packaged = ProcessInfo.processInfo.environment["OSDROP_TEST_BUNDLE"]
         let source = packaged.map { URL(fileURLWithPath: $0) } ?? old
         let archive: URL
@@ -135,7 +159,7 @@ final class UpdateInstallationTests: XCTestCase {
             ])
             XCTAssertEqual(tar.status, 0, tar.stderr)
         }
-        let extracted = try AppUpdater.extractArchive(archive, to: root.appendingPathComponent("staging"))
+        let extracted = try await AppUpdater.extractArchive(archive, to: root.appendingPathComponent("staging"))
         XCTAssertEqual(extracted.lastPathComponent, "OS Drop.app")
         if packaged != nil {
             let signature = try AppUpdater.runProcess(
@@ -152,7 +176,7 @@ final class UpdateInstallationTests: XCTestCase {
 
     #if RELEASE_VERIFICATION
     /// Called by release.yml against the exact files submitted for publication.
-    func testSignedReleaseAssets() throws {
+    func testSignedReleaseAssets() async throws {
         let env = ProcessInfo.processInfo.environment
         let workspace = URL(fileURLWithPath: try XCTUnwrap(env["GITHUB_WORKSPACE"]), isDirectory: true)
         let tag = try XCTUnwrap(env["RELEASE_TAG"])
@@ -172,21 +196,25 @@ final class UpdateInstallationTests: XCTestCase {
               validated.sha256 == env["ARCHIVE_SHA"], let size, size > 0, size <= AppUpdater.maxArchiveBytes else {
             return XCTFail("Release manifest, archive size, digest or asset URLs do not match this release.")
         }
-        let app = try AppUpdater.extractArchive(archive, to: staging)
-        try AppUpdater.verifyExtractedApp(
-            app, expectedTeamID: team, expectedBundleID: AppUpdater.expectedBundleID, expectedVersion: validated.version
+        let app = try await AppUpdater.extractArchive(archive, to: staging)
+        try await AppUpdater.verifyExtractedApp(
+            app, expectedTeamID: team, expectedBundleID: AppUpdater.expectedBundleID, expectedVersion: validated.version,
+            requireNotarization: true
         )
     }
     #endif
 
-    func testUnrelatedArchiveDoesNotCreateStagingDirectory() throws {
+    func testUnrelatedArchiveDoesNotCreateStagingDirectory() async throws {
         let archive = root.appendingPathComponent("other.app.tar.gz")
         let tar = try AppUpdater.runProcess("/usr/bin/tar", arguments: [
             "--no-mac-metadata", "-czf", archive.path, "-C", root.path, new.lastPathComponent
         ])
         XCTAssertEqual(tar.status, 0, tar.stderr)
         let staging = root.appendingPathComponent("staging")
-        XCTAssertThrowsError(try AppUpdater.extractArchive(archive, to: staging))
+        do {
+            _ = try await AppUpdater.extractArchive(archive, to: staging)
+            XCTFail("Expected an unexpected root to be rejected")
+        } catch AppUpdaterError.extractionFailed {}
         XCTAssertFalse(fm.fileExists(atPath: staging.path))
     }
 
@@ -222,6 +250,50 @@ final class UpdateInstallationTests: XCTestCase {
             _ = try await task.value
             XCTFail("Child was not cancelled")
         } catch is CancellationError {}
+    }
+
+    /// Hold more tools than there are cooperative threads. If waiting used those
+    /// threads, nothing could run to release them.
+    func testWaitingForToolsLeavesConcurrencyThreadsFree() async throws {
+        let folder = root!
+        let count = ProcessInfo.processInfo.activeProcessorCount + 4
+        let script = "touch \"$0/started-$1\"; while [ ! -e \"$0/release\" ]; do /bin/sleep 0.05; done"
+        try await withThrowingTaskGroup(of: Int32.self) { group in
+            for index in 0..<count {
+                group.addTask {
+                    try await AppUpdater.runTool(
+                        "/bin/sh", arguments: ["-c", script, folder.path, "\(index)"], timeoutSeconds: 20
+                    ).status
+                }
+            }
+            group.addTask {
+                while try FileManager.default.contentsOfDirectory(atPath: folder.path)
+                    .filter({ $0.hasPrefix("started-") }).count < count {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                try Data().write(to: folder.appendingPathComponent("release"))
+                return 0
+            }
+            for try await status in group { XCTAssertEqual(status, 0) }
+        }
+    }
+
+    func testCancellingAToolStopsItsProcess() async throws {
+        let started = root.appendingPathComponent("tool-pid")
+        let task = Task {
+            try await AppUpdater.runTool(
+                "/bin/sh", arguments: ["-c", "echo $$ > \"$0.tmp\"; mv \"$0.tmp\" \"$0\"; exec /bin/sleep 30", started.path]
+            )
+        }
+        while !fm.fileExists(atPath: started.path) { try await Task.sleep(for: .milliseconds(10)) }
+        let pid = try XCTUnwrap(pid_t(String(contentsOf: started, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(kill(pid, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
     }
 
     func testClientMatchesBuildAndManifestSemVerFixtures() throws {

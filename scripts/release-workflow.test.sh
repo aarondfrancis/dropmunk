@@ -24,7 +24,7 @@ case "$1" in
     [[ " $* " != *" -A "* && " $* " == *" -T /usr/bin/codesign "* ]]
     exit "${IMPORT_RESULT:-0}"
     ;;
-  find-identity) echo 'Fixture Identity' ;;
+  find-identity) echo "${FOUND_IDENTITY-Fixture Identity}" ;;
   delete-keychain) rm "$2" ;;
   set-keychain-settings|unlock-keychain|set-key-partition-list) ;;
   *) exit 2 ;;
@@ -46,6 +46,12 @@ for import_result in 1 0; do
   [[ ! -f "$RUNNER_TEMP/os-drop-signing.keychain-db" ]]
   diff -u <(printf '/test/First Keychain\n/test/Second\n') "$RUNNER_TEMP/list"
 done
+
+# A certificate for another identity must stop the release, and cleanup must still work.
+if FOUND_IDENTITY="Someone Else" bash "$helper" import 2>"$root/error"; then exit 1; fi
+grep -q "did not provide the requested Developer ID identity" "$root/error"
+bash "$helper" cleanup
+[[ ! -f "$RUNNER_TEMP/os-drop-signing.keychain-db" ]]
 
 # Read/write a draft fixture only. In particular, an EOF line is ordinary text.
 cat > "$root/gh" <<'MOCK'

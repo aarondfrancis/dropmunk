@@ -1,63 +1,36 @@
+import Accelerate
 import AppKit
 import SwiftUI
 import XCTest
 import OSDropCore
 @testable import OSDrop
 
-/// Opt-in store captures. Use real views and the Metal shader, with no access
-/// to the user's drop history, Keychain, or desktop pixels.
+/// Check that the real views stay legible, then optionally export store captures.
+/// Nothing here reads the user's drop history, Keychain, or desktop pixels.
 final class GalleryTests: XCTestCase {
+    /// Ordinary runs check legibility and write nothing. Set DROPMUNK_GALLERY_DIR to export too.
     @MainActor
     func testExportGallery() throws {
-        guard let path = ProcessInfo.processInfo.environment["DROPMUNK_GALLERY_DIR"] else { return }
         _ = NSApplication.shared
-        let directory = URL(fileURLWithPath: path, isDirectory: true)
-        let suite = "Dropmunk.gallery.\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let prefs = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
-        let home = "https://home.example.com"
-        let account = OSAccountSnapshot(
-            userName: "Alex", userEmail: "alex@example.com", workspaceName: "HomeOS",
-            destinations: [
-                .init(id: "inbox", name: "Inbox", endpoint: home + "/api/drops", maxBytes: 104_857_600),
-                .init(id: "finance.receipts", name: "Receipts", endpoint: home + "/api/drops/finance.receipts", maxBytes: 10_485_760)
-            ], defaultDestinationID: "inbox", userID: "42"
-        )
-        try prefs.saveOAuthConnection(.init(baseURL: home, accessToken: "demo", revocationEndpoint: "", account: account))
-        try prefs.saveWebhook(name: "Photo archive", endpoint: "https://images.example.com/drop", signingKey: "")
-        try prefs.saveWebhook(name: "Project files", endpoint: "https://files.example.com/drop", signingKey: "")
-        let examples: [(String, Int64, Int, TimeInterval)] = [
-            ("Sunset.jpg", 1_429_000, 2, 7800), ("Project notes.md", 4200, 3, 4260),
-            ("Dashboard.png", 457_000, 0, 2160), ("Train ticket.pdf", 882_000, 1, 1140),
-            ("Coffee shop.pdf", 236_000, 1, 122), ("Interview.mov", 39_600_000, 3, 4)
-        ]
-        for (file, bytes, target, age) in examples {
-            let destination = prefs.destinations[target]
-            prefs.addOrUpdateDrop(DropRecord(
-                filename: file, byteSize: bytes, fileExtension: (file as NSString).pathExtension,
-                routeLabel: destination.name, timestamp: Date().addingTimeInterval(-age),
-                status: age == 4 ? .uploading : .delivered, sourceLabel: destination.source
-            ))
-        }
-
+        let prefs = try galleryPreferences()
         let controller = SettingsController(preferences: prefs, uploader: DropUploader())
-        let screen = try XCTUnwrap(NSScreen.main)
-        let well = DisplayWell(displayID: try XCTUnwrap(screen.displayID), screen: screen, preferences: prefs)
+        let screen = FakeScreen(id: 9001, frame: CGRect(x: 0, y: 0, width: 1440, height: 900))
+        let well = DisplayWell(displayID: 9001, screen: screen, preferences: prefs, wallpaperSource: { _ in nil })
         defer { well.remove() }
+        try checkLegibility(controller, well: well)
+
+        guard let path = ProcessInfo.processInfo.environment["DROPMUNK_GALLERY_DIR"] else { return }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
         let shader = try WellSnapshot(side: 512)
         let normal = try pickerImage(controller.destinationChoices, down: 0)
         let selected = try pickerImage(controller.destinationChoices, down: 2)
         let arrow = NSCursor.arrow.image
         for (name, tab) in [("destination", SettingsController.Tab.destination), ("drops", .recent), ("appearance", .appearance)] {
             controller.selectedTab = tab
-            let panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: PopoverTheme.width, height: PopoverTheme.height),
-                                styleMask: .borderless, backing: .buffered, defer: false)
-            panel.appearance = NSAppearance(named: .darkAqua)
-            let content = NSHostingView(rootView: SettingsPopoverView(controller: controller, well: well)
-                .environment(\.controlActiveState, .key))
-            panel.contentView = content
-            let settings = try capture(content)
+            let settings = try capture(
+                SettingsPopoverView(controller: controller, well: well).environment(\.controlActiveState, .key),
+                size: CGSize(width: PopoverTheme.width, height: PopoverTheme.height), appearance: .darkAqua
+            )
             let state = tab == .recent ? MercuryUniforms(upload: 1, progress: 0.68) : MercuryUniforms()
             let portrait = try shader.image(state)
             for dark in [false, true] {
@@ -90,11 +63,117 @@ final class GalleryTests: XCTestCase {
     }
 
     @MainActor
-    private func pickerImage(_ choices: [DestinationChoice], down: Int) throws -> NSImage {
+    private func galleryPreferences() throws -> DropPreferences {
+        let suite = "Dropmunk.gallery.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let prefs = DropPreferences(defaults: defaults, keychain: InMemorySecretStore())
+        let home = "https://home.example.com"
+        let account = OSAccountSnapshot(
+            userName: "Alex", userEmail: "alex@example.com", workspaceName: "HomeOS",
+            destinations: [
+                .init(id: "inbox", name: "Inbox", endpoint: home + "/api/drops", maxBytes: 104_857_600),
+                .init(id: "finance.receipts", name: "Receipts", endpoint: home + "/api/drops/finance.receipts", maxBytes: 10_485_760)
+            ], defaultDestinationID: "inbox", userID: "42"
+        )
+        try prefs.saveOAuthConnection(.init(baseURL: home, accessToken: "demo", revocationEndpoint: "", account: account))
+        try prefs.saveWebhook(name: "Photo archive", endpoint: "https://images.example.com/drop", signingKey: "")
+        try prefs.saveWebhook(name: "Project files", endpoint: "https://files.example.com/drop", signingKey: "")
+        let examples: [(String, Int64, Int, TimeInterval)] = [
+            ("Sunset.jpg", 1_429_000, 2, 7800), ("Project notes.md", 4200, 3, 4260),
+            ("Dashboard.png", 457_000, 0, 2160), ("Train ticket.pdf", 882_000, 1, 1140),
+            ("Coffee shop.pdf", 236_000, 1, 122), ("Interview.mov", 39_600_000, 3, 4)
+        ]
+        for (file, bytes, target, age) in examples {
+            let destination = prefs.destinations[target]
+            prefs.addOrUpdateDrop(DropRecord(
+                filename: file, byteSize: bytes, fileExtension: (file as NSString).pathExtension,
+                routeLabel: destination.name, timestamp: Date().addingTimeInterval(-age),
+                status: age == 4 ? .uploading : .delivered, sourceLabel: destination.source
+            ))
+        }
+        return prefs
+    }
+
+    /// Dropmunk always uses its midnight palette, so a light system must not change
+    /// its text. Each sampled region needs text at 4.5:1 contrast.
+    @MainActor
+    private func checkLegibility(_ controller: SettingsController, well: DisplayWell) throws {
+        defer { controller.selectedTab = .destination }
+        let size = CGSize(width: PopoverTheme.width, height: PopoverTheme.height)
+        // The Updates tab checks for a release when it appears, so leave it out.
+        for tab in [SettingsController.Tab.destination, .recent, .appearance] {
+            controller.selectedTab = tab
+            try checkAppearances("\(tab.rawValue) settings", size: size, regions: [
+                "header": CGRect(x: 0, y: 0, width: size.width, height: 44),
+                "tabs": CGRect(x: 0, y: 44, width: size.width, height: 28),
+                "content": CGRect(x: 0, y: 86, width: size.width, height: size.height - 122),
+                "Quit": CGRect(x: size.width - 44, y: size.height - 34, width: 36, height: 34),
+                "footer hint": CGRect(x: 0, y: size.height - 34, width: 200, height: 34)
+            ]) {
+                SettingsPopoverView(controller: controller, well: well).environment(\.controlActiveState, .key)
+            }
+        }
+        try checkAppearances("Welcome", size: CGSize(width: 520, height: 644), regions: [
+            "title": CGRect(x: 100, y: 364, width: 320, height: 40),
+            "introduction": CGRect(x: 80, y: 410, width: 360, height: 45),
+            "main button": CGRect(x: 185, y: 482, width: 150, height: 40),
+            "other choices": CGRect(x: 120, y: 540, width: 280, height: 22),
+            "footer": CGRect(x: 0, y: 604, width: 520, height: 30)
+        ]) { WelcomeView(choose: { _ in }, dismiss: {}) }
+
+        // These float over the desktop, so check them against both wallpapers.
+        let choices = controller.destinationChoices
+        for dark in [false, true] {
+            let picker = try pickerImage(choices, down: 2, appearance: dark ? .darkAqua : .aqua)
+            let inset = DestinationStackLayout.inset, step = DestinationStackLayout.height + DestinationStackLayout.gap
+            var names: [String: CGRect] = [:], sources: [String: CGRect] = [:]
+            for (index, choice) in choices.enumerated() {
+                // Check each end of the row, so a legible source can't hide an illegible name.
+                let y = inset + CGFloat(index) * step + 4, height = DestinationStackLayout.height - 8
+                names[choice.title + " name"] = CGRect(x: inset + 33, y: y, width: 30, height: height)
+                sources[choice.title + " source"] = CGRect(x: picker.size.width - inset - 52, y: y, width: 40, height: height)
+            }
+            let scene = ZStack { GalleryWallpaper(dark: dark); Image(nsImage: picker) }
+                .frame(width: picker.size.width, height: picker.size.height)
+            let name = "Destination picker on a \(dark ? "dark" : "light") desktop"
+            let pixels = try Pixels(rendered(scene), size: picker.size)
+            checkContrast(pixels, in: names, name: name)
+            checkContrast(pixels, in: sources, name: name)
+        }
+    }
+
+    @MainActor
+    private func checkAppearances(
+        _ name: String, size: CGSize, regions: [String: CGRect],
+        view: () -> some View
+    ) throws {
+        let images = try [NSAppearance.Name.aqua, .darkAqua].map { appearance in
+            let image = try capture(view(), size: size, appearance: appearance)
+            let pixels = try Pixels(XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil)), size: size)
+            checkContrast(pixels, in: regions, name: "\(name) in \(appearance.rawValue)")
+            return pixels
+        }
+        XCTAssertLessThan(images[0].changedShare(from: images[1]), 0.005,
+                          "\(name) should look the same in a light system appearance")
+    }
+
+    private func checkContrast(_ pixels: Pixels, in regions: [String: CGRect], minimum: Float = 4.5, name: String) {
+        for (region, rect) in regions {
+            XCTAssertGreaterThan(pixels.legibleShare(in: rect, minimum: minimum), 0.01, "\(name): \(region) has no legible text")
+        }
+    }
+
+    @MainActor
+    private func pickerImage(
+        _ choices: [DestinationChoice], down: Int, appearance: NSAppearance.Name? = nil
+    ) throws -> NSImage {
         let picker = DestinationPicker(
             choices: choices, anchor: CGRect(x: 180, y: 330, width: 180, height: 180),
             visibleFrame: CGRect(x: 0, y: 0, width: 600, height: 600)
         )
+        picker.announce = { _ in }
+        if let appearance { picker.appearance = NSAppearance(named: appearance) }
         for _ in 0..<down {
             picker.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: picker.windowNumber,
@@ -171,6 +250,17 @@ final class GalleryTests: XCTestCase {
         }
     }
 
+    /// Lay out in an offscreen window, which supplies the appearance. It is never shown.
+    @MainActor
+    private func capture(_ view: some View, size: CGSize, appearance: NSAppearance.Name) throws -> NSImage {
+        let panel = NSPanel(contentRect: CGRect(origin: .zero, size: size),
+                            styleMask: .borderless, backing: .buffered, defer: false)
+        panel.appearance = NSAppearance(named: appearance)
+        let content = NSHostingView(rootView: view)
+        panel.contentView = content
+        return try capture(content)
+    }
+
     @MainActor
     private func capture(_ view: NSView) throws -> NSImage {
         view.layoutSubtreeIfNeeded()
@@ -184,10 +274,66 @@ final class GalleryTests: XCTestCase {
 
     @MainActor
     private func save(_ view: some View, to url: URL, scale: CGFloat = 2) throws {
+        let bitmap = NSBitmapImageRep(cgImage: try rendered(view, scale: scale))
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url)
+    }
+
+    @MainActor
+    private func rendered(_ view: some View, scale: CGFloat = 2) throws -> CGImage {
         let renderer = ImageRenderer(content: view)
         renderer.scale = scale
-        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url)
+        return try XCTUnwrap(renderer.cgImage)
+    }
+}
+
+/// Relative luminance at two pixels per point, from the top-left corner.
+private struct Pixels {
+    private var luminance: [Float]
+    private let width: Int
+
+    init(_ image: CGImage, size: CGSize) throws {
+        let width = Int(size.width * 2), height = Int(size.height * 2)
+        self.width = width
+        luminance = [Float](repeating: 0, count: width * height)
+        try luminance.withUnsafeMutableBytes { buffer in
+            let format = CGImageAlphaInfo.none.rawValue | CGBitmapInfo.floatComponents.rawValue
+                | CGBitmapInfo.byteOrder32Little.rawValue
+            let context = try XCTUnwrap(CGContext(
+                data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 32, bytesPerRow: width * 4,
+                space: XCTUnwrap(CGColorSpace(name: CGColorSpace.linearGray)), bitmapInfo: format
+            ))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+    }
+
+    func changedShare(from other: Pixels) -> Double {
+        let changes = vDSP.absolute(vDSP.subtract(luminance, other.luminance))
+        return share(of: changes) { $0 > 0.05 }
+    }
+
+    /// The share of a region with enough WCAG contrast against its median, the background.
+    func legibleShare(in rect: CGRect, minimum: Float) -> Double {
+        var values: [Float] = []
+        for y in Int(rect.minY * 2)..<Int(rect.maxY * 2) {
+            values += luminance[(y * width + Int(rect.minX * 2))..<(y * width + Int(rect.maxX * 2))]
+        }
+        vDSP.sort(&values, sortOrder: .ascending)
+        let background = values[values.count / 2] + 0.05
+        return share(of: values) { ($0 + 0.05) / background >= minimum }
+            + share(of: vDSP.multiply(-1, values)) { background / (0.05 - $0) >= minimum }
+    }
+
+    /// Count by binary search, because a loop over every pixel is slow in debug builds.
+    /// The test must hold for every value above the first one that passes.
+    private func share(of values: [Float], where passes: (Float) -> Bool) -> Double {
+        var sorted = values
+        vDSP.sort(&sorted, sortOrder: .ascending)
+        var low = 0, high = sorted.count
+        while low < high {
+            let middle = (low + high) / 2
+            if passes(sorted[middle]) { high = middle } else { low = middle + 1 }
+        }
+        return Double(sorted.count - low) / Double(sorted.count)
     }
 }
 

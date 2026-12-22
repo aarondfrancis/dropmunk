@@ -384,6 +384,7 @@ final class SettingsControllerTests: XCTestCase {
             return await SettingsControllerTests.openCallback(url)
         }
         XCTAssertTrue(controller.signingIn)
+        XCTAssertFalse(controller.beginDestinationEdit(), "A late editor request cannot cancel reconnect")
         try await waitForAccountOperation(controller)
         XCTAssertNil(controller.sessionIssue)
         XCTAssertNil(controller.signInError)
@@ -561,7 +562,7 @@ final class SettingsControllerTests: XCTestCase {
         )
         controller.runHandshake()
         XCTAssertTrue(controller.testingHandshake)
-        controller.invalidateAccountOperations()
+        XCTAssertTrue(controller.beginDestinationEdit())
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertFalse(controller.testingHandshake)
         XCTAssertFalse(controller.signingIn)

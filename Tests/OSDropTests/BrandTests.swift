@@ -6,11 +6,12 @@ import OSDropCore
 
 final class BrandTests: XCTestCase {
     /// The app and the icon builder use one transparent render. Regenerate it
-    /// explicitly on a Metal Mac. Ordinary tests and CI never modify assets.
+    /// explicitly on a Metal Mac. Ordinary tests and CI never modify assets,
+    /// but they do fail when the shader no longer matches the shipped render.
     @MainActor
     func testMascotPortrait() throws {
         let output = ProcessInfo.processInfo.environment["DROPMUNK_ARTWORK_DIR"]
-        let snapshot = try WellSnapshot(side: output == nil ? 256 : 1024)
+        let snapshot = try WellSnapshot(side: 1024)
         let portrait = try snapshot.image(MercuryUniforms(drag: 1))
         let bitmap = NSBitmapImageRep(cgImage: portrait)
         let center = snapshot.side / 2
@@ -21,7 +22,43 @@ final class BrandTests: XCTestCase {
         if let output {
             let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
             try png.write(to: URL(fileURLWithPath: output).appendingPathComponent("Dropmunk.png"), options: .atomic)
+            return
         }
+
+        let url = try XCTUnwrap(Bundle.dropmunkResources.url(forResource: "Dropmunk", withExtension: "png"))
+        let shipped = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url))?.cgImage)
+        XCTAssertEqual(shipped.width, snapshot.side)
+        XCTAssertEqual(shipped.height, snapshot.side)
+        let expected = try thumbnail(shipped)
+        let drift = try difference(expected, thumbnail(portrait))
+        // A sleepy face is the smallest change that must count as drift.
+        let asleep = try difference(expected, thumbnail(snapshot.image(MercuryUniforms())))
+        let message = "Dropmunk.png no longer matches the shader. Regenerate it as the README describes."
+        XCTAssertLessThan(drift.mean, 0.5, message)
+        XCTAssertLessThan(drift.worst, 6, message)
+        XCTAssertGreaterThan(asleep.worst, 6, "The comparison should notice a different expression")
+    }
+
+    /// Averaging blocks of pixels hides small GPU differences at the edges.
+    private func thumbnail(_ image: CGImage) throws -> [UInt8] {
+        let side = 64
+        var bytes = [UInt8](repeating: 0, count: side * side * 4)
+        try bytes.withUnsafeMutableBytes { buffer in
+            let context = try XCTUnwrap(CGContext(
+                data: buffer.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                space: XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        }
+        return bytes
+    }
+
+    /// Differences per channel, alpha included, out of 255.
+    private func difference(_ a: [UInt8], _ b: [UInt8]) -> (mean: Double, worst: Int) {
+        let deltas = zip(a, b).map { abs(Int($0) - Int($1)) }
+        return (Double(deltas.reduce(0, +)) / Double(deltas.count), deltas.max() ?? 0)
     }
 
     @MainActor

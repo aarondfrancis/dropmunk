@@ -2,11 +2,45 @@ import Darwin
 import Foundation
 
 extension AppUpdater {
-    struct ProcessResult {
+    struct ProcessResult: Sendable {
         let status: Int32
         let stdout: String
         let stderr: String
         let truncated: Bool
+    }
+
+    private static let toolQueue = DispatchQueue(
+        label: "com.aarondfrancis.osdrop.update-tools", qos: .userInitiated, attributes: .concurrent
+    )
+
+    private final class CancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.withLock { cancelled = true } }
+        func check() throws { if lock.withLock({ cancelled }) { throw CancellationError() } }
+    }
+
+    /// Runs the blocking wait on its own queue instead of a cooperative thread.
+    static func runTool(
+        _ executable: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval = 120
+    ) async throws -> ProcessResult {
+        let flag = CancellationFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                toolQueue.async {
+                    continuation.resume(with: Result {
+                        try runProcess(
+                            executable, arguments: arguments, timeoutSeconds: timeoutSeconds,
+                            checkCancellation: flag.check
+                        )
+                    })
+                }
+            }
+        } onCancel: {
+            flag.cancel()
+        }
     }
 
     /// Read both streams while the child runs. A descendant may inherit the
@@ -15,9 +49,10 @@ extension AppUpdater {
         _ executable: String,
         arguments: [String],
         timeoutSeconds: TimeInterval = 120,
-        maxRetainedBytes: Int = 256 * 1024
+        maxRetainedBytes: Int = 256 * 1024,
+        checkCancellation: () throws -> Void = { try Task.checkCancellation() }
     ) throws -> ProcessResult {
-        try Task.checkCancellation()
+        try checkCancellation()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
@@ -53,7 +88,7 @@ extension AppUpdater {
         let deadline = DispatchTime.now() + timeoutSeconds
         var finalDrainDeadline: DispatchTime?
         while true {
-            try Task.checkCancellation()
+            try checkCancellation()
             if !proc.isRunning {
                 if descriptors.allSatisfy({ $0.fd < 0 }) { break }
                 if finalDrainDeadline == nil { finalDrainDeadline = .now() + .milliseconds(250) }

@@ -8,7 +8,7 @@ unset INSTALL_BUNDLE UNIVERSAL LAUNCH
 export INSTALL_DIR="$root/apps with spaces" SKIP_BUILD=1 BUILD_DIR="$root/build products"
 built="$BUILD_DIR/$app"
 mkdir -p "$root/scripts" "$root/bin" "$INSTALL_DIR/.$app.previous" "$built/Contents"
-cp "$(dirname "$0")/install-app.sh" "$root/scripts/"
+cp "$(dirname "$0")/install-app.sh" "$(dirname "$0")/quit-app.sh" "$root/scripts/"
 mkdir -p "$root/build/$app/Contents"
 touch "$INSTALL_DIR/.$app.previous/original" "$built/replacement" "$root/build/$app/stale"
 plist="$built/Contents/Info.plist"
@@ -18,7 +18,17 @@ cp "$plist" "$root/build/$app/Contents/"
 export PATH="$root/bin:$PATH"
 cat > "$root/bin/osascript" <<'MOCK'
 #!/bin/sh
-[ -f "$INSTALL_DIR/running" ] && echo true
+case "$*" in
+  *"to quit"*)
+    printf '%s\n' "$*" >> "$INSTALL_DIR/quit"
+    case "${QUIT_RESULT:-quit}" in
+      quit) rm -f "$INSTALL_DIR/running" ;;
+      cancel) echo "User canceled. (-128)" >&2; exit 1 ;;
+      ignore) ;;
+    esac
+    ;;
+  *) [ -f "$INSTALL_DIR/running" ] && echo true ;;
+esac
 MOCK
 cat > "$root/bin/open" <<'MOCK'
 #!/bin/sh
@@ -70,9 +80,22 @@ rm "$lock"
   test -f "$INSTALL_DIR/$app/original"
 )
 
+# A running app is asked to quit. Cancelling or ignoring the request changes nothing.
+touch "$INSTALL_DIR/running"
+if QUIT_RESULT=cancel sh "$installer" 2>"$root/error"; then exit 1; fi
+grep -q "still running" "$root/error"
+if QUIT_RESULT=ignore QUIT_TIMEOUT=1 sh "$installer" 2>"$root/error"; then exit 1; fi
+grep -q "didn't quit" "$root/error"
+test -f "$INSTALL_DIR/running"
+test -f "$INSTALL_DIR/$app/original"
+test ! -e "$lock"
+test -z "$(find "$INSTALL_DIR" -name '*.installing.*' -print)"
+grep -q "with timeout of 1 seconds" "$INSTALL_DIR/quit"
+
 # Successful swap reclaims a stale marker and cleans up staging.
 printf '999999\n' > "$lock"
 sh "$installer"
+test ! -e "$INSTALL_DIR/running"
 test -f "$INSTALL_DIR/$app/replacement"
 test ! -e "$INSTALL_DIR/.$app.previous"
 test ! -e "$lock"

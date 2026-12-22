@@ -6,6 +6,66 @@ import OSDropCore
 
 final class PresentationTests: XCTestCase {
     @MainActor
+    func testQuitAlertThroughAppKitCanCancelAndContinueTheQueue() async throws {
+        let f = try AppFixture(self, holding: true)
+        defer { f.close() }
+        let screen = FakeScreen(id: 501, frame: CGRect(x: 0, y: 0, width: 1400, height: 900))
+        f.app.reconcileDisplays([screen])
+        let well = try XCTUnwrap(f.app.wells.first)
+        XCTAssertTrue(f.app.mercuryView(well.view, didReceive: [.png(Data([1])), .png(Data([2]))]))
+        try await f.wait("First upload started") { f.receiver.paths.count == 1 }
+        var presented = false
+        f.app.presentQuitAlert = { alert in
+            presented = true
+            XCTAssertEqual(alert.buttons.map(\.title), ["Finish Uploads and Quit", "Cancel", "Stop and Quit"])
+            alert.window.alphaValue = 0
+            // End this specific modal session as soon as AppKit enters it.
+            let timer = Timer(timeInterval: 0.01, repeats: false) { _ in
+                MainActor.assumeIsolated { NSApp.stopModal(withCode: .alertSecondButtonReturn) }
+            }
+            RunLoop.main.add(timer, forMode: .modalPanel)
+            defer { timer.invalidate() }
+            return alert.runModal()
+        }
+        XCTAssertEqual(f.app.applicationShouldTerminate(NSApp), .terminateCancel)
+        XCTAssertTrue(presented)
+        f.receiver.release()
+        try await f.wait("Cancelled quit left the queue running") { well.hud.current?.kind == .success }
+        XCTAssertEqual(f.receiver.paths.count, 2)
+        XCTAssertEqual(f.app.applicationShouldTerminate(NSApp), .terminateNow)
+    }
+
+    @MainActor
+    func testQuickLinksPauseExpiryAndDismissOnOutsidePress() throws {
+        let f = try AppFixture(self)
+        defer { f.close() }
+        let screen = FakeScreen(id: 502, frame: CGRect(x: 0, y: 0, width: 1400, height: 900))
+        f.app.reconcileDisplays([screen])
+        let well = try XCTUnwrap(f.app.wells.first)
+        let hud = well.hud
+        hud.show(text: "Sent", kind: .success, anchoredTo: well.panel.frame, corner: .topRight)
+        hud.offerLinks(publicLink: true, visibleFrame: screen.visibleFrame) { _ in XCTFail("Unexpected selection") }
+        let panel = try XCTUnwrap(hud.quickActions)
+        let expiration = try XCTUnwrap(hud.dismissal)
+        hud.updateLinkHover(true)
+        XCTAssertTrue(expiration.isCancelled)
+        XCTAssertNil(hud.dismissal)
+        hud.updateLinkHover(false)
+        XCTAssertNotNil(hud.dismissal)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        f.app.handleInput(click, global: false)
+        XCTAssertTrue(hud.quickActions === panel)
+        f.app.handleInput(click, global: true)
+        XCTAssertNil(hud.quickActions)
+        XCTAssertFalse(panel.isVisible)
+        hud.updateLinkHover(false)
+        XCTAssertNil(hud.dismissal)
+    }
+
+    @MainActor
     func testEditMenuRoutesCommandVToPaste() throws {
         _ = NSApplication.shared
         let menu = AppDelegate.makeMainMenu()

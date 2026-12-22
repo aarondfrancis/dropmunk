@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 echo "▸ Running Swift tests with strict concurrency checks..."
-swift test -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
+bash scripts/run-swift-tests.sh -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
 
 echo "▸ Running release script tests..."
 node --test scripts/*.test.mjs

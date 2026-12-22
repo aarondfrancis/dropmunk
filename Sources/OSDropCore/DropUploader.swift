@@ -84,9 +84,13 @@ public enum DropUploadError: LocalizedError, Sendable {
 public final class DropUploader: Sendable {
     private let session: URLSession
 
-    public init(configuration: URLSessionConfiguration = .ephemeral) {
-        configuration.timeoutIntervalForRequest = 120
-        configuration.timeoutIntervalForResource = 1800
+    public init(
+        configuration: URLSessionConfiguration = .ephemeral,
+        idleTimeout: TimeInterval = 120,
+        resourceTimeout: TimeInterval = 604_800
+    ) {
+        configuration.timeoutIntervalForRequest = idleTimeout
+        configuration.timeoutIntervalForResource = resourceTimeout
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -107,11 +111,12 @@ public final class DropUploader: Sendable {
     }
 
     private static func prepareRequest(
-        endpoint: URL, fileURL: URL, displayFilename: String, auth: UploadAuth, routeHeader: String?
+        endpoint: URL, fileURL: URL, displayFilename: String, auth: UploadAuth, routeHeader: String?,
+        dropID: UUID = UUID(), acceptedAt: Date = .now
     ) throws -> (URLRequest, SignedPayloadMetadata, String?) {
         let hmacKey: String
         if case .hmacSecret(let secret) = auth { hmacKey = secret } else { hmacKey = "" }
-        let meta = try WebhookSigner.signFile(at: fileURL, secret: hmacKey)
+        let meta = try WebhookSigner.signFile(at: fileURL, secret: hmacKey, webhookID: dropID.uuidString.lowercased())
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue(WebhookSigner.mimeType(for: fileURL), forHTTPHeaderField: "Content-Type")
@@ -125,10 +130,11 @@ public final class DropUploader: Sendable {
         }
         switch auth {
         case .bearer(let token):
+            request.setValue(meta.webhookID, forHTTPHeaderField: "Idempotency-Key")
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         case .s3(let settings):
             guard endpoint == (try settings.bucketURL()) else { throw DropUploadError.invalidEndpoint }
-            let key = try settings.objectKey(for: displayFilename)
+            let key = try settings.objectKey(for: displayFilename, date: acceptedAt, id: dropID)
             let put = try S3Signer(settings).put(
                 key: key, sha256: meta.sha256Hex, mime: WebhookSigner.mimeType(for: fileURL)
             )
@@ -150,6 +156,10 @@ public final class DropUploader: Sendable {
         endpointRaw: String,
         auth: UploadAuth,
         routeHeader: String?,
+        dropID: UUID = UUID(),
+        acceptedAt: Date = .now,
+        source: UploadSource? = nil,
+        onArchive: (@Sendable (URL, String, Int64) async throws -> Void)? = nil,
         onPrepared: (@Sendable (String, Int64) async throws -> Void)? = nil,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> UploadResponse {
@@ -157,6 +167,9 @@ public final class DropUploader: Sendable {
             throw DropUploadError.invalidEndpoint
         }
 
+        try Task.checkCancellation()
+        let original = try source ?? UploadSource.read(sourceURL)
+        try original.validate(sourceURL)
         let staged = try await prepareImmutablePayload(for: sourceURL, displayFilenameOverride: displayFilenameOverride)
         defer {
             try? FileManager.default.removeItem(at: staged.stagingDir)
@@ -164,14 +177,16 @@ public final class DropUploader: Sendable {
 
         try Task.checkCancellation()
 
+        try original.validate(sourceURL)
         let (request, meta, objectKey) = try Self.prepareRequest(
             endpoint: endpoint,
             fileURL: staged.payloadURL,
             displayFilename: staged.displayName,
             auth: auth,
-            routeHeader: routeHeader
+            routeHeader: routeHeader, dropID: dropID, acceptedAt: acceptedAt
         )
 
+        if original.directory { try await onArchive?(staged.payloadURL, staged.displayName, meta.byteCount) }
         try await onPrepared?(staged.displayName, meta.byteCount)
         try Task.checkCancellation()
         let delegate = UploadDelegate(onProgress: onProgress)
@@ -181,6 +196,10 @@ public final class DropUploader: Sendable {
             (data, response) = try await delegate.send(task)
         } catch where Task.isCancelled || error is CancellationError {
             throw DropUploadError.cancelled
+        } catch let error as URLError where error.code == .appTransportSecurityRequiresSecureConnection {
+            throw DropUploadError.transportFailure("macOS requires HTTPS for this destination.")
+        } catch let error as URLError where [.networkConnectionLost, .notConnectedToInternet, .timedOut].contains(error.code) {
+            throw DropUploadError.transportFailure("\(error.localizedDescription) Check delivery before retrying.")
         } catch {
             throw DropUploadError.transportFailure(error.localizedDescription)
         }
@@ -191,15 +210,7 @@ public final class DropUploader: Sendable {
 
         if let objectKey {
             guard http.statusCode == 200 else {
-                // S3 XML errors can echo the signed request and access key ID.
-                let detail: String
-                switch http.statusCode {
-                case 301, 307, 400: detail = "Check the S3 region and endpoint."
-                case 401, 403: detail = "Check S3 credentials and PutObject permission."
-                case 404: detail = "S3 bucket not found."
-                case 412: detail = "Object already exists. Rename the file or use randomized names."
-                default: detail = "S3 upload failed."
-                }
+                let detail = S3Failure.uploadDetail(http, body: data)
                 throw DropUploadError.httpFailure(http.statusCode, detail)
             }
             return UploadResponse(statusCode: http.statusCode, webhookID: "", sha256Hex: meta.sha256Hex,
@@ -279,12 +290,8 @@ public final class DropUploader: Sendable {
                 return HandshakeResult(ok: false, statusCode: nil, latencyMs: ms, message: "Invalid HTTP response")
             }
             if case .s3 = auth {
-                let message: String
-                switch http.statusCode {
-                case 200: message = "Bucket reachable · \(ms)ms"
-                case 403: message = "HeadBucket denied. Uploads can still work without ListBucket permission."
-                default: message = "Bucket check failed (HTTP \(http.statusCode)). Check the region and endpoint."
-                }
+                let message = http.statusCode == 200
+                    ? "Bucket reachable · \(ms)ms" : S3Failure.bucketCheckMessage(http)
                 return HandshakeResult(ok: http.statusCode == 200, statusCode: http.statusCode,
                                        latencyMs: ms, message: message)
             }
@@ -311,7 +318,8 @@ public final class DropUploader: Sendable {
                 ok: false,
                 statusCode: nil,
                 latencyMs: ms,
-                message: error.localizedDescription
+                message: (error as? URLError)?.code == .appTransportSecurityRequiresSecureConnection
+                    ? "macOS requires HTTPS for this destination." : error.localizedDescription
             )
         }
     }
@@ -335,7 +343,7 @@ public final class DropUploader: Sendable {
         }
 
         let stagingDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("osdrop-stage-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("osdrop-stage-\(getpid())-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(
             at: stagingDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
         )

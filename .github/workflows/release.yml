@@ -12,7 +12,7 @@ on:
         required: false
         default: ''
       skip_ci_gate:
-        description: 'Skip requiring a passing CI run on the release commit'
+        description: 'Run the full checks in this release instead of requiring a passing CI run'
         type: boolean
         default: false
 
@@ -55,6 +55,18 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: bash .github/scripts/check-apple-notarization.sh
+
+      # Skipping the CI gate must not skip the checks. Keep this in an existing job:
+      # GitHub also skips the dependents of a skipped job.
+      - name: Setup Node.js
+        if: ${{ inputs.skip_ci_gate }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Run verify suite in place of the CI gate
+        if: ${{ inputs.skip_ci_gate }}
+        run: bash scripts/verify.sh
 
   ci-gate:
     needs: [apple-notarization-preflight]
@@ -178,6 +190,8 @@ jobs:
         run: bash .github/scripts/notarize.sh "$RUNNER_TEMP/OSDrop-app-notarize.zip" "build/Dropmunk.app"
 
       - name: Package and sign universal DMG
+        # A stuck Finder must not hold the runner for hours. Rerunning this job is safe.
+        timeout-minutes: 15
         env:
           SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
@@ -213,7 +227,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
           xcrun stapler validate "$APP_BUNDLE"
 
-          bash scripts/package-update.sh "$APP_BUNDLE" "$ARCHIVE_PATH"
+          bash scripts/package-update.sh "$APP_BUNDLE" "$ARCHIVE_PATH" --release
 
           ARCHIVE_URL="https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}/${ARCHIVE_NAME}"
           DMG_URL="https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}/${DMG_NAME}"
@@ -352,7 +366,7 @@ jobs:
           export UPDATE_STAGING="$EXTRACT_DIR/verified"
           export ARCHIVE_SHA
           ARCHIVE_SHA="$(shasum -a 256 "$ARCHIVE_FILE" | awk '{print $1}')"
-          swift test -Xswiftc -DRELEASE_VERIFICATION --filter testSignedReleaseAssets
+          bash scripts/run-swift-tests.sh --exactly 1 -Xswiftc -DRELEASE_VERIFICATION --filter testSignedReleaseAssets
           verify_app_bundle "$UPDATE_STAGING/OS Drop.app" "updater archive"
           digest="$(shasum -a 256 "$DMG_FILE" "$ARCHIVE_FILE" "$MANIFEST_FILE" | shasum -a 256 | awk '{print $1}')"
           echo "assets_sha=$digest" >> "$GITHUB_OUTPUT"
@@ -361,7 +375,9 @@ jobs:
     needs: [ci-gate, build-macos, verify-dmg]
     runs-on: ubuntu-24.04
     concurrency:
+      # Publish one at a time to pick the latest release. Keep every waiting release.
       group: release-publish
+      queue: max
       cancel-in-progress: false
     permissions:
       contents: write
@@ -385,34 +401,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EXPECTED_SHA: ${{ needs.verify-dmg.outputs.assets_sha }}
-        run: |
-          set -euo pipefail
-          VERSION="${RELEASE_TAG#v}"
-          bash .github/scripts/ensure-release-tag.sh --verify-only
-          bash .github/scripts/ensure-draft-release.sh
-          DMG_FILE="Dropmunk_${VERSION}_universal.dmg"
-          ARCHIVE_FILE="Dropmunk_${VERSION}_universal.app.tar.gz"
-          gh release download "$RELEASE_TAG" --repo "$REPOSITORY" \
-            --pattern "$DMG_FILE" --pattern "$ARCHIVE_FILE" --pattern latest.json
-          actual="$(sha256sum "$DMG_FILE" "$ARCHIVE_FILE" latest.json | sha256sum | awk '{print $1}')"
-          if [[ "$actual" != "$EXPECTED_SHA" ]]; then
-            echo "::error::The draft assets differ from the verified release artifacts."
-            exit 1
-          fi
-          notes="$(gh release view "$RELEASE_TAG" --repo "$REPOSITORY" --json body --jq '.body')"
-          [[ "$notes" == "$(jq -r '.notes // ""' latest.json)" ]] || {
-            echo "::error::The draft release notes have changed. Rebuild before publishing."
-            exit 1
-          }
-
-          # Treat an empty repository separately from a failed GitHub API call.
-          MARK_LATEST="$(gh api "repos/$REPOSITORY/releases?per_page=100" --paginate \
-            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
-            | node scripts/release-version.mjs latest "$RELEASE_TAG")"
-          bash .github/scripts/ensure-release-tag.sh --verify-only
-          bash .github/scripts/ensure-draft-release.sh
-          gh release edit "$RELEASE_TAG" \
-            --repo "$REPOSITORY" \
-            --draft=false \
-            --latest="$MARK_LATEST"
-          echo "Published Dropmunk $RELEASE_TAG (latest=$MARK_LATEST)"
+        run: bash .github/scripts/publish-release.sh

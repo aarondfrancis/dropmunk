@@ -236,3 +236,174 @@ extension S3Tests {
         }
     }
 }
+
+/// Replies per bucket host, so the responses need no shared mutable state.
+private final class StorageFailure: URLProtocol, @unchecked Sendable {
+    static let accessKey = "AKIAEXAMPLEECHO"
+    static let cases: [String: (status: Int, code: String, date: String?)] = [
+        "skewed": (403, "RequestTimeTooSkewed", nil),
+        "old-date": (403, "", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        "denied": (403, "AccessDenied", nil),
+        "badkey": (403, "SignatureDoesNotMatch", nil),
+        "conflict": (409, "ConditionalRequestConflict", nil),
+        "exists": (412, "PreconditionFailed", nil),
+        "unsupported": (501, "NotImplemented", nil),
+        "missing": (404, "NoSuchBucket", nil),
+        "outage": (503, "ServiceUnavailable", nil),
+        "unknown": (418, "SomethingNew", nil)
+    ]
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        let reply = Self.cases[String(url.host!.prefix { $0 != "." })]!
+        let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: nil,
+                                       headerFields: reply.date.map { ["Date": $0] })!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if request.httpMethod == "PUT" {
+            let body = "<Error><Code>\(reply.code)</Code><Message>private detail</Message>"
+                + "<AWSAccessKeyId>\(Self.accessKey)</AWSAccessKeyId></Error>"
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+extension S3Tests {
+    func testFailuresNameTheirCauseWithoutEchoingTheResponse() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StorageFailure.self]
+        let uploader = DropUploader(configuration: configuration)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).txt")
+        try Data("hello".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let expected = [
+            "skewed": "clock", "old-date": "clock", "denied": "PutObject permission",
+            "badkey": "rejected the access key", "conflict": "in progress", "exists": "already exists. If an earlier attempt",
+            "unsupported": "randomized names", "missing": "bucket not found",
+            "outage": "temporarily unavailable", "unknown": "S3 upload failed."
+        ]
+        XCTAssertEqual(Set(expected.keys), Set(StorageFailure.cases.keys))
+        var settings = config()
+        settings.accessKey = StorageFailure.accessKey
+        for (bucket, phrase) in expected {
+            settings.bucket = bucket
+            do {
+                _ = try await uploader.uploadFile(
+                    at: file, endpointRaw: settings.bucketURL().absoluteString,
+                    auth: .s3(settings), routeHeader: nil, onProgress: { _ in }
+                )
+                XCTFail("\(bucket) should fail")
+            } catch DropUploadError.httpFailure(let status, let message) {
+                XCTAssertEqual(status, StorageFailure.cases[bucket]?.status)
+                XCTAssertTrue(message.contains(phrase), "\(bucket): \(message)")
+                for secret in [StorageFailure.accessKey, "private detail", "<", "SomethingNew"] {
+                    XCTAssertFalse(message.contains(secret), "\(bucket): \(message)")
+                }
+            }
+        }
+    }
+
+    func testBucketCheckSeparatesClockSkewFromMissingPermission() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StorageFailure.self]
+        let uploader = DropUploader(configuration: configuration)
+        var settings = config()
+        for (bucket, phrase) in ["old-date": "clock", "denied": "HeadBucket denied", "missing": "bucket name"] {
+            settings.bucket = bucket
+            let result = await uploader.testHandshake(endpointRaw: try settings.bucketURL().absoluteString,
+                                                      auth: .s3(settings))
+            XCTAssertFalse(result.ok)
+            XCTAssertTrue(result.message.contains(phrase), "\(bucket): \(result.message)")
+        }
+    }
+
+    func testClockSkewAllowsTheSigningWindow() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com"))
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil,
+                                                     headerFields: ["Date": "Mon, 21 Dec 2026 13:00:00 GMT"]))
+        let server = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-21T13:00:00Z"))
+        for (offset, skewed) in [(0.0, false), (840, false), (-840, false), (960, true), (-960, true)] {
+            let detail = S3Failure.uploadDetail(response, body: Data(), now: server.addingTimeInterval(offset))
+            XCTAssertEqual(detail.contains("clock"), skewed, "\(offset)")
+        }
+    }
+
+    /// Retries reuse a stored key, whichever policy produced it.
+    func testConditionalWriteFollowsThePolicyRatherThanTheKey() throws {
+        var settings = config()
+        let key = "2026/report.pdf"
+        for policy in S3Filename.allCases {
+            settings.filename = policy
+            let put = try S3Signer(settings).put(key: key, sha256: "hash", mime: "application/pdf")
+            XCTAssertEqual(put.value(forHTTPHeaderField: "If-None-Match"), policy == .original ? "*" : nil)
+            let signed = try XCTUnwrap(put.value(forHTTPHeaderField: "Authorization")).contains("if-none-match")
+            XCTAssertEqual(signed, policy == .original)
+        }
+    }
+
+    private func savedFields(_ settings: S3Settings) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any])
+    }
+
+    private func decode(_ fields: [String: Any]) throws -> S3Settings {
+        try JSONDecoder().decode(S3Settings.self, from: JSONSerialization.data(withJSONObject: fields))
+    }
+
+    func testSettingsFromEarlierAndLaterBuildsStayUsable() throws {
+        // The exact shape written before settings carried a version.
+        let legacy = Data(#"""
+        {"provider":"r2","region":"auto","endpoint":"https://account.r2.cloudflarestorage.com","virtualHosted":false,
+         "bucket":"photos","prefix":"shots/","accessKey":"ACCESSKEY","secretKey":"secretValue","filename":"original",
+         "afterUpload":"publicLink","expiry":3600,"publicBase":"https://cdn.example.com"}
+        """#.utf8)
+        var expected = config()
+        expected.provider = .r2
+        expected.region = "auto"
+        expected.endpoint = "https://account.r2.cloudflarestorage.com"
+        expected.prefix = "shots/"
+        expected.filename = .original
+        expected.afterUpload = .publicLink
+        expected.expiry = .hour
+        expected.publicBase = "https://cdn.example.com"
+        let decoded = try JSONDecoder().decode(S3Settings.self, from: legacy)
+        XCTAssertEqual(decoded, expected)
+
+        var fields = try savedFields(decoded)
+        XCTAssertEqual(fields["version"] as? Int, 1)
+        XCTAssertEqual(try decode(fields), expected)
+        fields["version"] = 2
+        fields["storageClass"] = "COLD"
+        XCTAssertEqual(try decode(fields), expected)
+
+        fields["filename"] = "dated-folders"
+        fields["afterUpload"] = "qr-code"
+        fields["expiry"] = 60
+        let later = try decode(fields)
+        XCTAssertEqual(later.filename, .randomized)
+        XCTAssertEqual(later.afterUpload, S3Copy.none)
+        XCTAssertEqual(later.expiry, .quarterHour)
+        XCTAssertEqual(later.accessKey, "ACCESSKEY")
+        XCTAssertEqual(later.secretKey, "secretValue")
+        XCTAssertNoThrow(try later.validate())
+
+        for key in ["filename", "afterUpload", "expiry", "publicBase", "version"] { fields[key] = nil }
+        XCTAssertNoThrow(try decode(fields).validate())
+        fields["afterUpload"] = "publicLink"
+        XCTAssertEqual(try decode(fields).afterUpload, S3Copy.none)
+    }
+
+    func testSettingsNeverGuessWhereCredentialsBelong() throws {
+        let fields = try savedFields(config())
+        for key in ["provider", "region", "endpoint", "virtualHosted", "bucket", "prefix", "accessKey", "secretKey"] {
+            var damaged = fields
+            damaged[key] = nil
+            XCTAssertThrowsError(try decode(damaged), key)
+        }
+        var unknown = fields
+        unknown["provider"] = "newcloud"
+        XCTAssertThrowsError(try decode(unknown))
+    }
+}

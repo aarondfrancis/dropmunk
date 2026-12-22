@@ -157,6 +157,10 @@ public final class DropPreferences: ObservableObject {
     }
     public private(set) var destinations: [DropDestination]
     private let history: DropHistory?
+    private let journalWriter = DispatchQueue(label: "app.dropmunk.journal", qos: .userInitiated)
+    private var journalRevision: UInt64 = 0
+    // Until a delivery is durable, the old journal still needs its retry copy.
+    private var pendingCleanup: [UUID: DropRecord] = [:]
     public private(set) var historyLoadFailed = false
     @Published public private(set) var historyError: String?
 
@@ -339,7 +343,7 @@ public final class DropPreferences: ObservableObject {
                 records = []
             }
             var redacted = false
-            for index in records.indices where records[index].redactWebhookURL() { redacted = true }
+            for index in records.indices where records[index].redactSensitiveFields() { redacted = true }
             historyLoadFailed = false
             recentDrops = records
             historyError = nil
@@ -364,6 +368,7 @@ public final class DropPreferences: ObservableObject {
         guard let targetID = destinationID ?? defaultDestinationID, let target = destination(targetID),
               target.isAvailable else { throw DropUploadError.invalidEndpoint }
         var jobs: [QueuedDropJob] = []
+        var images: [(UUID, URL)] = []
         do {
             for item in items {
                 let id = UUID()
@@ -378,6 +383,7 @@ public final class DropPreferences: ObservableObject {
                         throw DropUploadError.transportFailure("Could not save the dropped image.")
                     }
                     source = try history.storeImage(data, id: id)
+                    images.append((id, source))
                     name = "dropped-image-\(Date.now.formatted(.iso8601).replacingOccurrences(of: ":", with: ""))-\(id.uuidString.prefix(8)).png"
                 }
                 guard let job = queuedJob(for: source, displayFilename: name, id: id, target: target) else {
@@ -388,8 +394,8 @@ public final class DropPreferences: ObservableObject {
             try saveHistory(jobs.reversed().map(\.record) + recentDrops)
             return jobs
         } catch {
-            for job in jobs {
-                history?.discardImage(id: job.id, sourcePath: job.sourceURL.path)
+            for (id, url) in images {
+                history?.discardImage(id: id, sourcePath: url.path)
             }
             throw error
         }
@@ -417,6 +423,11 @@ public final class DropPreferences: ObservableObject {
         records[index].endpointFingerprint = DropDestination.fingerprint(job.endpointURL)
         records[index].status = .uploading
         records[index].statusDetail = nil
+        records[index].source = job.source
+        records[index].objectKey = job.objectKey
+        records[index].naming = job.record.naming
+        let retried = records.remove(at: index)
+        records.insert(retried, at: 0)
         try saveHistory(records)
         return job
     }
@@ -424,6 +435,34 @@ public final class DropPreferences: ObservableObject {
     public func savedRetryImage(for record: DropRecord) -> URL? {
         guard record.status == .failed else { return nil }
         return history?.savedImage(for: record)
+    }
+
+    public func savedRetryPayload(for record: DropRecord) -> URL? {
+        guard record.status == .failed else { return nil }
+        return history?.savedPayload(for: record)
+    }
+
+    public func keepArchive(_ staged: URL, filename: String, id: UUID) async throws {
+        guard let history else { return }
+        let saved = try await history.storeArchive(staged, id: id)
+        do {
+            try Task.checkCancellation()
+            guard let index = recentDrops.firstIndex(where: { $0.id == id && $0.status == .uploading }) else {
+                throw CancellationError()
+            }
+            var records = recentDrops
+            let source = try UploadSource.read(saved)
+            records[index].originalFolderPath = records[index].sourcePath
+            records[index].sourcePath = saved.path
+            records[index].source = source
+            records[index].filename = filename
+            records[index].fileExtension = "zip"
+            records[index].byteSize = source.size
+            try saveHistory(records)
+        } catch {
+            try? FileManager.default.removeItem(at: saved)
+            throw error
+        }
     }
 
     /// Keep prepared metadata in the UI and persist it with the terminal state.
@@ -437,9 +476,61 @@ public final class DropPreferences: ObservableObject {
         recentDrops[index] = record
     }
 
+    public var failedDropSummary: String? {
+        var failed = 0
+        var bytes: Int64 = 0
+        for record in recentDrops where record.status == .failed {
+            failed += 1
+            if record.sourcePath != nil, history?.savedPayload(for: record) != nil {
+                bytes += record.source?.size ?? max(record.byteSize, 0)
+            }
+        }
+        guard failed > 0 else { return nil }
+        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        return bytes > 0 ? "\(failed) failed · \(size) saved" : "\(failed) failed"
+    }
+
+    /// Publish the result immediately. Only the writer touches the on-disk
+    /// journal. An intervening drop or Clear History can supersede this write.
+    public func finishDrop(_ result: DropRecord) async {
+        guard let history else { return addOrUpdateDrop(result) }
+        guard !historyLoadFailed,
+              let index = recentDrops.firstIndex(where: { $0.id == result.id && $0.status == .uploading }) else { return }
+        var record = result
+        if record.status == .delivered, let folder = record.originalFolderPath {
+            // The retry ZIP is about to go away. Show the original in Finder.
+            record.sourcePath = folder
+            record.originalFolderPath = nil
+            record.source = nil
+        }
+        record.redactSensitiveFields()
+        recentDrops[index] = record
+        if record.status == .delivered {
+            if history.savedPayload(for: result) != nil { pendingCleanup[result.id] = result }
+            recentDrops = DropHistory.retained(recentDrops)
+        }
+        journalRevision &+= 1
+        let revision = journalRevision
+        let records = recentDrops
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                journalWriter.async {
+                    continuation.resume(with: Result { try history.save(records) })
+                }
+            }
+            if revision == journalRevision {
+                historyError = nil
+                discardDeliveredCopies(in: history)
+            }
+        } catch {
+            guard revision == journalRevision else { return }
+            historyError = "Could not save Drops. \(error.localizedDescription)"
+        }
+    }
+
     public func addOrUpdateDrop(_ record: DropRecord) {
         var record = record
-        record.redactWebhookURL()
+        record.redactSensitiveFields()
         var records = recentDrops
         if let idx = records.firstIndex(where: { $0.id == record.id }) {
             records[idx] = record
@@ -448,7 +539,7 @@ public final class DropPreferences: ObservableObject {
         }
         persistChanges(records)
         if record.status == .delivered, historyError == nil {
-            history?.discardImage(id: record.id, sourcePath: record.sourcePath)
+            history?.discardPayload(for: record)
         }
     }
 
@@ -470,7 +561,7 @@ public final class DropPreferences: ObservableObject {
         do {
             try saveHistory(recentDrops.filter { $0.status == .uploading })
             for record in cleared {
-                history?.discardImage(id: record.id, sourcePath: record.sourcePath)
+                history?.discardPayload(for: record)
             }
         } catch {
             historyError = error.localizedDescription
@@ -487,13 +578,21 @@ public final class DropPreferences: ObservableObject {
         }
     }
 
+    private func discardDeliveredCopies(in history: DropHistory) {
+        for record in pendingCleanup.values { history.discardPayload(for: record) }
+        pendingCleanup.removeAll()
+    }
+
     private func saveHistory(_ records: [DropRecord]) throws {
         guard !historyLoadFailed else {
             throw DropUploadError.transportFailure(historyError ?? "Could not load Drops.")
         }
         let retained = DropHistory.retained(records)
         if let history {
-            try history.save(retained)
+            // Finder requires a durable acceptance result before returning from performDragOperation.
+            try journalWriter.sync { try history.save(retained) }
+            journalRevision &+= 1
+            discardDeliveredCopies(in: history)
             defaults.removeObject(forKey: Keys.recentDrops)
         } else {
             defaults.set(try JSONEncoder().encode(retained), forKey: Keys.recentDrops)

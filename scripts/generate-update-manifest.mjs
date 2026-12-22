@@ -6,8 +6,8 @@
  *   node scripts/generate-update-manifest.mjs \
  *     --version 0.2.1 \
  *     --archive path/to/Dropmunk_0.2.1_universal.app.tar.gz \
- *     --url https://github.com/aarondfrancis/os-drop/releases/download/v0.2.1/Dropmunk_0.2.1_universal.app.tar.gz \
- *     --dmg-url https://github.com/aarondfrancis/os-drop/releases/download/v0.2.1/Dropmunk_0.2.1_universal.dmg \
+ *     --url https://github.com/aarondfrancis/dropmunk/releases/download/v0.2.1/Dropmunk_0.2.1_universal.app.tar.gz \
+ *     --dmg-url https://github.com/aarondfrancis/dropmunk/releases/download/v0.2.1/Dropmunk_0.2.1_universal.dmg \
  *     --notes "Release notes" \
  *     --output path/to/latest.json
  */

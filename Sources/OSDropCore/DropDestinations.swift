@@ -149,9 +149,16 @@ struct DestinationCatalog: Codable {
     var webhooks: [WebhookConnection] = []
     // Optional so existing v1 catalogs decode without a migration.
     var storage: [S3Connection]?
+    // Signed-out accounts whose saved token still has to be removed from Keychain.
+    var pendingDeletions: [UUID]?
     var defaultID: DropDestinationID?
 
     var ids: [UUID] { accounts.map(\.id) + webhooks.map(\.id) + (storage ?? []).map(\.id) }
+
+    mutating func finishDeletion(of id: UUID) {
+        pendingDeletions?.removeAll { $0 == id }
+        if pendingDeletions?.isEmpty == true { pendingDeletions = nil }
+    }
 
     // If Keychain is locked, refer to the original OS Drop setting until the
     // migration can finish. Never copy that URL into the new catalog.
@@ -281,6 +288,15 @@ struct DestinationStore {
         guard !deferMigration else { return }
         migrateLegacyWebhookIfNeeded()
         if migrating { try? commit(catalog) }
+        for id in catalog.pendingDeletions ?? [] { try? deleteSignedOutToken(id) }
+    }
+
+    /// The ID stays in the catalog until Keychain confirms, so the next launch can try again.
+    private mutating func deleteSignedOutToken(_ id: UUID) throws {
+        if !catalog.ids.contains(id) { try write(nil, for: id) }
+        var updated = catalog
+        updated.finishDeletion(of: id)
+        try commit(updated)
     }
 
     mutating func recover(using history: DropHistory) throws -> URL {
@@ -402,6 +418,8 @@ struct DestinationStore {
         guard !token.isEmpty, let base = OAuthClient.normalizeBaseURL(account.baseURL),
               account.profile.isValid(for: base) else { throw DestinationError.invalidEndpoint }
         var updated = catalog
+        // A reused ID owns its new token. Don't delete it at the next launch.
+        updated.finishDeletion(of: account.id)
         let previous = updated.accounts.first { $0.id == account.id }
         if let index = updated.accounts.firstIndex(where: { $0.id == account.id }) {
             updated.accounts[index] = account
@@ -480,6 +498,7 @@ struct DestinationStore {
         // Sign-out must clear the local session even if the keychain is locked.
         if signOut {
             tokens[id] = nil
+            updated.pendingDeletions = (updated.pendingDeletions ?? []).filter { $0 != id } + [id]
             try commit(updated)
             if id == DestinationCatalog.legacyAccountID {
                 for key in ["accountName", "accountEmail", "userID", "workspaceName", "workspaceID",
@@ -487,7 +506,7 @@ struct DestinationStore {
                     defaults.removeObject(forKey: "osdrop." + key)
                 }
             }
-            try write(nil, for: id)
+            try deleteSignedOutToken(id)
         } else {
             try write(nil, for: id)
             webhooks[id] = nil

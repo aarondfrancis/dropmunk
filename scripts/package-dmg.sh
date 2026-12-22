@@ -2,7 +2,9 @@
 # Packages a signed Dropmunk.app into a styled macOS DMG with hidden support files.
 #
 # Usage:
-#   bash scripts/package-dmg.sh [--app <path>] [--output <path>] [--sign-identity <id>]
+#   bash scripts/package-dmg.sh [--app <path>] [--output <path>] [--sign-identity <id>] [--unstyled]
+#
+# --unstyled skips Finder automation, for checks that only need a valid image.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,6 +14,7 @@ BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 if [[ "$BUILD_DIR" != /* ]]; then BUILD_DIR="$ROOT/$BUILD_DIR"; fi
 APP_BUNDLE="$BUILD_DIR/Dropmunk.app"
 OUTPUT_DMG=""
+UNSTYLED=0
 SIGN_IDENTITY="${SIGN_IDENTITY:-${APPLE_SIGNING_IDENTITY:-}}"
 
 while [[ "$#" -gt 0 ]]; do
@@ -28,12 +31,21 @@ while [[ "$#" -gt 0 ]]; do
       SIGN_IDENTITY="$2"
       shift 2
       ;;
+    --unstyled)
+      UNSTYLED=1
+      shift
+      ;;
     *)
       echo "Unknown argument: $1" >&2
       exit 2
       ;;
   esac
 done
+
+if [[ "$UNSTYLED" == 1 && "${REQUIRE_STYLED_DMG:-0}" == 1 ]]; then
+  echo "error: --unstyled conflicts with REQUIRE_STYLED_DMG=1" >&2
+  exit 2
+fi
 
 if [[ ! -d "$APP_BUNDLE" ]]; then
   echo "error: app bundle not found at $APP_BUNDLE" >&2
@@ -93,13 +105,15 @@ hdiutil create \
   -size "${SIZE_MB}m" \
   "$RW_DMG" >/dev/null
 
-echo "▸ Mounting disk image to apply Finder layout..."
-attach_dmg "$RW_DMG" layout
+echo "▸ Mounting disk image..."
+if [[ "$UNSTYLED" == 1 ]]; then attach_dmg "$RW_DMG" write; else attach_dmg "$RW_DMG" layout; fi
 MOUNT_POINT="$DMG_MOUNT_POINT"
 
 # Identify the precise mounted disk even if another Dropmunk volume is open.
-sleep 1
-if osascript - "$MOUNT_POINT" <<'APPLESCRIPT'
+if [[ "$UNSTYLED" == 1 ]]; then
+  echo "▸ Skipping Finder layout."
+  touch "$MOUNT_POINT/.DS_Store"
+elif sleep 1; osascript - "$MOUNT_POINT" <<'APPLESCRIPT'
 on run argv
     set mountedFolder to POSIX file (item 1 of argv) as alias
     set artwork to POSIX file ((item 1 of argv) & "/.background/dmg-background.tiff") as alias

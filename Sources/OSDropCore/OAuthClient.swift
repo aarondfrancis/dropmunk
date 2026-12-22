@@ -177,6 +177,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
 }
 
 public final class OAuthClient: Sendable {
+    static let maxResponseBytes = 1 << 20
     private let session: URLSession
 
     public init(configuration: URLSessionConfiguration = .ephemeral) {
@@ -188,6 +189,34 @@ public final class OAuthClient: Sendable {
     }
 
     deinit { session.invalidateAndCancel() }
+
+    /// OAuth responses are small. Stop reading a server that sends more than the limit.
+    private func load(
+        _ request: URLRequest, failure: (String) -> OAuthClientError
+    ) async throws -> (Data, HTTPURLResponse) {
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else { throw failure("Invalid server response") }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < Self.maxResponseBytes else {
+                // A failure is described by its status, so a cut-off body is enough.
+                guard (200...299).contains(http.statusCode) else { break }
+                throw failure("The server’s response was too large.")
+            }
+            data.append(byte)
+        }
+        return (data, http)
+    }
+
+    /// Server text can contain anything. Only show error codes defined by OAuth.
+    private static func recognizedErrorCode(_ code: String?) -> String? {
+        let known: Set<String> = [
+            "access_denied", "invalid_client", "invalid_grant", "invalid_request", "invalid_scope", "server_error",
+            "temporarily_unavailable", "unauthorized_client", "unsupported_grant_type", "unsupported_response_type"
+        ]
+        return code.flatMap { known.contains($0) ? $0 : nil }
+    }
 
     private static func isLoopbackHost(_ rawHost: String) -> Bool {
         let bare = rawHost.lowercased()
@@ -282,15 +311,16 @@ public final class OAuthClient: Sendable {
 
     public func discover(baseURL: URL) async throws -> OAuthDiscoveryMetadata {
         let metaURL = baseURL.appendingPathComponent(".well-known/oauth-authorization-server")
-        let (data, response): (Data, URLResponse)
+        let (data, http): (Data, HTTPURLResponse)
         do {
-            (data, response) = try await session.data(from: metaURL)
+            (data, http) = try await load(URLRequest(url: metaURL), failure: OAuthClientError.discoveryFailed)
+        } catch let error as OAuthClientError {
+            throw error
         } catch {
             throw OAuthClientError.discoveryFailed(error.localizedDescription)
         }
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw OAuthClientError.discoveryFailed("HTTP \(code) at \(metaURL.path)")
+        guard (200...299).contains(http.statusCode) else {
+            throw OAuthClientError.discoveryFailed("HTTP \(http.statusCode) at \(metaURL.path)")
         }
         let metadata: OAuthDiscoveryMetadata
         do {
@@ -306,7 +336,7 @@ public final class OAuthClient: Sendable {
         guard let expected = normalizeBaseURL(baseURL.absoluteString),
               let actual = normalizeBaseURL(metadata.issuer),
               actual.absoluteString == expected.absoluteString else {
-            throw OAuthClientError.discoveryFailed("Issuer mismatch (\(metadata.issuer))")
+            throw OAuthClientError.discoveryFailed("Issuer mismatch")
         }
         for (name, raw) in [
             ("authorization_endpoint", metadata.authorizationEndpoint),
@@ -396,7 +426,9 @@ public final class OAuthClient: Sendable {
             throw OAuthClientError.discoveryFailed("Missing issuer in authorization callback")
         }
         if let err = callback.error {
-            throw OAuthClientError.authorizationDenied(err)
+            throw OAuthClientError.authorizationDenied(
+                Self.recognizedErrorCode(err) ?? "The server returned an unrecognized error."
+            )
         }
         guard let code = callback.code, !code.isEmpty else {
             throw OAuthClientError.tokenExchangeFailed("Missing authorization code")
@@ -425,7 +457,15 @@ public final class OAuthClient: Sendable {
                 if parentCancelled.get() {
                     throw CancellationError()
                 }
-                let granted = Set((tokenResponse.scope ?? "").split(whereSeparator: { $0.isWhitespace }).map(String.init))
+                guard !tokenResponse.accessToken.isEmpty,
+                      tokenResponse.tokenType?.caseInsensitiveCompare("Bearer") == .orderedSame else {
+                    throw OAuthClientError.tokenExchangeFailed("Unsupported token_type")
+                }
+                // The server contract requires scope. Never assume that an omitted value grants access.
+                guard let scope = tokenResponse.scope else {
+                    throw OAuthClientError.tokenExchangeFailed("The server didn’t report which permissions it granted.")
+                }
+                let granted = Set(scope.split(whereSeparator: { $0.isWhitespace }).map(String.init))
                 if !granted.contains("profile:read") {
                     throw OAuthClientError.missingProfilePermission
                 }
@@ -475,10 +515,7 @@ public final class OAuthClient: Sendable {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else {
-            throw OAuthClientError.accountFetchFailed("Invalid /api/me response")
-        }
+        let (data, http) = try await load(req, failure: OAuthClientError.accountFetchFailed)
         if http.statusCode == 401 {
             throw OAuthClientError.unauthorized
         }
@@ -525,10 +562,10 @@ public final class OAuthClient: Sendable {
             pairs.append(("client_id", clientID))
         }
         req.httpBody = Self.formEncodedBody(pairs)
-        guard let (_, response) = try? await session.data(for: req),
-              let http = response as? HTTPURLResponse else {
-            return false
-        }
+        // Only the status matters, so don't read the body.
+        guard let (bytes, response) = try? await session.bytes(for: req) else { return false }
+        bytes.task.cancel()
+        guard let http = response as? HTTPURLResponse else { return false }
         return (200...299).contains(http.statusCode)
     }
 
@@ -545,16 +582,17 @@ public final class OAuthClient: Sendable {
             "client_name": clientName,
             "redirect_uris": [redirectURI],
             // Servers can show this beside the connection.
-            "logo_uri": "https://raw.githubusercontent.com/aarondfrancis/os-drop/main/assets/icon.png"
+            "logo_uri": "https://raw.githubusercontent.com/aarondfrancis/dropmunk/main/assets/icon.png"
         ])
 
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw OAuthClientError.registrationFailed("HTTP \(code)")
+        let (data, http) = try await load(req, failure: OAuthClientError.registrationFailed)
+        guard (200...299).contains(http.statusCode) else {
+            throw OAuthClientError.registrationFailed("HTTP \(http.statusCode)")
         }
         struct RegResp: Decodable { let client_id: String }
-        let decoded = try JSONDecoder().decode(RegResp.self, from: data)
+        guard let decoded = try? JSONDecoder().decode(RegResp.self, from: data) else {
+            throw OAuthClientError.registrationFailed("Unexpected response format")
+        }
         return decoded.client_id
     }
 
@@ -567,6 +605,14 @@ public final class OAuthClient: Sendable {
             case accessToken = "access_token"
             case tokenType = "token_type"
             case scope
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            accessToken = try fields.decode(String.self, forKey: .accessToken)
+            // Keep the token when these are malformed so sign-in can revoke it before failing.
+            tokenType = try? fields.decode(String.self, forKey: .tokenType)
+            scope = try? fields.decode(String.self, forKey: .scope)
         }
     }
 
@@ -592,15 +638,14 @@ public final class OAuthClient: Sendable {
             ("code_verifier", verifier),
         ])
 
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let codeNum = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let msg = String(data: data.prefix(180), encoding: .utf8) ?? "HTTP \(codeNum)"
-            throw OAuthClientError.tokenExchangeFailed(msg)
+        let (data, http) = try await load(req, failure: OAuthClientError.tokenExchangeFailed)
+        guard (200...299).contains(http.statusCode) else {
+            struct Failure: Decodable { let error: String }
+            let code = Self.recognizedErrorCode((try? JSONDecoder().decode(Failure.self, from: data))?.error)
+            throw OAuthClientError.tokenExchangeFailed("HTTP \(http.statusCode)" + (code.map { " (\($0))" } ?? ""))
         }
-        let decoded = try JSONDecoder().decode(TokenExchangeResp.self, from: data)
-        guard !decoded.accessToken.isEmpty, let tokenType = decoded.tokenType, tokenType.caseInsensitiveCompare("Bearer") == .orderedSame else {
-            throw OAuthClientError.tokenExchangeFailed("Unsupported token_type")
+        guard let decoded = try? JSONDecoder().decode(TokenExchangeResp.self, from: data) else {
+            throw OAuthClientError.tokenExchangeFailed("Unexpected response format")
         }
         return decoded
     }

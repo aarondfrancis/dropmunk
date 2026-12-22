@@ -33,6 +33,7 @@ protocol MercuryWellInteractionDelegate: AnyObject {
     func mercuryViewDragExited(_ view: MercuryWellView)
     func mercuryViewDragEnded(_ view: MercuryWellView)
     func mercuryView(_ view: MercuryWellView, hoverChanged hovered: Bool)
+    func mercuryView(_ view: MercuryWellView, perform action: WellAction)
 }
 
 @MainActor
@@ -43,6 +44,8 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var pipelineState: MTLRenderPipelineState?
     private(set) var wallpaper: WallpaperFrame?
     private var placeholderTexture: MTLTexture?
+    private let makePipeline: @MainActor (MTLDevice) -> MTLRenderPipelineState?
+    private(set) var fallback: FallbackWell?
 
     // Target physics state
     var gravity: Float = 1.0 { didSet { requestStaticFrame() } }
@@ -82,17 +85,29 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var dragStartWindowOrigin: CGPoint?
     private var didDragWindow = false
 
-    init(frame: CGRect) {
-        let mtlDevice = MTLCreateSystemDefaultDevice()
-        super.init(frame: frame, device: mtlDevice)
+    private enum LastDrop { case none, sent, failed }
+    private var lastDrop = LastDrop.none
+    /// Without animation an error can't fade, so hold it as long as its message.
+    var errorHold: Duration = .seconds(4)
+    private var errorReset: Task<Void, Never>?
+
+    init(
+        frame: CGRect, metalDevice: MTLDevice? = MTLCreateSystemDefaultDevice(),
+        makePipeline: @escaping @MainActor (MTLDevice) -> MTLRenderPipelineState? = { MercuryWellView.defaultPipeline(device: $0) }
+    ) {
+        self.makePipeline = makePipeline
+        super.init(frame: frame, device: metalDevice)
         commonInit()
     }
 
     required init(coder: NSCoder) {
+        makePipeline = { MercuryWellView.defaultPipeline(device: $0) }
         super.init(coder: coder)
         self.device = MTLCreateSystemDefaultDevice()
         commonInit()
     }
+
+    deinit { errorReset?.cancel() }
 
     private func commonInit() {
         wantsLayer = true
@@ -107,6 +122,56 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
         registerForDraggedTypes([.fileURL, .tiff, .png])
         setupMetalPipeline()
+        if pipelineState == nil || commandQueue == nil { installFallback() }
+        setupAccessibility()
+    }
+
+    static func defaultPipeline(device: MTLDevice) -> MTLRenderPipelineState? {
+        pipeline(device: device, fromSource: false) ?? pipeline(device: device, fromSource: true)
+    }
+
+    private func installFallback() {
+        pipelineState = nil
+        let view = FallbackWell(frame: bounds)
+        view.autoresizingMask = [.width, .height]
+        view.artwork = { [weak self] in
+            guard let self else { return .zero }
+            let active = self.targetDrag > 0 || self.targetUpload > 0 || self.errorVal > 0
+            let offset = active ? SIMD2<Float>.zero : self.restingOffset
+            return self.bounds.offsetBy(dx: CGFloat(offset.x) * self.bounds.midX, dy: CGFloat(offset.y) * self.bounds.midY)
+        }
+        addSubview(view)
+        fallback = view
+    }
+
+    // MARK: - Accessibility
+
+    private func setupAccessibility() {
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Dropmunk")
+        setAccessibilityHelp("Opens Settings. Use the actions menu to choose files to send.")
+        setAccessibilityCustomActions([
+            NSAccessibilityCustomAction(name: "Choose Files…") { [weak self] in self?.request(.chooseFiles) ?? false },
+            NSAccessibilityCustomAction(name: "Open Settings") { [weak self] in self?.request(.openSettings) ?? false }
+        ])
+    }
+
+    private func request(_ action: WellAction) -> Bool {
+        guard let interactionDelegate else { return false }
+        interactionDelegate.mercuryView(self, perform: action)
+        return true
+    }
+
+    override func accessibilityPerformPress() -> Bool { request(.openSettings) }
+
+    override func accessibilityValue() -> Any? {
+        if targetUpload > 0 { return "Uploading, \(Int((targetProgress * 100).rounded()))%" }
+        switch lastDrop {
+        case .none: return "Ready"
+        case .sent: return "Last drop sent"
+        case .failed: return "Last drop failed"
+        }
     }
 
     private static func makePipelineState(device: MTLDevice, from library: MTLLibrary) -> MTLRenderPipelineState? {
@@ -165,7 +230,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private func setupMetalPipeline() {
         guard let device else { return }
         commandQueue = device.makeCommandQueue()
-        pipelineState = Self.pipeline(device: device, fromSource: false) ?? Self.pipeline(device: device, fromSource: true)
+        pipelineState = makePipeline(device)
         guard pipelineState != nil else {
             NSLog("OSDrop: Failed to create MercuryWell Metal render pipeline from all sources")
             return
@@ -203,8 +268,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         if active && targetUpload == 0 {
             // A new batch can start immediately after the last one's feedback.
             pulseVal = 0
-            errorVal = 0
-            sError = 0
+            clearError()
             // Moving an existing upload to a different display shouldn't replay the drop.
             sProgress = resuming ? targetProgress : 0
             tuckVal = isPresented && !reduceMotion && !resuming ? 1 : 0
@@ -217,9 +281,9 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
     func triggerSuccessPulse() {
         tuckVal = 0
-        errorVal = 0
-        sError = 0
-        pulseVal = reduceMotion ? 0 : 1.0
+        clearError()
+        lastDrop = .sent
+        pulseVal = reduceMotion || fallback != nil ? 0 : 1.0
         sProgress = 1
         targetUpload = 0.0
         updateFrameRateMode()
@@ -228,9 +292,26 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     func triggerErrorFlash() {
         tuckVal = 0
         pulseVal = 0
-        errorVal = reduceMotion ? 0 : 1.0
+        clearError()
+        errorVal = 1
+        lastDrop = .failed
         targetUpload = 0.0
+        if reduceMotion || fallback != nil {
+            errorReset = Task { [weak self, errorHold] in
+                do { try await Task.sleep(for: errorHold) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                self.clearError()
+                self.updateFrameRateMode()
+            }
+        }
         updateFrameRateMode()
+    }
+
+    private func clearError() {
+        errorReset?.cancel()
+        errorReset = nil
+        errorVal = 0
+        sError = 0
     }
 
     func setPresentation(visible: Bool, reduceMotion: Bool) {
@@ -244,13 +325,20 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             sWatching = 0
             tuckVal = 0
             pulseVal = 0
-            errorVal = 0
-            sError = 0
+            clearError()
         }
         updateFrameRateMode()
     }
 
     func requestStaticFrame() {
+        if let fallback {
+            fallback.state = .init(
+                active: targetDrag > 0, failed: errorVal > 0,
+                progress: targetUpload > 0 ? Double(targetProgress) : nil
+            )
+            fallback.needsDisplay = true
+            return
+        }
         if isPresented && isPaused { needsDisplay = true }
     }
 

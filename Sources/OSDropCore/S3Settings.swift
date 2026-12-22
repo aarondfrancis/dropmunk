@@ -99,6 +99,50 @@ public struct S3Settings: Codable, Equatable, Sendable {
         return result
     }
 
+    private static let version = 1
+
+    private enum CodingKeys: String, CodingKey {
+        case version, provider, region, endpoint, virtualHosted, bucket, prefix, accessKey, secretKey
+        case filename, afterUpload, expiry, publicBase
+    }
+
+    /// Where files go and which keys sign them must decode exactly. A preference this build
+    /// doesn't recognize falls back to the most private choice instead of hiding the credentials.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try values.decode(S3Provider.self, forKey: .provider)
+        region = try values.decode(String.self, forKey: .region)
+        endpoint = try values.decode(String.self, forKey: .endpoint)
+        virtualHosted = try values.decode(Bool.self, forKey: .virtualHosted)
+        bucket = try values.decode(String.self, forKey: .bucket)
+        prefix = try values.decode(String.self, forKey: .prefix)
+        accessKey = try values.decode(String.self, forKey: .accessKey)
+        secretKey = try values.decode(String.self, forKey: .secretKey)
+        filename = (try? values.decode(S3Filename.self, forKey: .filename)) ?? .randomized
+        afterUpload = (try? values.decode(S3Copy.self, forKey: .afterUpload)) ?? S3Copy.none
+        expiry = (try? values.decode(S3Expiry.self, forKey: .expiry)) ?? .quarterHour
+        publicBase = (try? values.decode(String.self, forKey: .publicBase)) ?? ""
+        if afterUpload == .publicLink, publicBase.isEmpty { afterUpload = .none }
+    }
+
+    /// Builds without versioning ignore the extra key, so downgrading keeps working.
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(Self.version, forKey: .version)
+        try values.encode(provider, forKey: .provider)
+        try values.encode(region, forKey: .region)
+        try values.encode(endpoint, forKey: .endpoint)
+        try values.encode(virtualHosted, forKey: .virtualHosted)
+        try values.encode(bucket, forKey: .bucket)
+        try values.encode(prefix, forKey: .prefix)
+        try values.encode(accessKey, forKey: .accessKey)
+        try values.encode(secretKey, forKey: .secretKey)
+        try values.encode(filename, forKey: .filename)
+        try values.encode(afterUpload, forKey: .afterUpload)
+        try values.encode(expiry, forKey: .expiry)
+        try values.encode(publicBase, forKey: .publicBase)
+    }
+
     var owner: DropAccount {
         DropAccount(email: "", workspace: folder, registration: DropDestination.fingerprint(accessKey),
                     userID: nil, workspaceID: nil)

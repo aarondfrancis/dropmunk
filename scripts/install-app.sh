@@ -79,16 +79,8 @@ guard renamex_np(args[1], args[2], UInt32(RENAME_SWAP)) == 0 else {
 ' "$staged" "$dest"
 }
 
-if running; then
-  echo "Quitting Dropmunk…"
-  osascript -e "tell application id \"$BUNDLE_ID\" to quit" || true
-  i=0
-  while running; do
-    i=$((i + 1))
-    [ "$i" -le 20 ] || { echo "error: Dropmunk didn't quit" >&2; exit 1; }
-    sleep 0.5
-  done
-fi
+# The app may ask about active uploads. Leave everything in place if it stays open.
+sh scripts/quit-app.sh
 
 if [ -d "$dest" ] && [ ! -L "$dest" ]; then
   keep_backup=1

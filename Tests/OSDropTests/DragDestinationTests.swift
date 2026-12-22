@@ -46,6 +46,7 @@ private final class DropTarget: MercuryWellInteractionDelegate {
     func mercuryViewDragExited(_ view: MercuryWellView) { events.append("exit") }
     func mercuryViewDragEnded(_ view: MercuryWellView) { events.append("end") }
     func mercuryView(_ view: MercuryWellView, hoverChanged hovered: Bool) {}
+    func mercuryView(_ view: MercuryWellView, perform action: WellAction) {}
 }
 
 final class DragDestinationTests: XCTestCase {

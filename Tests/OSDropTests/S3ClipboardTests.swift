@@ -63,4 +63,21 @@ final class S3ClipboardTests: XCTestCase {
         XCTAssertThrowsError(try S3Clipboard.copy(["valid", "../invalid"], settings: settings, action: .path, to: board))
         XCTAssertEqual(board.string(forType: .string), expected)
     }
+
+    @MainActor
+    func testOnlyTemporaryLinksAskClipboardManagersToForgetThem() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var settings = S3Settings()
+        settings.bucket = "photos"
+        settings.accessKey = "example"
+        settings.secretKey = "example"
+        settings.publicBase = "https://cdn.example.com"
+        for (action, hidden) in [(S3Copy.temporary, true), (.publicLink, false), (.path, false)] {
+            _ = try S3Clipboard.copy(["a.png", "b.png"], settings: settings, action: action, expiry: .hour, to: board)
+            XCTAssertEqual(board.pasteboardItems?.count, 1)
+            XCTAssertEqual(board.types?.contains(S3Clipboard.concealed), hidden, "\(action)")
+            XCTAssertEqual(board.string(forType: .string)?.split(separator: "\n").count, 2)
+        }
+    }
 }

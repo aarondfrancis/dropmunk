@@ -4,13 +4,6 @@ import OSDropCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, MercuryWellInteractionDelegate {
-    private struct PendingDrop {
-        let batchID: UUID
-        let job: QueuedDropJob
-        let displayID: CGDirectDisplayID
-        let isRetry: Bool
-    }
-
     private enum FileDrag: Equatable {
         case inactive
         case tracking
@@ -18,20 +11,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         case overWell(CGDirectDisplayID)
     }
 
-    private struct Rejection {
-        let job: QueuedDropJob
-        let message: String
-        let entireConnection: Bool
-
-        func blocks(_ other: QueuedDropJob) -> Bool {
-            guard job.auth == other.auth, let id = job.destinationID else { return false }
-            if entireConnection { return id.connectionID == other.destinationID?.connectionID }
-            return id == other.destinationID && job.endpointURL == other.endpointURL
-        }
-    }
-
     private weak var activePicker: DestinationPicker?
     var chooseDestination: @MainActor (DestinationPicker) -> DropDestinationID? = { $0.choose() }
+    /// Replaces the open panel in tests.
+    var chooseFiles: (@MainActor (@escaping @MainActor ([URL]) -> Void) -> Void)?
+    private var isChoosingFiles = false
+    var presentQuitAlert: ((NSAlert) -> NSApplication.ModalResponse)?
     private var welcomeWindow: WelcomeWindow?
     private let preferences: DropPreferences
     private let uploader: DropUploader
@@ -44,24 +29,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var uploadProgress = 0.0
     private var popoverAnchorPanel: PopoverAnchorPanel!
     private var statusItem: NSStatusItem?
-    private var popover: NSPopover!
+    private(set) var popover: NSPopover!
 
     private var dragMonitor: Any?
     private var inputMonitor: Any?
     private var localInputMonitor: Any?
     private let spaceTransition = SpaceTransition()
     private var screensAsleep = false
+    var fileDragBoard: @MainActor () -> NSPasteboard = { NSPasteboard(name: .drag) }
+    private var dragPoll = DragPasteboardPoll()
     private var lastDragPasteboardCount: Int = NSPasteboard(name: .drag).changeCount
     private var fileDrag = FileDrag.inactive
     private var dragReleaseCheck: Task<Void, Never>?
     private var isSystemFileDragActive: Bool { fileDrag != .inactive }
-    private var isUploading = false
-    private var activeJobID: UUID?
+    private let uploads: UploadQueue
     private var isRepositioningPopover = false
-    private var activeUploadTask: Task<Void, Never>?
-    private var pendingDropQueue: [PendingDrop] = []
-    private var hasActiveUploads: Bool { isUploading || !pendingDropQueue.isEmpty }
-
     override convenience init() {
         let preferences = DropPreferences(
             historyDirectory: URL.applicationSupportDirectory.appendingPathComponent("com.aarondfrancis.osdrop", isDirectory: true),
@@ -80,13 +62,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     ) {
         self.preferences = preferences
         self.uploader = uploader
+        self.uploads = UploadQueue(preferences: preferences, uploader: uploader)
         self.pasteboard = pasteboard
         self.makeWell = makeWell
         super.init()
         setupSpaceTransition()
+        configureUploads()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Task.detached(priority: .utility) { DropUploader.sweepStaging() }
         NSApp.setActivationPolicy(.accessory)
         NSApp.mainMenu = Self.makeMainMenu()
 
@@ -140,6 +125,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         window.makeKeyAndOrderFront(nil)
     }
 
+    /// Opening the app again is the way back to Settings without a pointer or menu bar icon.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard activePicker == nil, !isChoosingFiles else { return false }
+        if let welcomeWindow {
+            sender.activate()
+            welcomeWindow.makeKeyAndOrderFront(nil)
+        } else if let well = popoverWell ?? menuWell {
+            openSettings(at: well)
+        }
+        return false
+    }
+
+    /// Unlike a click on the well, this never closes Settings.
+    private func openSettings(at well: DisplayWell) {
+        guard let popover else { return }
+        if popover.isShown {
+            NSApp.activate()
+            popover.contentViewController?.view.window?.makeKeyAndOrderFront(nil)
+        } else {
+            showPopover(from: well.view, preferredEdge: preferredPopoverEdge(for: well.panel.frame, in: well.screen))
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         if notification.object as? NSWindow === welcomeWindow { welcomeWindow = nil }
     }
@@ -148,7 +156,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if settingsController.deferQuitDuringInstall(reply: { sender.reply(toApplicationShouldTerminate: $0) }) {
             return .terminateLater
         }
-        return .terminateNow
+        return uploads.requestQuit(choose: { self.confirmUploadQuit(sender) },
+                                   reply: { sender.reply(toApplicationShouldTerminate: $0) })
+    }
+
+    private func confirmUploadQuit(_ sender: NSApplication) -> UploadQueue.QuitChoice {
+        let alert = NSAlert()
+        alert.messageText = "Uploads are still in progress"
+        alert.informativeText = "Wait for them to finish or stop now and retry interrupted drops later."
+        alert.addButton(withTitle: "Finish Uploads and Quit")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Stop and Quit")
+        if presentQuitAlert == nil { sender.activate() }
+        switch presentQuitAlert?(alert) ?? alert.runModal() {
+        case .alertFirstButtonReturn: return .wait
+        case .alertThirdButtonReturn: return .stop
+        default: return .cancel
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -163,11 +187,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if let m = dragMonitor { NSEvent.removeMonitor(m) }
         if let m = inputMonitor { NSEvent.removeMonitor(m) }
         if let m = localInputMonitor { NSEvent.removeMonitor(m) }
-        activeUploadTask?.cancel()
-        activeUploadTask = nil
+        uploads.stop()
         settingsController.stopBackgroundTasks()
-        activeJobID = nil
-        pendingDropQueue.removeAll()
         preferences.markInFlightDropsInterrupted()
     }
 
@@ -218,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 }
             }
         }
-        if isUploading, uploadWell == nil {
+        if uploads.busy, uploadWell == nil {
             uploadWell = wells.first
             uploadWell?.view.setUploading(true, progress: uploadProgress, resuming: true)
         }
@@ -226,7 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         updateVisibility()
     }
 
-    private func setupPopover() {
+    func setupPopover() {
         settingsController.onLayoutChanged = { [weak self] in
             guard let self else { return }
             for well in self.wells where !well.isDragging {
@@ -259,9 +280,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             }
         }
         settingsController.hasActiveUploads = { [weak self] in
-            self?.hasActiveUploads ?? false
+            self?.uploads.busy ?? false
         }
-        settingsController.currentUpload = { [weak self] in self?.activeUploadTask }
+        settingsController.currentUpload = { [weak self] in self?.uploads.task }
+        settingsController.onChooseFiles = { [weak self] in
+            guard let self, let well = self.popoverWell ?? self.menuWell else { return }
+            self.mercuryView(well.view, perform: .chooseFiles)
+        }
         settingsController.onQuit = {
             NSApp.terminate(nil)
         }
@@ -492,7 +517,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
-    private func setupWorkspaceObservers() {
+    func setupWorkspaceObservers() {
         let wsnc = NSWorkspace.shared.notificationCenter
         wsnc.addObserver(self, selector: #selector(handleSpaceChange), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(handleSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
@@ -589,7 +614,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func setupInputMonitors() {
         dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDragged) { [weak self] event in
-            MainActor.assumeIsolated { self?.globalDragMoved(choosingDestination: event.modifierFlags.contains(.option)) }
+            MainActor.assumeIsolated {
+                self?.globalDragMoved(
+                    choosingDestination: event.modifierFlags.contains(.option), timestamp: event.timestamp
+                )
+            }
         }
         // Global monitors skip events delivered to this app. Also clear a cancelled
         // session on the next press if its source swallowed the release.
@@ -613,7 +642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
-    private func handleInput(_ event: NSEvent, global: Bool) {
+    func handleInput(_ event: NSEvent, global: Bool) {
         if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown {
             dismissQuickActions(except: !global && event.type == .leftMouseDown ? event.window : nil)
         }
@@ -626,6 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
         switch event.type {
         case .leftMouseDown, .leftMouseUp:
+            dragPoll.reset()
             if event.type == .leftMouseDown { wells.forEach { $0.hud.hideHover() } }
             globalDragEnded()
         case .gesture, .swipe:
@@ -657,10 +687,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         return true
     }
 
-    private func globalDragMoved(choosingDestination: Bool) {
+    func globalDragMoved(choosingDestination: Bool, timestamp: TimeInterval) {
         guard !screensAsleep, activePicker == nil else { return }
         if !isSystemFileDragActive {
-            let board = NSPasteboard(name: .drag)
+            guard dragPoll.shouldRead(at: timestamp) else { return }
+            let board = fileDragBoard()
             guard board.changeCount != lastDragPasteboardCount else { return }
             lastDragPasteboardCount = board.changeCount
             guard board.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
@@ -721,7 +752,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         fileDrag = .inactive
         dragReleaseCheck?.cancel()
         dragReleaseCheck = nil
-        lastDragPasteboardCount = NSPasteboard(name: .drag).changeCount
+        lastDragPasteboardCount = fileDragBoard().changeCount
         for well in wells {
             well.view.finishFileDrag()
             well.hud.hideHint()
@@ -792,6 +823,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     func mercuryViewDidRequestSettings(from view: MercuryWellView) {
         guard let well = well(for: view) else { return }
         togglePopover(from: view, preferredEdge: preferredPopoverEdge(for: well.panel.frame, in: well.screen))
+    }
+
+    func mercuryView(_ view: MercuryWellView, perform action: WellAction) {
+        guard activePicker == nil, !isChoosingFiles, let well = well(for: view) else { return }
+        switch action {
+        case .openSettings:
+            openSettings(at: well)
+        case .chooseFiles:
+            popover?.performClose(nil)
+            isChoosingFiles = true
+            let completion: @MainActor ([URL]) -> Void = { [weak self] urls in
+                guard let self else { return }
+                self.isChoosingFiles = false
+                // The display can disconnect while the panel is open.
+                guard !urls.isEmpty, let target = self.well(for: view) ?? self.menuWell else { return }
+                _ = self.mercuryView(target.view, didReceive: urls.map(DroppedFileItem.file))
+            }
+            if let chooseFiles { chooseFiles(completion) } else { showOpenPanel(completion) }
+        }
+    }
+
+    private func showOpenPanel(_ completion: @escaping @MainActor ([URL]) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Send"
+        panel.message = "Choose files or folders to send with Dropmunk."
+        NSApp.activate()
+        panel.begin { response in
+            MainActor.assumeIsolated { completion(response == .OK ? panel.urls : []) }
+        }
     }
 
     func mercuryViewDidBeginDragMove(_ view: MercuryWellView) {
@@ -945,12 +1007,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             guard !settingsController.installingUpdate else {
                 throw DropUploadError.transportFailure("Update in progress. Drop again after relaunch.")
             }
-            let jobs = try accept()
-            let batchID = UUID()
-            pendingDropQueue.append(contentsOf: jobs.map {
-                PendingDrop(batchID: batchID, job: $0, displayID: well.displayID, isRetry: isRetry)
-            })
-            drainNextUploadBatch()
+            guard !uploads.quitting else { throw DropUploadError.transportFailure("Dropmunk is quitting.") }
+            uploads.enqueue(.init(jobs: try accept(), displayID: well.displayID, isRetry: isRetry))
             return true
         } catch {
             well.view.triggerErrorFlash()
@@ -959,180 +1017,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
-    private func updateProgress(_ progress: Double) {
-        uploadProgress = progress
-        uploadWell?.view.setUploading(true, progress: progress)
+    private func configureUploads() {
+        uploads.started = { [weak self] id in
+            guard let self else { return }
+            self.uploadWell = self.wells.first { $0.displayID == id } ?? self.wells.first
+            self.uploadProgress = 0
+            self.uploadWell?.view.setUploading(true, progress: 0)
+        }
+        uploads.advanced = { [weak self] label, progress in
+            self?.uploadProgress = progress
+            self?.uploadWell?.view.setUploading(true, progress: progress)
+            self?.uploadWell?.showHUD(label, meta: "\(Int(round(progress * 100)))%", kind: .uploading)
+        }
+        uploads.rejected = { [weak self] error, job in self?.settingsController.reportRejectedUpload(error, job: job) }
+        uploads.completed = { [weak self] result in self?.showResult(result) }
     }
 
-    private func drainNextUploadBatch() {
-        guard !isUploading, let first = pendingDropQueue.first else { return }
-
-        // Keep one FIFO upload queue. Progress belongs to the display that accepted the drop.
-        let batch = pendingDropQueue.prefix {
-            $0.batchID == first.batchID
-        }.map(\.job)
-        pendingDropQueue.removeFirst(batch.count)
-        uploadWell = wells.first { $0.displayID == first.displayID } ?? wells.first
-
-        let totalCount = batch.count
-        let uploadStarted = CFAbsoluteTimeGetCurrent()
-        let batchHostLabel = preferences.destinations.count > 1
-            ? "\(first.job.destinationLabel) · \(first.job.hostLabel)" : first.job.hostLabel
-
-        isUploading = true
-        updateProgress(0.08)
-
-        activeUploadTask = Task { [weak self] in
-            guard let self else { return }
-            var succeeded = 0
-            var objectKeys: [String] = []
-            var lastError: String?
-            var haltedAuthFailures: [Rejection] = []
-
-            for (idx, job) in batch.enumerated() {
-                guard !Task.isCancelled else { return }
-                let changed = "Destination or account changed. Check settings and retry."
-                guard self.preferences.canStart(job) else {
-                    lastError = changed
-                    self.markDropFailed(jobID: job.id, detail: changed)
-                    continue
-                }
-                self.activeJobID = job.id
-                defer { self.activeJobID = nil }
-
-                // If an earlier item in this batch got 401/403 on the same endpoint/credentials, pause remaining items.
-                if let halted = haltedAuthFailures.first(where: { $0.blocks(job) }) {
-                    self.markDropFailed(jobID: job.id, detail: halted.message)
-                    continue
-                }
-
-                let name = job.displayFilename
-                let label = totalCount > 1 ? "[\(idx + 1)/\(totalCount)] \(name)" : name
-                self.uploadWell?.showHUD(label, meta: "0%", kind: .uploading)
-
-                do {
-                    let resp = try await self.uploader.uploadFile(
-                        at: job.sourceURL,
-                        displayFilenameOverride: job.displayFilename,
-                        endpointRaw: job.endpointURL,
-                        auth: job.auth,
-                        routeHeader: job.routeHeader,
-                        onPrepared: { @MainActor [weak self] filename, byteCount in
-                            // Archiving a folder can take long enough for the user to sign out.
-                            guard let self, self.activeJobID == job.id else { throw CancellationError() }
-                            try self.preferences.validatePreparedUpload(job, byteCount: byteCount)
-                            self.preferences.notePreparedPayload(id: job.id, filename: filename, byteCount: byteCount)
-                        }
-                    ) { [weak self] fileProgress in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.activeJobID == job.id else { return }
-                            let overall = (Double(idx) + fileProgress) / Double(totalCount)
-                            self.updateProgress(overall)
-                            let pct = Int(round(overall * 100))
-                            self.uploadWell?.showHUD(label, meta: "\(pct)%", kind: .uploading)
-                        }
-                    }
-
-                    succeeded += 1
-                    if let key = resp.objectKey { objectKeys.append(key) }
-                    self.markDropDelivered(jobID: job.id, response: resp)
-                } catch let uploadError as DropUploadError {
-                    let msg = uploadError.localizedDescription
-                    lastError = msg
-                    self.markDropFailed(jobID: job.id, detail: msg)
-                    self.settingsController.reportRejectedUpload(uploadError, job: job)
-                    switch uploadError {
-                    case .unauthorized(let isOAuth):
-                        haltedAuthFailures.append(Rejection(job: job, message: msg, entireConnection: isOAuth))
-                    case .insufficientScope:
-                        haltedAuthFailures.append(Rejection(job: job, message: msg, entireConnection: false))
-                    default:
-                        break
-                    }
-                } catch {
-                    let msg = error.localizedDescription
-                    lastError = msg
-                    self.markDropFailed(jobID: job.id, detail: msg)
-                }
-            }
-
-            // Pause any newly queued jobs that also share any rejected credentials.
-            if !haltedAuthFailures.isEmpty {
-                var remaining: [PendingDrop] = []
-                for pending in self.pendingDropQueue {
-                    let queued = pending.job
-                    if let halted = haltedAuthFailures.first(where: { $0.blocks(queued) }) {
-                        self.markDropFailed(jobID: queued.id, detail: halted.message)
-                    } else {
-                        remaining.append(pending)
+    private func showResult(_ result: UploadQueue.Result) {
+        defer { uploadWell = nil }
+        let job = result.first
+        let success = result.delivered == result.total
+        let host = preferences.destinations.count > 1 ? "\(job.destinationLabel) · \(job.hostLabel)" : job.hostLabel
+        var title = success ? "Upload successful" : result.error ?? "Upload failed"
+        var detail = result.total == 1 ? host : "\(result.total) files · \(host)"
+        if !success {
+            detail = result.delivered > 0 ? "\(result.delivered)/\(result.total) sent" : "Retry in Drops"
+        }
+        if case .s3(let settings) = job.auth, settings.afterUpload != .none, !result.keys.isEmpty {
+            do {
+                if let copied = try S3Clipboard.copyBatch(result, settings: settings, from: preferences, to: pasteboard) {
+                    title = copied
+                    if !success {
+                        detail = "Retry failed files in Drops"
+                    } else if settings.afterUpload == .temporary {
+                        detail = "Expires in \(settings.expiry.label)"
+                    } else if settings.afterUpload == .publicLink {
+                        detail = URL(string: settings.publicBase)?.host ?? detail
                     }
                 }
-                self.pendingDropQueue = remaining
+            } catch {
+                detail = "Couldn’t copy · See Drops"
             }
-
-            // Ensure even a 4ms localhost upload sweeps smoothly to 100% before firing the completion ripple
-            if succeeded == totalCount {
-                self.updateProgress(1)
-                let elapsed = CFAbsoluteTimeGetCurrent() - uploadStarted
-                if elapsed < 0.36 {
-                    try? await Task.sleep(nanoseconds: UInt64((0.36 - elapsed) * 1_000_000_000))
-                }
+        }
+        if preferences.historyError != nil { detail = "Couldn’t save history · Check delivery before retrying" }
+        if success {
+            uploadWell?.view.triggerSuccessPulse()
+            uploadWell?.showHUD(title, meta: detail, kind: .success)
+            if result.total == 1, !result.isRetry, job.authMode == .s3 {
+                offerQuickLinks(for: job)
             }
-
-            guard !Task.isCancelled else { return }
-            self.isUploading = false
-            self.activeUploadTask = nil
-
-            if succeeded == totalCount {
-                self.uploadWell?.view.triggerSuccessPulse()
-                let label = totalCount == 1 ? batchHostLabel : "\(totalCount) files · \(batchHostLabel)"
-                var title = "Upload successful"
-                var detail = label
-                if case .s3(let settings) = first.job.auth, settings.afterUpload != .none {
-                    do {
-                        guard objectKeys.count == totalCount, self.preferences.canStart(first.job) else {
-                            throw DestinationError.unavailable
-                        }
-                        title = try S3Clipboard.copy(
-                            objectKeys, settings: settings, action: settings.afterUpload, to: self.pasteboard
-                        )
-                        switch settings.afterUpload {
-                        case .temporary: detail = "Expires in \(settings.expiry.label)"
-                        case .publicLink: detail = URL(string: settings.publicBase)?.host ?? label
-                        default: break
-                        }
-                    } catch {
-                        detail = "Couldn’t copy · See Drops"
-                    }
-                }
-                self.uploadWell?.showHUD(title, meta: detail, kind: .success)
-                if totalCount == 1, !first.isRetry, first.job.authMode == .s3 {
-                    self.offerQuickLinks(for: first.job)
-                }
-            } else {
-                self.uploadWell?.view.triggerErrorFlash()
-                self.uploadWell?.showHUD(
-                    lastError ?? "Upload failed",
-                    meta: succeeded > 0 ? "\(succeeded)/\(totalCount) sent" : "Retry in Drops",
-                    kind: .error
-                )
-            }
-            self.uploadWell = nil
-
-            // Drain any files dropped while this batch was in flight
-            if !self.pendingDropQueue.isEmpty {
-                self.drainNextUploadBatch()
-            }
+        } else {
+            uploadWell?.view.triggerErrorFlash()
+            uploadWell?.showHUD(title, meta: detail, kind: .error)
         }
     }
 
     private func offerQuickLinks(for job: QueuedDropJob) {
-        guard let well = uploadWell, pendingDropQueue.isEmpty, !well.isDragging,
+        guard let well = uploadWell, !uploads.hasPending, !well.isDragging,
               !isSystemFileDragActive, activePicker == nil, popover?.isShown != true,
               !screensAsleep, !spaceTransition.isActive,
               let record = preferences.recentDrops.first(where: { $0.id == job.id }),
               let settings = preferences.storageForDeliveredDrop(record),
-              job.auth == .s3(settings) else { return }
+              preferences.canStart(job) else { return }
 
         well.hud.offerLinks(publicLink: settings.afterUpload == .publicLink,
                             visibleFrame: well.screen.visibleFrame) { [weak self, weak well] link in
@@ -1148,28 +1094,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 well.showHUD("Couldn’t copy link", meta: "See Drops", kind: .error)
             }
         }
-    }
-
-    private func markDropDelivered(jobID: UUID, response: UploadResponse) {
-        guard var record = preferences.recentDrops.first(where: { $0.id == jobID }) else { return }
-        if !response.displayFilename.isEmpty {
-            record.filename = response.displayFilename
-            let ext = URL(fileURLWithPath: response.displayFilename).pathExtension
-            if !ext.isEmpty {
-                record.fileExtension = ext.lowercased()
-            }
-        }
-        record.byteSize = response.byteCount
-        record.objectKey = response.objectKey
-        record.status = .delivered
-        record.statusDetail = nil
-        preferences.addOrUpdateDrop(record)
-    }
-
-    private func markDropFailed(jobID: UUID, detail: String) {
-        guard var record = preferences.recentDrops.first(where: { $0.id == jobID }) else { return }
-        record.status = .failed
-        record.statusDetail = detail
-        preferences.addOrUpdateDrop(record)
     }
 }

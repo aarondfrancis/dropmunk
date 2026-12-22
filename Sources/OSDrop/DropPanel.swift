@@ -6,8 +6,8 @@ import OSDropCore
 final class DropPanel: NSPanel {
     let mercuryView: MercuryWellView
 
-    init(frame: CGRect) {
-        self.mercuryView = MercuryWellView(frame: CGRect(origin: .zero, size: frame.size))
+    init(frame: CGRect, makeView: @MainActor (CGRect) -> MercuryWellView = { MercuryWellView(frame: $0) }) {
+        self.mercuryView = makeView(CGRect(origin: .zero, size: frame.size))
         super.init(
             contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -15,6 +15,7 @@ final class DropPanel: NSPanel {
             defer: false
         )
 
+        title = "Dropmunk"
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -220,7 +221,7 @@ struct WhisperPillView: View {
 final class WhisperHUDPanel: NSPanel {
     static let shadowInset: CGFloat = 24
     private let hosting: NSHostingView<WhisperPillView>
-    private var dismissal: Task<Void, Never>?
+    private(set) var dismissal: Task<Void, Never>?
     private(set) var quickActions: S3QuickActionsPanel?
     private(set) var current: (text: String, meta: String, kind: WhisperKind)?
     private var lastAnchorFrame: CGRect = .zero
@@ -255,7 +256,8 @@ final class WhisperHUDPanel: NSPanel {
         meta: String = "",
         kind: WhisperKind,
         anchoredTo panelFrame: CGRect,
-        corner: DropCorner
+        corner: DropCorner,
+        visibleFrame: CGRect? = nil
     ) {
         // A late tracking event must never replace upload feedback or cancel its timeout.
         if let current, !kind.canReplace(current.kind) { return }
@@ -286,7 +288,7 @@ final class WhisperHUDPanel: NSPanel {
                 : (panelFrame.maxY - pad + gap)
 
             // Clamp the visible pill (inset by `pad` on each side) inside the active display's visible frame.
-            if let vis = (NSScreen.screens.first(where: { $0.frame.intersects(panelFrame) }) ?? NSScreen.main)?.visibleFrame {
+            if let vis = visibleFrame ?? (NSScreen.screens.first(where: { $0.frame.intersects(panelFrame) }) ?? NSScreen.main)?.visibleFrame {
                 let margin: CGFloat = 12
                 let minX = vis.minX + margin - pad
                 let maxX = vis.maxX - margin - (size.width - pad)
@@ -323,15 +325,17 @@ final class WhisperHUDPanel: NSPanel {
         let panel = S3QuickActionsPanel(
             publicLink: publicLink, message: frame.insetBy(dx: Self.shadowInset, dy: Self.shadowInset),
             corner: corner, visibleFrame: visibleFrame,
-            hover: { [weak self] inside in
-                guard let self, self.quickActions != nil else { return }
-                self.scheduleDismissal(after: inside ? nil : .seconds(2))
-            }, copy: copy
+            hover: { [weak self] inside in self?.updateLinkHover(inside) }, copy: copy
         )
         quickActions = panel
         scheduleDismissal(after: .seconds(6))
         panel.alphaValue = alphaValue
         panel.orderFrontRegardless()
+    }
+
+    func updateLinkHover(_ inside: Bool) {
+        guard quickActions != nil else { return }
+        scheduleDismissal(after: inside ? nil : .seconds(2))
     }
 
     private func scheduleDismissal(after lifetime: Duration?) {

@@ -30,14 +30,23 @@ extension DropPreferences {
         for sourceURL: URL, displayFilename: String?, id: UUID, target: DropDestination,
         retry: DropRecord? = nil
     ) -> QueuedDropJob? {
-        guard let auth = credentials(for: target) else { return nil }
+        guard var auth = credentials(for: target) else { return nil }
+        if case .s3(var settings) = auth, let naming = retry?.naming {
+            settings.filename = naming
+            auth = .s3(settings)
+        }
         // No header is itself a recorded Auto route. Do not substitute a newly selected route.
-        return QueuedDropJob(
-            id: id, sourceURL: sourceURL, displayFilename: displayFilename, endpointURL: target.endpoint,
+        let job = QueuedDropJob(
+            id: id, sourceURL: sourceURL, source: retry?.source, acceptedAt: retry?.timestamp ?? .now,
+            displayFilename: displayFilename, endpointURL: target.endpoint,
             auth: auth, routeHeader: retry == nil ? target.routeHeader : retry?.routeHeader,
             destinationLabel: retry?.routeLabel ?? target.name, hostLabel: target.source,
             authMode: target.authMode, destinationID: target.id, maxBytes: target.maxBytes, account: target.account
         )
+        if case .s3 = auth {
+            guard let key = job.objectKey, retry?.objectKey == nil || retry?.objectKey == key else { return nil }
+        }
+        return job
     }
 
     private func matchesOwner(_ owner: DropAccount?, of target: DropDestination) -> Bool {
@@ -51,8 +60,18 @@ extension DropPreferences {
     /// connection before staging and again before sending the prepared payload.
     public func canStart(_ job: QueuedDropJob) -> Bool {
         guard let id = job.destinationID, let target = destination(id) else { return false }
-        return target.authMode == job.authMode && target.endpoint == job.endpointURL &&
-            matchesOwner(job.account, of: target) && credentials(for: target) == job.auth
+        guard target.authMode == job.authMode, target.endpoint == job.endpointURL,
+              matchesOwner(job.account, of: target), let current = credentials(for: target) else { return false }
+        if case .s3(let saved) = job.auth, case .s3(let now) = current {
+            return saved.region == now.region && saved.folder == now.folder &&
+                saved.accessKey == now.accessKey && saved.secretKey == now.secretKey
+        }
+        return current == job.auth
+    }
+
+    public func validateBeforeStaging(_ job: QueuedDropJob) throws {
+        guard let source = job.source else { throw WebhookSignerError.unreadableFile(job.sourceURL) }
+        try validatePreparedUpload(job, byteCount: source.directory ? 0 : source.size)
     }
 
     public func validatePreparedUpload(_ job: QueuedDropJob, byteCount: Int64) throws {

@@ -4,8 +4,8 @@ import Foundation
 extension AppUpdater {
     /// Dropmunk ships a single, self-contained app with regular files and directories.
     /// The release workflow validates its archive with this same code.
-    static func extractArchive(_ archive: URL, to destination: URL) throws -> URL {
-        let listing = try runProcess("/usr/bin/tar", arguments: ["--numeric-owner", "-tvzf", archive.path])
+    static func extractArchive(_ archive: URL, to destination: URL) async throws -> URL {
+        let listing = try await runTool("/usr/bin/tar", arguments: ["--numeric-owner", "-tvzf", archive.path])
         guard listing.status == 0, !listing.truncated, !listing.stdout.isEmpty else {
             throw AppUpdaterError.extractionFailed("Could not read a complete archive listing.")
         }
@@ -28,7 +28,7 @@ extension AppUpdater {
         try FileManager.default.createDirectory(
             at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
         )
-        let result = try runProcess("/usr/bin/tar", arguments: [
+        let result = try await runTool("/usr/bin/tar", arguments: [
             "--no-same-owner", "--no-same-permissions", "--no-mac-metadata",
             "-xzf", archive.path, "-C", destination.path
         ])
@@ -56,6 +56,32 @@ extension AppUpdater {
     /// finishes launching. Older releases already write this marker.
     public static func installingProcessID(for app: URL) -> pid_t? {
         let marker = installMarker(for: app)
+        guard let pid = markerProcessID(marker), !isAbandoned(marker, pid: pid) else { return nil }
+        return pid
+    }
+
+    /// The writer must have started before its marker. A live process that started
+    /// later has only reused the PID. Comparing against the file's date keeps the
+    /// marker readable by older releases and the shell installer.
+    private static func isAbandoned(_ marker: URL, pid: pid_t) -> Bool {
+        if kill(pid, 0) != 0, errno == ESRCH { return true }
+        guard let started = processStartDate(pid),
+              let written = try? FileManager.default.attributesOfItem(atPath: marker.path)[.modificationDate] as? Date
+        else { return false }
+        // Some volumes store whole seconds.
+        return started.timeIntervalSince(written) > 2
+    }
+
+    private static func processStartDate(_ pid: pid_t) -> Date? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var name = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&name, u_int(name.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
+        let start = info.kp_proc.p_un.__p_starttime
+        return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
+    }
+
+    private static func markerProcessID(_ marker: URL) -> pid_t? {
         guard let values = try? marker.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               values.isRegularFile == true, let size = values.fileSize, (1...32).contains(size),
               let raw = try? String(contentsOf: marker, encoding: .utf8),
@@ -68,7 +94,7 @@ extension AppUpdater {
     static func atomicSwapApp(
         extractedApp: URL,
         destination: URL,
-        verifyStaged: @Sendable (URL) throws -> Void,
+        verifyStaged: @Sendable (URL) async throws -> Void,
         exchangeApps: @Sendable (URL, URL) throws -> Void = { try exchange($0, $1) },
         launch: @Sendable (URL) async throws -> Void
     ) async throws {
@@ -86,8 +112,7 @@ extension AppUpdater {
         defer { close(descriptor) }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw busy }
         if fm.fileExists(atPath: lockURL.path) {
-            guard let pid = installingProcessID(for: destination),
-                  kill(pid, 0) != 0, errno == ESRCH else { throw busy }
+            guard let pid = markerProcessID(lockURL), isAbandoned(lockURL, pid: pid) else { throw busy }
             try fm.removeItem(at: lockURL)
         }
         try Data("\(getpid())\n".utf8).write(to: lockURL, options: .withoutOverwriting)
@@ -98,11 +123,11 @@ extension AppUpdater {
         var retainBackup = false
         defer { if !retainBackup { try? fm.removeItem(at: staging) } }
         let staged = staging.appendingPathComponent(name, isDirectory: true)
-        let copy = try runProcess("/usr/bin/ditto", arguments: [extractedApp.path, staged.path])
+        let copy = try await runTool("/usr/bin/ditto", arguments: [extractedApp.path, staged.path])
         guard copy.status == 0 else {
             throw AppUpdaterError.installFailed("Could not stage the update in \(parent.path). Use the DMG to update manually.")
         }
-        try verifyStaged(staged)
+        try await verifyStaged(staged)
         try Task.checkCancellation()
         try exchangeApps(staged, destination)
         do {

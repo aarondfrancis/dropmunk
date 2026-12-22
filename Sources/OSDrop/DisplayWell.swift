@@ -16,6 +16,7 @@ final class DisplayWell: ObservableObject {
     var isVisible = false
     var isDragging = false
     var layoutID: UUID?
+    var announce: @MainActor (String) -> Void = { AccessibilityAnnouncement.post($0) }
     @Published private(set) var wallpaperState: WallpaperState = .glass
 
     private let wallpaperSource: @MainActor (NSScreen) -> WallpaperSource?
@@ -30,7 +31,8 @@ final class DisplayWell: ObservableObject {
     init(
         displayID: CGDirectDisplayID, screen: NSScreen, preferences: DropPreferences,
         wallpaperSource: @escaping @MainActor (NSScreen) -> WallpaperSource? = { WallpaperSource.current(on: $0) },
-        loader: any WallpaperLoading = WallpaperLoader()
+        loader: any WallpaperLoading = WallpaperLoader(),
+        makeView: @MainActor (CGRect) -> MercuryWellView = { MercuryWellView(frame: $0) }
     ) {
         self.displayID = displayID
         self.screen = screen
@@ -38,7 +40,7 @@ final class DisplayWell: ObservableObject {
         self.loader = loader
         panel = DropPanel(frame: preferences.windowFrame(
             displayID: displayID, screenFrame: screen.frame, visibleFrame: screen.visibleFrame
-        ))
+        ), makeView: makeView)
         view.desktopBounds = screen.visibleFrame
     }
 
@@ -102,7 +104,13 @@ final class DisplayWell: ObservableObject {
     }
 
     func showHUD(_ text: String, meta: String = "", kind: WhisperKind) {
-        hud.show(text: text, meta: meta, kind: kind, anchoredTo: panel.frame, corner: corner)
+        hud.show(
+            text: text, meta: meta, kind: kind, anchoredTo: panel.frame, corner: corner, visibleFrame: screen.visibleFrame
+        )
+        // Each result is shown once. Hints and progress stay quiet.
+        if kind == .success || kind == .error {
+            announce(meta.isEmpty ? text : "\(text). \(meta)")
+        }
     }
 
     func remove() {

@@ -22,7 +22,7 @@ enum PopoverTheme {
     static let textSecondary = DropmunkBrand.quiet.opacity(0.73)
     static let textValue = DropmunkBrand.quiet.opacity(0.86)
     static let textSubtle = DropmunkBrand.quiet.opacity(0.66)
-    static let textFooter = DropmunkBrand.quiet.opacity(0.59)
+    static let textFooter = DropmunkBrand.quiet.opacity(0.68)
 
     static let guideAmber = Color(red: 240 / 255, green: 176 / 255, blue: 58 / 255)
 }
@@ -35,7 +35,7 @@ struct SettingsPopoverView: View {
     @ObservedObject private var well: DisplayWell
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var confirmClearSavedImages = false
+    @State private var confirmClearSavedCopies = false
     @State private var confirmHistoryRecovery = false
 
     private static let isoFractionalFormatter: ISO8601DateFormatter = {
@@ -154,7 +154,8 @@ struct SettingsPopoverView: View {
         MacSegmentedControl(
             items: SettingsController.Tab.allCases,
             selection: $controller.selectedTab,
-            style: .topBar
+            style: .topBar,
+            name: "Settings sections"
         ) { tab in
             HStack(spacing: 4) {
                 Text(tab.rawValue)
@@ -168,6 +169,8 @@ struct SettingsPopoverView: View {
                     Circle()
                         .fill(DropmunkBrand.amber)
                         .frame(width: 5, height: 5)
+                        .accessibilityElement()
+                        .accessibilityLabel("Update available")
                 }
             }
         }
@@ -251,24 +254,26 @@ struct SettingsPopoverView: View {
                         }
 
                         HStack {
+                            if let summary = prefs.failedDropSummary {
+                                Text(summary).font(.caption).foregroundStyle(PopoverTheme.textSecondary)
+                            }
                             Spacer()
                             Button("Clear History") {
-                                if prefs.recentDrops.contains(where: { prefs.savedRetryImage(for: $0) != nil }) {
-                                    confirmClearSavedImages = true
+                                if prefs.recentDrops.contains(where: { prefs.savedRetryPayload(for: $0) != nil }) {
+                                    confirmClearSavedCopies = true
                                 } else {
                                     prefs.clearHistory()
                                 }
                             }
-                            .alert("Clear history and saved images?", isPresented: $confirmClearSavedImages) {
+                            .alert("Clear history and saved copies?", isPresented: $confirmClearSavedCopies) {
                                 Button("Cancel", role: .cancel) {}
                                 Button("Clear History", role: .destructive) { prefs.clearHistory() }
                             } message: {
-                                Text("This deletes the local copies of failed image drops. Active drops and original files are kept.")
+                                Text("This deletes the saved images and ZIPs for failed drops. Active drops and original files are kept.")
                             }
                             .disabled(!prefs.recentDrops.contains { $0.status != .uploading })
-                            .help("Clear completed and failed drops, including saved retry images")
+                            .help("Clear completed and failed drops, including saved retry copies")
                             .buttonStyle(.plain)
-                            .focusEffectDisabled()
                             .font(.system(size: 11))
                             .foregroundStyle(PopoverTheme.textSecondary)
                         }
@@ -355,8 +360,8 @@ struct SettingsPopoverView: View {
             }
         }
         .contextMenu {
-            if let image = prefs.savedRetryImage(for: drop) {
-                Button("Show Saved Image in Finder") {
+            if let image = prefs.savedRetryPayload(for: drop) {
+                Button("Show Saved Copy in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([image])
                 }
             }
@@ -405,7 +410,8 @@ struct SettingsPopoverView: View {
                                 MacSegmentedControl(
                                     items: BackdropMode.allCases,
                                     selection: $prefs.backdropMode,
-                                    style: .control
+                                    style: .control,
+                                    name: "Blend"
                                 ) { mode in
                                     Text(mode.title)
                                 }
@@ -426,7 +432,6 @@ struct SettingsPopoverView: View {
                             if prefs.backdropMode == .wallpaper && well.wallpaperState == .unavailable {
                                 Button("Retry Wallpaper") { controller.onRetryWallpaper?(well) }
                                     .buttonStyle(.plain)
-                                    .focusEffectDisabled()
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(DropmunkBrand.quiet)
                                     .padding(.leading, 96)
@@ -457,6 +462,7 @@ struct SettingsPopoverView: View {
                         .toggleStyle(.switch)
                         .tint(DropmunkBrand.control)
                         .controlSize(.small)
+                        .accessibilityLabel("Float when dragging")
                         .onChange(of: prefs.windowLayer) { _, _ in
                             controller.onWindowLayerChanged?()
                         }
@@ -520,8 +526,9 @@ struct SettingsPopoverView: View {
                             Text("Show Menu Bar Icon")
                                 .font(.system(size: 13))
                                 .foregroundStyle(PopoverTheme.textRow)
+                                .accessibilityHidden(true)
                             Spacer()
-                            Toggle("", isOn: $prefs.showMenuBarIcon)
+                            Toggle("Show Menu Bar Icon", isOn: $prefs.showMenuBarIcon)
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                                 .tint(DropmunkBrand.control)
@@ -540,8 +547,9 @@ struct SettingsPopoverView: View {
                                 Text("Launch at Login")
                                     .font(.system(size: 13))
                                     .foregroundStyle(PopoverTheme.textRow)
+                                    .accessibilityHidden(true)
                                 Spacer()
-                                Toggle("", isOn: Binding(
+                                Toggle("Launch at Login", isOn: Binding(
                                     get: { controller.launchAtLogin },
                                     set: { controller.setLaunchAtLogin($0) }
                                 ))
@@ -619,7 +627,6 @@ struct SettingsPopoverView: View {
                                     )
                             }
                             .buttonStyle(.plain)
-                            .focusEffectDisabled()
                             .disabled(controller.checkingForUpdates || controller.installingUpdate)
                         }
                         .padding(12)
@@ -640,7 +647,8 @@ struct SettingsPopoverView: View {
                                         Button {
                                             controller.installAvailableUpdate()
                                         } label: {
-                                            Text(controller.installingUpdate ? "Installing…" : "Install v\(targetVer) & Relaunch")
+                                            Text(controller.quittingAfterUpdate ? "Finishing update, then quitting…" :
+                                                 controller.installingUpdate ? "Installing…" : "Install v\(targetVer) & Relaunch")
                                                 .font(.system(size: 12.5, weight: .semibold))
                                                 .foregroundStyle(DropmunkBrand.onAmber)
                                                 .frame(maxWidth: .infinity)
@@ -661,7 +669,6 @@ struct SettingsPopoverView: View {
                                                 )
                                         }
                                         .buttonStyle(.plain)
-                                        .focusEffectDisabled()
                                         .disabled(controller.installingUpdate || controller.checkingForUpdates)
 
                                         if controller.updateInfo?.dmgURL != nil {
@@ -669,7 +676,6 @@ struct SettingsPopoverView: View {
                                                 controller.openUpdateDMG()
                                             }
                                             .buttonStyle(.plain)
-                                            .focusEffectDisabled()
                                             .font(.system(size: 12))
                                             .foregroundStyle(DropmunkBrand.quiet)
                                             .disabled(controller.installingUpdate)
@@ -745,12 +751,11 @@ struct SettingsPopoverView: View {
                         .foregroundStyle(PopoverTheme.textFooter)
                     Spacer()
                     Button("Releases ↗") {
-                        if let url = URL(string: "https://github.com/aarondfrancis/os-drop/releases") {
+                        if let url = URL(string: AppUpdater.repositoryURL + "/releases") {
                             NSWorkspace.shared.open(url)
                         }
                     }
                     .buttonStyle(.plain)
-                    .focusEffectDisabled()
                     .font(.system(size: 11))
                     .foregroundStyle(DropmunkBrand.quiet)
                 }
@@ -837,13 +842,15 @@ struct SettingsPopoverView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(PopoverTheme.textRow)
                 .frame(width: 86, alignment: .leading)
+                .accessibilityHidden(true)
 
-            MacSlider(value: value, range: range, step: step, isApplied: isApplied, onChange: onChange)
+            MacSlider(title: title, formatted: isApplied ? formatted : "Custom position", value: value, range: range, step: step, isApplied: isApplied, onChange: onChange)
 
             Text(isApplied ? formatted : "—")
                 .font(.system(size: 11).monospacedDigit())
                 .foregroundStyle(PopoverTheme.textValue)
                 .frame(width: 40, alignment: .trailing)
+                .accessibilityHidden(true)
         }
         .padding(.horizontal, 10)
         .frame(height: 32)
@@ -858,16 +865,24 @@ struct SettingsPopoverView: View {
                 .frame(height: 1)
 
             HStack(spacing: 8) {
-                Text("Drag the well anywhere to move it")
-                    .font(.system(size: 11))
-                    .foregroundStyle(PopoverTheme.textFooter)
-                    .lineLimit(1)
+                if controller.selectedTab == .recent {
+                    Button("Choose Files…") { controller.onChooseFiles?() }
+                        .keyboardShortcut("o")
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(PopoverTheme.textPrimary)
+                        .disabled(controller.installingUpdate)
+                } else {
+                    Text("Drag the well anywhere to move it")
+                        .font(.system(size: 11))
+                        .foregroundStyle(PopoverTheme.textFooter)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 4)
                 Button("Quit") {
                     controller.onQuit?()
                 }
                 .buttonStyle(.plain)
-                .focusEffectDisabled()
                 .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(Color.white.opacity(0.75))
             }
@@ -965,7 +980,7 @@ private struct ProportionalSegmentedLayout: Layout {
     }
 }
 
-private struct MacSegmentedControl<Item: Identifiable & Equatable, Label: View>: View {
+struct MacSegmentedControl<Item: Identifiable & Equatable, Label: View>: View {
     enum Style {
         case topBar
         case control
@@ -980,6 +995,7 @@ private struct MacSegmentedControl<Item: Identifiable & Equatable, Label: View>:
     let items: [Item]
     @Binding var selection: Item
     let style: Style
+    let name: String
     @ViewBuilder let label: (Item) -> Label
 
     @ViewBuilder
@@ -1022,7 +1038,7 @@ private struct MacSegmentedControl<Item: Identifiable & Equatable, Label: View>:
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .focusEffectDisabled()
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
     }
@@ -1049,10 +1065,14 @@ private struct MacSegmentedControl<Item: Identifiable & Equatable, Label: View>:
             RoundedRectangle(cornerRadius: 7)
                 .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.5)
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(name)
     }
 }
 
-private struct MacSlider: View {
+struct MacSlider: View {
+    let title: String
+    let formatted: String
     @Binding var value: Double
     let range: ClosedRange<Double>
     let step: Double
@@ -1095,17 +1115,39 @@ private struct MacSlider: View {
                     .onChanged { gesture in
                         let rawFrac = Double(min(1, max(0, (gesture.location.x - thumbDiameter / 2) / travel)))
                         let rawVal = range.lowerBound + rawFrac * (range.upperBound - range.lowerBound)
-                        let snapped = (rawVal / step).rounded() * step
-                        let clamped = min(range.upperBound, max(range.lowerBound, snapped))
-                        // Pressing the current inset also snaps a manually placed well.
-                        if !isApplied || abs(clamped - value) > 1e-6 {
-                            value = clamped
-                            onChange()
-                        }
+                        set(rawVal)
                     }
             )
         }
         .frame(height: 20)
+        // Like a native slider, take focus only when keyboard navigation is on.
+        .focusable(interactions: .activate)
+        .onKeyPress(keys: [.leftArrow, .downArrow, .rightArrow, .upArrow], phases: [.down, .repeat]) { press in
+            move(by: press.key == .rightArrow || press.key == .upArrow ? 1 : -1)
+            return .handled
+        }
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { value }, set: { set($0) }), in: range) { Text(title) }
+                .accessibilityValue(formatted)
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: move(by: 1)
+                    case .decrement: move(by: -1)
+                    @unknown default: break
+                    }
+                }
+        }
+    }
+
+    func move(by steps: Double) { set(value + steps * step) }
+
+    private func set(_ raw: Double) {
+        let snapped = (raw / step).rounded() * step
+        let clamped = min(range.upperBound, max(range.lowerBound, snapped))
+        // Setting the current inset also snaps a manually placed well.
+        guard !isApplied || abs(clamped - value) > 1e-6 else { return }
+        value = clamped
+        onChange()
     }
 }
 
@@ -1259,6 +1301,7 @@ private struct AppearanceDesktopPreview: View {
                             )
                     }
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
 
                     // For a custom position, wrap its nearest snap target around the preview.
                     ForEach(DropCorner.allCases) { targetCorner in
@@ -1329,7 +1372,6 @@ private struct CornerTargetButton: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .focusEffectDisabled()
         .onHover { isHovering in
             hovered = isHovering
             if isHovering && !pushedCursor {
@@ -1348,6 +1390,7 @@ private struct CornerTargetButton: View {
             }
         }
         .help("Move to \(label)")
+        .accessibilityLabel("Move to \(label)")
     }
 }
 
@@ -1454,8 +1497,9 @@ private struct MarkdownReleaseNotesView: View, Equatable {
         for match in matches.reversed() {
             guard let range = Range(match.range(at: 1), in: out) else { continue }
             let url = String(out[range])
-            let shortLabel = url
-                .replacingOccurrences(of: "https://github.com/aarondfrancis/os-drop/", with: "")
+            // Published release notes can still link to the original repository name.
+            let prefixes = [AppUpdater.repositoryURL + "/", "https://github.com/aarondfrancis/os-drop/"]
+            let shortLabel = prefixes.first(where: url.hasPrefix).map { String(url.dropFirst($0.count)) } ?? url
             out.replaceSubrange(range, with: "[\(shortLabel)](\(url))")
         }
         return out

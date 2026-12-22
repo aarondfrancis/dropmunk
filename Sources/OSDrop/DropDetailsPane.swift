@@ -5,6 +5,7 @@ import OSDropCore
 struct DropDetailsPane: View {
     @ObservedObject var controller: SettingsController
     let record: DropRecord
+    var board: NSPasteboard = .general
     let back: () -> Void
 
     @State private var localFile: URL?
@@ -35,7 +36,7 @@ struct DropDetailsPane: View {
                     if record.status == .failed {
                         failure
                     } else if record.status == .delivered, record.authMode == .s3 {
-                        S3ShareActions(prefs: controller.preferences, record: record)
+                        S3ShareActions(prefs: controller.preferences, record: record, board: board)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

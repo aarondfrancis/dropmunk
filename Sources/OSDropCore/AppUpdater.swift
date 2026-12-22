@@ -286,8 +286,8 @@ public enum AppUpdaterError: LocalizedError, Equatable, Sendable {
 /// macOS code signature, bundle ID, and Team ID, swaps the `.app` bundle atomically
 /// beside the running copy, and relaunches.
 public actor AppUpdater {
-    public static let defaultManifestURL =
-        "https://github.com/aarondfrancis/os-drop/releases/latest/download/latest.json"
+    public static let repositoryURL = "https://github.com/aarondfrancis/dropmunk"
+    public static let defaultManifestURL = repositoryURL + "/releases/latest/download/latest.json"
     public static let updateURLEnvKey = "OS_DROP_UPDATE_URL"
     public static let expectedBundleID = "com.aarondfrancis.osdrop"
     public static let maxManifestBytes: Int = 1024 * 1024
@@ -299,10 +299,27 @@ public actor AppUpdater {
     private let currentExecutableProvider: @Sendable () -> URL
     private let manifestURLProvider: @Sendable () -> (url: String, allowLocalhostHTTP: Bool)
     private let expectedBundleID: String
-    private let session: URLSession
+    private let environment: Environment
+    private let manifestSession: URLSession
+    private let downloadSession: URLSession
 
     private var cachedInfo: UpdateInfo?
     private var installing = false
+
+    /// Limits and system access that tests replace with small, isolated versions.
+    struct Environment: Sendable {
+        var idleTimeout: TimeInterval = 30
+        var manifestTimeout: TimeInterval = 300
+        /// The idle timeout catches stalled downloads. This only bounds endless ones:
+        /// a maximum-size archive still finishes at about 200 kbps.
+        var downloadTimeout: TimeInterval = 6 * 60 * 60
+        var maxArchiveBytes: Int64 = AppUpdater.maxArchiveBytes
+        var temporaryDirectory: URL = FileManager.default.temporaryDirectory
+        var writeArchive: @Sendable (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }
+        var codesign: Codesign = { try await AppUpdater.runTool("/usr/bin/codesign", arguments: $0) }
+    }
+
+    typealias Codesign = @Sendable (_ arguments: [String]) async throws -> ProcessResult
 
     public init(
         currentVersionProvider: @escaping @Sendable () -> String = { AppUpdater.bundleShortVersion() },
@@ -311,22 +328,50 @@ public actor AppUpdater {
         expectedBundleID: String = AppUpdater.expectedBundleID,
         configuration: URLSessionConfiguration = .ephemeral
     ) {
+        self.init(
+            currentVersionProvider: currentVersionProvider,
+            currentExecutableProvider: currentExecutableProvider,
+            manifestURLProvider: manifestURLProvider,
+            expectedBundleID: expectedBundleID,
+            configuration: configuration,
+            environment: Environment()
+        )
+    }
+
+    init(
+        currentVersionProvider: @escaping @Sendable () -> String,
+        currentExecutableProvider: @escaping @Sendable () -> URL,
+        manifestURLProvider: @escaping @Sendable () -> (url: String, allowLocalhostHTTP: Bool),
+        expectedBundleID: String = AppUpdater.expectedBundleID,
+        configuration: URLSessionConfiguration = .ephemeral,
+        environment: Environment
+    ) {
         self.currentVersionProvider = currentVersionProvider
         self.currentExecutableProvider = currentExecutableProvider
         self.manifestURLProvider = manifestURLProvider
         self.expectedBundleID = expectedBundleID
 
-        let config = configuration
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 300
-        config.waitsForConnectivity = false
-        config.httpShouldSetCookies = false
-        config.httpCookieAcceptPolicy = .never
-        self.session = URLSession(configuration: config, delegate: UpdateRedirectPolicy(), delegateQueue: nil)
+        self.environment = environment
+
+        func session(totalTimeout: TimeInterval) -> URLSession {
+            let config = configuration.copy() as! URLSessionConfiguration
+            config.timeoutIntervalForRequest = environment.idleTimeout
+            config.timeoutIntervalForResource = totalTimeout
+            config.waitsForConnectivity = false
+            config.httpShouldSetCookies = false
+            config.httpCookieAcceptPolicy = .never
+            return URLSession(configuration: config, delegate: UpdateRedirectPolicy(), delegateQueue: nil)
+        }
+        self.manifestSession = session(totalTimeout: environment.manifestTimeout)
+        self.downloadSession = session(totalTimeout: environment.downloadTimeout)
     }
 
-    deinit { session.invalidateAndCancel() }
+    deinit {
+        manifestSession.invalidateAndCancel()
+        downloadSession.invalidateAndCancel()
+    }
 
+    /// The last successful check. A failed check doesn't replace it.
     public func latestCached() -> UpdateInfo? {
         cachedInfo
     }
@@ -468,7 +513,7 @@ public actor AppUpdater {
                 )
             }
         } catch {
-            info = UpdateInfo(
+            return UpdateInfo(
                 available: false,
                 currentVersion: current,
                 error: error.localizedDescription
@@ -496,7 +541,7 @@ public actor AppUpdater {
             throw AppUpdaterError.notRunningFromAppBundle
         }
 
-        guard let team = Self.readTeamIdentifier(at: currentApp) else {
+        guard let team = await Self.readTeamIdentifier(at: currentApp, codesign: environment.codesign) else {
             throw AppUpdaterError.installFailed("Could not verify this installation’s Apple Developer team. Use the DMG to update manually.")
         }
         let (manifest, candidate, expectedSHA256) = try await fetchManifest()
@@ -510,8 +555,8 @@ public actor AppUpdater {
             throw AppUpdaterError.versionMismatch(expected: requested, actual: candidate.description)
         }
 
-        let workDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("os-drop-update-\(UUID().uuidString)", isDirectory: true)
+        let workDir = environment.temporaryDirectory
+            .appendingPathComponent("os-drop-update-\(getpid())-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: workDir) }
 
@@ -524,14 +569,18 @@ public actor AppUpdater {
         )
 
         let extractDir = workDir.appendingPathComponent("extracted", isDirectory: true)
-        let extractedApp = try Self.extractArchive(archivePath, to: extractDir)
+        let extractedApp = try await Self.extractArchive(archivePath, to: extractDir)
         let bundleID = expectedBundleID
-        let verify: @Sendable (URL) throws -> Void = { app in
-            try Self.verifyExtractedApp(
-                app, expectedTeamID: team, expectedBundleID: bundleID, expectedVersion: candidate
+        let codesign = environment.codesign
+        // Published builds are always notarized. A custom update URL serves local test builds.
+        let requireNotarization = !manifestURLProvider().allowLocalhostHTTP
+        let verify: @Sendable (URL) async throws -> Void = { app in
+            try await Self.verifyExtractedApp(
+                app, expectedTeamID: team, expectedBundleID: bundleID, expectedVersion: candidate,
+                requireNotarization: requireNotarization, codesign: codesign
             )
         }
-        try verify(extractedApp)
+        try await verify(extractedApp)
         try await Self.atomicSwapApp(
             extractedApp: extractedApp, destination: currentApp, verifyStaged: verify, launch: launch
         )
@@ -555,7 +604,7 @@ public actor AppUpdater {
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
-            (bytes, response) = try await session.bytes(for: req)
+            (bytes, response) = try await manifestSession.bytes(for: req)
         } catch {
             throw AppUpdaterError.networkError("Could not reach GitHub Releases: \(error.localizedDescription)")
         }
@@ -611,81 +660,41 @@ public actor AppUpdater {
         req.httpMethod = "GET"
         req.setValue("OS-Drop/\(currentVersionProvider())", forHTTPHeaderField: "User-Agent")
 
-        let bytes: URLSession.AsyncBytes
-        let response: URLResponse
-        do {
-            (bytes, response) = try await session.bytes(for: req)
-        } catch {
-            throw AppUpdaterError.networkError("Could not download update archive: \(error.localizedDescription)")
-        }
+        let download = try UpdateDownload(
+            destination: destination, maxBytes: environment.maxArchiveBytes, write: environment.writeArchive
+        )
+        let task = downloadSession.dataTask(with: req)
+        // Redirects aren't handled here, so they still reach the session's UpdateRedirectPolicy.
+        task.delegate = download
+        defer { task.cancel() }
+        task.resume()
 
-        defer { bytes.task.cancel() }
-        guard let http = response as? HTTPURLResponse else {
-            throw AppUpdaterError.networkError("Invalid download response.")
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw AppUpdaterError.httpError(http.statusCode)
-        }
-
-        let total: Int64? = http.expectedContentLength > 0 ? http.expectedContentLength : nil
-        if let total, total > Self.maxArchiveBytes {
-            throw AppUpdaterError.archiveTooLarge
-        }
-
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: destination)
-        defer { try? handle.close() }
-
-        var hasher = SHA256()
-        var buffer = Data()
-        buffer.reserveCapacity(65_536)
-        var downloaded: Int64 = 0
-        var lastReportedPercent: Int = -1
+        var final: UpdateDownload.Event?
+        var lastReportedPercent = -1
         var lastReportedTime: CFTimeInterval = 0
-
-        for try await byte in bytes {
-            buffer.append(byte)
-            if buffer.count >= 65_536 {
-                try Task.checkCancellation()
-                downloaded += Int64(buffer.count)
-                if downloaded > Self.maxArchiveBytes {
-                    throw AppUpdaterError.archiveTooLarge
-                }
-                hasher.update(data: buffer)
-                try handle.write(contentsOf: buffer)
-                buffer.removeAll(keepingCapacity: true)
-
-                let now = CFAbsoluteTimeGetCurrent()
-                let pct: Double = if let total, total > 0 {
-                    min(99.0, (Double(downloaded) / Double(total)) * 100.0)
-                } else {
-                    0.0
-                }
-                let intPct = Int(floor(pct))
-                if (intPct != lastReportedPercent && now - lastReportedTime >= 0.10)
-                    || (total == nil && now - lastReportedTime >= 0.15) {
-                    lastReportedPercent = intPct
-                    lastReportedTime = now
-                    await onProgress?(UpdateDownloadProgress(downloaded: downloaded, total: total, percent: pct))
-                }
+        for try await event in download.events {
+            if event.sha256 != nil {
+                final = event
+                break
+            }
+            let now = CFAbsoluteTimeGetCurrent()
+            let percent = event.total.map { min(99.0, Double(event.downloaded) / Double($0) * 100.0) } ?? 0
+            let whole = Int(percent)
+            if (whole != lastReportedPercent && now - lastReportedTime >= 0.10)
+                || (event.total == nil && now - lastReportedTime >= 0.15) {
+                lastReportedPercent = whole
+                lastReportedTime = now
+                await onProgress?(UpdateDownloadProgress(downloaded: event.downloaded, total: event.total, percent: percent))
             }
         }
-
-        if !buffer.isEmpty {
-            downloaded += Int64(buffer.count)
-            if downloaded > Self.maxArchiveBytes {
-                throw AppUpdaterError.archiveTooLarge
-            }
-            hasher.update(data: buffer)
-            try handle.write(contentsOf: buffer)
-        }
-        try handle.synchronize()
-
-        let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        guard actual == expectedSHA256 else {
+        // Cancelling the consumer ends the stream without an error.
+        try Task.checkCancellation()
+        guard let final, final.sha256 == expectedSHA256 else {
             throw AppUpdaterError.checksumMismatch
         }
-        await onProgress?(UpdateDownloadProgress(downloaded: downloaded, total: total ?? downloaded, percent: 100.0))
+        await onProgress?(UpdateDownloadProgress(
+            downloaded: final.downloaded, total: final.total ?? final.downloaded, percent: 100.0
+        ))
     }
 
     // MARK: - Local Bundle Verification & Atomic Swap
@@ -694,9 +703,11 @@ public actor AppUpdater {
         _ extractedApp: URL,
         expectedTeamID: String,
         expectedBundleID: String,
-        expectedVersion: SemVer
-    ) throws {
-        let verify = try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", "-R=anchor apple generic", extractedApp.path])
+        expectedVersion: SemVer,
+        requireNotarization: Bool,
+        codesign: Codesign = Environment().codesign
+    ) async throws {
+        let verify = try await codesign(["--verify", "--deep", "--strict", "-R=anchor apple generic", extractedApp.path])
         guard verify.status == 0 else {
             throw AppUpdaterError.signatureInvalid(verify.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
         }
@@ -720,13 +731,22 @@ public actor AppUpdater {
             throw AppUpdaterError.versionMismatch(expected: expectedVersion.description, actual: bundledVer.description)
         }
 
-        guard !expectedTeamID.isEmpty, readTeamIdentifier(at: extractedApp) == expectedTeamID else {
+        let team = await readTeamIdentifier(at: extractedApp, codesign: codesign)
+        guard !expectedTeamID.isEmpty, team == expectedTeamID else {
             throw AppUpdaterError.teamIdentifierMismatch
+        }
+
+        if requireNotarization {
+            // Releases carry a stapled ticket, so this also works offline.
+            let ticket = try await codesign(["--verify", "-R=notarized", extractedApp.path])
+            guard ticket.status == 0 else {
+                throw AppUpdaterError.signatureInvalid("The update isn’t notarized by Apple.")
+            }
         }
     }
 
-    private static func readTeamIdentifier(at appURL: URL) -> String? {
-        guard let res = try? runProcess("/usr/bin/codesign", arguments: ["-dvv", appURL.path]),
+    private static func readTeamIdentifier(at appURL: URL, codesign: Codesign) async -> String? {
+        guard let res = try? await codesign(["-dvv", appURL.path]),
               res.status == 0, !res.truncated else {
             return nil
         }

@@ -31,7 +31,7 @@ Authorization: Bearer <access_token>
 Accept: application/json
 ```
 
-Return `200 OK` with `Content-Type: application/json` and `Cache-Control: private, no-store`. Here's the [HomeOS example used by the client tests](../Tests/OSDropCoreTests/Fixtures/homeos-destinations.json).
+Return `200 OK` with `Content-Type: application/json` and `Cache-Control: private, no-store`. Here's the HomeOS response used in Dropmunk's tests.
 
 ```json
 {
@@ -114,6 +114,7 @@ Dropmunk sends one POST per file. A folder becomes a ZIP. The body contains the 
 POST /api/drops/receipts HTTP/1.1
 Host: home.example.com
 Authorization: Bearer <access_token>
+Idempotency-Key: 5d4d4e23-11e8-4209-8aa6-95e4386dca27
 Content-Type: application/pdf
 X-Drop-Filename: Coffee%20Shop.pdf
 X-Drop-Size: 18432
@@ -121,6 +122,8 @@ X-Drop-SHA256: <lowercase hex digest of the body>
 
 <18432 PDF bytes>
 ```
+
+A retry sends the same `Idempotency-Key`, even after a restart. If the first response gets lost, the server may already have the file. Store the key with the delivery, scoped to the authenticated account and destination. For a duplicate with the same body, return the original success without processing the file again. Reject a reused key with a different digest. Older clients may omit this header.
 
 Percent-decode the UTF-8 filename once, keeping literal plus signs. Treat it as a display name. Choose your own storage path, count the bytes as they arrive and check the digest before committing the file.
 

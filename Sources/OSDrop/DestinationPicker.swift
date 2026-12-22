@@ -127,7 +127,7 @@ private struct DestinationPills: View {
                         Spacer(minLength: 0)
                         Text(choice.source)
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(PopoverTheme.textValue)
+                            .foregroundStyle(focus.active == index ? DropmunkBrand.quiet : PopoverTheme.textValue)
                     }
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -139,6 +139,7 @@ private struct DestinationPills: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(choice.title)
                 .accessibilityValue(choice.isDefault ? "Default destination" : "")
+                .accessibilityAddTraits(focus.active == index ? .isSelected : [])
                 .help(choice.title)
                 .onHover { inside in
                     if inside { focus.hovered = index }
@@ -161,6 +162,8 @@ final class DestinationPicker: NSPanel {
     private var waitingForEvent = false
     private(set) var selection: DropDestinationID?
     var highlightedIndex: Int? { focus.active }
+    /// Arrow keys move a highlight, not the system focus, so speak each choice.
+    var announce: @MainActor (String) -> Void = { AccessibilityAnnouncement.post($0) }
 
     init(choices: [DestinationChoice], anchor: CGRect, visibleFrame: CGRect) {
         self.choices = choices
@@ -260,7 +263,10 @@ final class DestinationPicker: NSPanel {
             case 125, 126, 48: // Down, Up, Tab
                 let down = event.keyCode == 125 || (event.keyCode == 48 && !event.modifierFlags.contains(.shift))
                 let next = (focus.active ?? (down ? -1 : choices.count)) + (down ? 1 : -1)
-                focus.keyboard = (next + choices.count) % choices.count
+                let index = (next + choices.count) % choices.count
+                focus.keyboard = index
+                let choice = choices[index]
+                announce("\(choice.title)\(choice.isDefault ? ", default" : ""), \(index + 1) of \(choices.count)")
             default: super.sendEvent(event)
             }
             return

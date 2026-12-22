@@ -9,6 +9,7 @@ final class SettingsController: ObservableObject {
     private let uploader: DropUploader
     private let oauthClient: OAuthClient
     private let updater: AppUpdater
+    private let loginItem: LoginItem
 
     @Published var selectedTab: Tab = .destination {
         didSet {
@@ -47,8 +48,14 @@ final class SettingsController: ObservableObject {
     private var handshakeTask: Task<Void, Never>?
     private var updateCheckTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
-    private var pendingQuitReply: ((Bool) -> Void)?
+    private let makeRelaunch: @MainActor () -> any UpdateRelaunching
+    @Published private var pendingQuitReply: ((Bool) -> Void)?
     private var backgroundUpdateTask: Task<Void, Never>?
+
+    /// Quit was requested after the download finished. The update completes, then Dropmunk stays closed.
+    var quittingAfterUpdate: Bool {
+        pendingQuitReply != nil && (updateProgress.value?.percent ?? 0) >= 100
+    }
 
     var currentVersion: String { AppUpdater.bundleShortVersion() }
 
@@ -62,6 +69,7 @@ final class SettingsController: ObservableObject {
     var onRetryDrop: ((DropRecord, LegacyRetryConfirmation?) -> Void)?
     var hasActiveUploads: (() -> Bool)?
     var currentUpload: (() -> Task<Void, Never>?)?
+    var onChooseFiles: (() -> Void)?
     var onQuit: (() -> Void)?
 
     enum SessionIssue: String {
@@ -85,12 +93,16 @@ final class SettingsController: ObservableObject {
         preferences: DropPreferences,
         uploader: DropUploader,
         oauthClient: OAuthClient = OAuthClient(),
-        updater: AppUpdater = AppUpdater()
+        updater: AppUpdater = AppUpdater(),
+        loginItem: LoginItem? = nil,
+        makeRelaunch: @escaping @MainActor () -> any UpdateRelaunching = { UpdateRelaunch() }
     ) {
         self.preferences = preferences
         self.uploader = uploader
         self.oauthClient = oauthClient
         self.updater = updater
+        self.loginItem = loginItem ?? .system
+        self.makeRelaunch = makeRelaunch
         refreshSystemStatuses()
     }
 
@@ -114,11 +126,19 @@ final class SettingsController: ObservableObject {
     }
 
     func refreshSystemStatuses() {
-        let status = SMAppService.mainApp.status
+        let status = loginItem.status()
         launchAtLogin = (status == .enabled)
         launchAtLoginNotice = status == .requiresApproval
             ? "Approve Dropmunk in System Settings → General → Login Items."
             : nil
+    }
+
+    /// A setup request can arrive after a menu was enabled. Keep an open
+    /// browser sign-in alive until the user explicitly cancels it.
+    func beginDestinationEdit() -> Bool {
+        guard !signingIn else { return false }
+        invalidateAccountOperations()
+        return true
     }
 
     func invalidateAccountOperations() {
@@ -154,14 +174,27 @@ final class SettingsController: ObservableObject {
         updateCheckTask = Task { [weak self, updater] in
             let info = await updater.checkNow()
             guard let self, !Task.isCancelled else { return }
-            self.updateInfo = info
+            self.applyUpdateCheck(info, automatic: automatic)
             self.checkingForUpdates = false
             self.updateCheckTask = nil
         }
     }
 
+    /// Keep the last successful result when a check fails. A background failure
+    /// stays quiet while an update is ready to install.
+    private func applyUpdateCheck(_ info: UpdateInfo, automatic: Bool) {
+        guard let error = info.error, var known = updateInfo else {
+            updateInfo = info
+            return
+        }
+        if automatic && known.available { return }
+        known.error = error
+        updateInfo = known
+    }
+
     /// Downloading can be cancelled promptly. Once verification starts, keep
     /// the process alive until the exchange has either committed or rolled back.
+    /// The replacement is asked to quit too, so Quit leaves nothing running.
     func deferQuitDuringInstall(reply: @escaping (Bool) -> Void) -> Bool {
         guard installingUpdate, let installTask else { return false }
         pendingQuitReply = reply
@@ -180,11 +213,12 @@ final class SettingsController: ObservableObject {
         updateProgress.value = nil
         updateInstallError = nil
 
+        let relaunch = makeRelaunch()
         installTask = Task { [weak self, updater] in
             do {
                 _ = try await updater.downloadAndInstall(
                     expectedVersion: targetVersion,
-                    launch: { try await UpdateRelaunch().launch($0) }
+                    launch: { try await relaunch.launch($0) }
                 ) { @MainActor [weak self] progress in
                     guard let self, self.installingVersion == targetVersion else { return }
                     self.updateProgress.value = progress
@@ -193,6 +227,7 @@ final class SettingsController: ObservableObject {
                 self?.installingUpdate = false
                 if let reply = self?.pendingQuitReply {
                     self?.pendingQuitReply = nil
+                    relaunch.quit()
                     reply(true)
                 } else {
                     NSApp.terminate(nil)
@@ -323,7 +358,7 @@ final class SettingsController: ObservableObject {
         do {
             try preferences.signOut(id)
         } catch {
-            signInError = "Signed out locally. Keychain could not remove the saved token. " + error.localizedDescription
+            signInError = "Signed out locally. Keychain could not remove the saved token, so Dropmunk will try again the next time it opens. " + error.localizedDescription
         }
         guard let token else {
             signInError = "Signed out locally. Revoke the session on your server because its token was unavailable."
@@ -439,14 +474,15 @@ final class SettingsController: ObservableObject {
     func setLaunchAtLogin(_ enabled: Bool) {
         launchAtLoginNotice = nil
         do {
-            if enabled {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
-            }
+            try loginItem.setEnabled(enabled)
             refreshSystemStatuses()
+            if enabled, !launchAtLogin, launchAtLoginNotice == nil {
+                launchAtLoginNotice = "Could not update Login Items: macOS did not add Dropmunk."
+            }
         } catch {
             refreshSystemStatuses()
+            // macOS also throws when it needs approval. Keep the instruction the user can act on.
+            guard !enabled || launchAtLoginNotice == nil else { return }
             launchAtLoginNotice = "Could not update Login Items: \(error.localizedDescription)"
         }
     }

@@ -22,8 +22,8 @@ test("sha256File hashes file contents deterministically", () => {
 test("buildUpdateManifest produces valid manifest and rejects bad inputs", () => {
   const manifest = buildUpdateManifest({
     version: "0.2.0",
-    url: "https://github.com/aarondfrancis/os-drop/releases/download/v0.2.0/OSDrop_0.2.0_universal.app.tar.gz",
-    dmgUrl: "https://github.com/aarondfrancis/os-drop/releases/download/v0.2.0/OSDrop_0.2.0_universal.dmg",
+    url: "https://github.com/aarondfrancis/dropmunk/releases/download/v0.2.0/OSDrop_0.2.0_universal.app.tar.gz",
+    dmgUrl: "https://github.com/aarondfrancis/dropmunk/releases/download/v0.2.0/OSDrop_0.2.0_universal.dmg",
     sha256: "B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9",
     notes: "First signed DMG release",
     pubDate: "2026-12-19T00:00:00Z",
@@ -32,9 +32,9 @@ test("buildUpdateManifest produces valid manifest and rejects bad inputs", () =>
   assert.deepEqual(manifest, {
     version: "0.2.0",
     pubDate: "2026-12-19T00:00:00Z",
-    url: "https://github.com/aarondfrancis/os-drop/releases/download/v0.2.0/OSDrop_0.2.0_universal.app.tar.gz",
+    url: "https://github.com/aarondfrancis/dropmunk/releases/download/v0.2.0/OSDrop_0.2.0_universal.app.tar.gz",
     sha256: "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
-    dmgUrl: "https://github.com/aarondfrancis/os-drop/releases/download/v0.2.0/OSDrop_0.2.0_universal.dmg",
+    dmgUrl: "https://github.com/aarondfrancis/dropmunk/releases/download/v0.2.0/OSDrop_0.2.0_universal.dmg",
     notes: "First signed DMG release",
   });
 
