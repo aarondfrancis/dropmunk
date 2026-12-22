@@ -5,8 +5,10 @@ import OSDropCore
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, MercuryWellInteractionDelegate {
     private struct PendingDrop {
+        let batchID: UUID
         let job: QueuedDropJob
         let displayID: CGDirectDisplayID
+        let isRetry: Bool
     }
 
     private enum FileDrag: Equatable {
@@ -33,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var welcomeWindow: WelcomeWindow?
     private let preferences: DropPreferences
     private let uploader: DropUploader
+    private let pasteboard: NSPasteboard
     private lazy var settingsController = SettingsController(preferences: preferences, uploader: uploader)
     private let makeWell: @MainActor (CGDirectDisplayID, NSScreen) -> DisplayWell
     private(set) var wells: [DisplayWell] = []
@@ -72,10 +75,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     init(
         preferences: DropPreferences,
         uploader: DropUploader = DropUploader(),
+        pasteboard: NSPasteboard = .general,
         makeWell: @escaping @MainActor (CGDirectDisplayID, NSScreen) -> DisplayWell
     ) {
         self.preferences = preferences
         self.uploader = uploader
+        self.pasteboard = pasteboard
         self.makeWell = makeWell
         super.init()
         setupSpaceTransition()
@@ -83,11 +88,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        NSApp.mainMenu = Self.makeMainMenu()
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleScreenChange), name: NSApplication.didChangeScreenParametersNotification, object: nil
         )
         startWhenDisplayAvailable()
+    }
+
+    /// This accessory app has no main menu nib. AppKit still needs Edit key
+    /// equivalents to route commands to the popover's active field editor.
+    static func makeMainMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Dropmunk", action: nil, keyEquivalent: "").submenu = NSMenu(title: "Dropmunk")
+        let edit = NSMenu(title: "Edit")
+        menu.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+            .keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        return menu
     }
 
     private func startWhenDisplayAvailable() {
@@ -161,6 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     /// Keep each display's renderer alive across changes to screen order or geometry.
     func reconcileDisplays(_ screens: [NSScreen]) {
         activePicker?.cancel()
+        dismissQuickActions()
         let previous = Dictionary(uniqueKeysWithValues: wells.map { ($0.displayID, $0) })
         var seen = Set<CGDirectDisplayID>()
         wells = screens.compactMap { screen in
@@ -229,7 +254,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
         settingsController.onRetryDrop = { [weak self] record, confirmation in
             guard let self, let well = self.popoverWell ?? self.wells.first else { return }
-            _ = self.enqueue(from: well) { [try self.preferences.acceptRetry(record, confirming: confirmation)] }
+            _ = self.enqueue(from: well, isRetry: true) {
+                [try self.preferences.acceptRetry(record, confirming: confirmation)]
+            }
         }
         settingsController.hasActiveUploads = { [weak self] in
             self?.hasActiveUploads ?? false
@@ -374,6 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func showPopover(from view: NSView, preferredEdge: NSRectEdge, anchorFrame: CGRect? = nil) {
+        dismissQuickActions()
         guard let well = well(for: view) ?? menuWell else { return }
         welcomeWindow?.close()
         if popoverWell !== well {
@@ -412,13 +440,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
-    /// Tints `NSPopoverFrame` (including the top/bottom arrow triangle) with the exact `#1E1E20`
-    /// popover surface color so there is no lighter vibrancy seam at the arrow base.
+    /// Tints `NSPopoverFrame` (including the top/bottom arrow triangle) with the popover's
+    /// exact surface color so there is no lighter vibrancy seam at the arrow base.
     private func applyPopoverSurfaceColor(to window: NSWindow) {
         guard let contentView = window.contentView,
               let frameView = contentView.superview else { return }
 
-        let surfaceColor = NSColor(srgbRed: 30 / 255, green: 30 / 255, blue: 32 / 255, alpha: 1).cgColor
+        let surfaceColor = NSColor(PopoverTheme.surface).cgColor
         let bgID = NSUserInterfaceItemIdentifier("osdrop.popover.surface")
 
         if let existing = frameView.subviews.first(where: { $0.identifier == bgID }) {
@@ -437,6 +465,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     func popoverDidClose(_ notification: Notification) {
         guard !isRepositioningPopover, !popover.isShown else { return }
+        settingsController.selectedDropID = nil
         if settingsController.selectedTab == .appearance {
             preferences.dismissBlendMigrationNotice()
         }
@@ -447,6 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func setupSpaceTransition() {
         spaceTransition.onBegin = { [weak self] in
+            self?.dismissQuickActions()
             self?.wells.forEach {
                 $0.hud.hideHint(immediate: true)
                 $0.showGlass()
@@ -485,6 +515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     @objc private func handleSleep() {
         activePicker?.cancel()
+        dismissQuickActions()
         screensAsleep = true
         spaceTransition.cancel()
         globalDragEnded()
@@ -574,7 +605,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
+    private func dismissQuickActions(except target: NSWindow? = nil) {
+        for well in wells {
+            if let panel = well.hud.quickActions, panel !== target {
+                well.hud.hide(immediate: true)
+            }
+        }
+    }
+
     private func handleInput(_ event: NSEvent, global: Bool) {
+        if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown {
+            dismissQuickActions(except: !global && event.type == .leftMouseDown ? event.window : nil)
+        }
         // A transient popover on a nonactivating anchor can survive a click in
         // another app. Close on the press without swallowing the original event.
         if popover?.isShown == true, let window = popover.contentViewController?.view.window,
@@ -652,6 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func beginFileDrag() {
         guard !isSystemFileDragActive else { return }
+        dismissQuickActions()
         fileDrag = .tracking
         // A drag source can swallow mouse-up. End the whole session in that
         // case so a stale hint or floating well can't return on a new Space.
@@ -792,7 +835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         guard uploadWell !== well else { return }
         if !choosingDestination, let target = readyDefault {
             well.showHUD(
-                "Release to drop", meta: "\(target.name) · \(target.source)",
+                "Release to drop", meta: target.name,
                 kind: .drag(allowed: true, showsShortcut: hasAlternative(to: target))
             )
         } else if hasReadyDestination {
@@ -826,9 +869,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             isSystemFileDragActive ? .watching(showsShortcut: showsShortcut) : .hover(showsShortcut: showsShortcut)
         }
         if !choosingDestination, let target = readyDefault {
-            well.showHUD(
-                "Drop to \(target.name)", meta: target.source, kind: kind(showsShortcut: hasAlternative(to: target))
-            )
+            well.showHUD("Drop to \(target.name)", kind: kind(showsShortcut: hasAlternative(to: target)))
         } else if hasReadyDestination {
             well.showHUD("Drop to choose a destination", kind: kind(showsShortcut: false))
         } else if isSystemFileDragActive {
@@ -871,6 +912,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         _ view: MercuryWellView, didReceive items: [DroppedFileItem], choosingDestination: Bool = false
     ) -> Bool {
         guard activePicker == nil, let well = well(for: view), !items.isEmpty else { return false }
+        dismissQuickActions()
         let target: DropDestination
         if !choosingDestination, let current = readyDefault {
             target = current
@@ -898,13 +940,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         return enqueue(from: well) { try preferences.acceptDrops(items, to: target.id) }
     }
 
-    private func enqueue(from well: DisplayWell, _ accept: () throws -> [QueuedDropJob]) -> Bool {
+    private func enqueue(from well: DisplayWell, isRetry: Bool = false, _ accept: () throws -> [QueuedDropJob]) -> Bool {
         do {
             guard !settingsController.installingUpdate else {
                 throw DropUploadError.transportFailure("Update in progress. Drop again after relaunch.")
             }
             let jobs = try accept()
-            pendingDropQueue.append(contentsOf: jobs.map { PendingDrop(job: $0, displayID: well.displayID) })
+            let batchID = UUID()
+            pendingDropQueue.append(contentsOf: jobs.map {
+                PendingDrop(batchID: batchID, job: $0, displayID: well.displayID, isRetry: isRetry)
+            })
             drainNextUploadBatch()
             return true
         } catch {
@@ -924,7 +969,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
         // Keep one FIFO upload queue. Progress belongs to the display that accepted the drop.
         let batch = pendingDropQueue.prefix {
-            $0.displayID == first.displayID && $0.job.destinationID == first.job.destinationID
+            $0.batchID == first.batchID
         }.map(\.job)
         pendingDropQueue.removeFirst(batch.count)
         uploadWell = wells.first { $0.displayID == first.displayID } ?? wells.first
@@ -940,6 +985,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         activeUploadTask = Task { [weak self] in
             guard let self else { return }
             var succeeded = 0
+            var objectKeys: [String] = []
             var lastError: String?
             var haltedAuthFailures: [Rejection] = []
 
@@ -988,6 +1034,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                     }
 
                     succeeded += 1
+                    if let key = resp.objectKey { objectKeys.append(key) }
                     self.markDropDelivered(jobID: job.id, response: resp)
                 } catch let uploadError as DropUploadError {
                     let msg = uploadError.localizedDescription
@@ -1039,7 +1086,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             if succeeded == totalCount {
                 self.uploadWell?.view.triggerSuccessPulse()
                 let label = totalCount == 1 ? batchHostLabel : "\(totalCount) files · \(batchHostLabel)"
-                self.uploadWell?.showHUD("Upload successful", meta: label, kind: .success)
+                var title = "Upload successful"
+                var detail = label
+                if case .s3(let settings) = first.job.auth, settings.afterUpload != .none {
+                    do {
+                        guard objectKeys.count == totalCount, self.preferences.canStart(first.job) else {
+                            throw DestinationError.unavailable
+                        }
+                        title = try S3Clipboard.copy(
+                            objectKeys, settings: settings, action: settings.afterUpload, to: self.pasteboard
+                        )
+                        switch settings.afterUpload {
+                        case .temporary: detail = "Expires in \(settings.expiry.label)"
+                        case .publicLink: detail = URL(string: settings.publicBase)?.host ?? label
+                        default: break
+                        }
+                    } catch {
+                        detail = "Couldn’t copy · See Drops"
+                    }
+                }
+                self.uploadWell?.showHUD(title, meta: detail, kind: .success)
+                if totalCount == 1, !first.isRetry, first.job.authMode == .s3 {
+                    self.offerQuickLinks(for: first.job)
+                }
             } else {
                 self.uploadWell?.view.triggerErrorFlash()
                 self.uploadWell?.showHUD(
@@ -1057,6 +1126,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
+    private func offerQuickLinks(for job: QueuedDropJob) {
+        guard let well = uploadWell, pendingDropQueue.isEmpty, !well.isDragging,
+              !isSystemFileDragActive, activePicker == nil, popover?.isShown != true,
+              !screensAsleep, !spaceTransition.isActive,
+              let record = preferences.recentDrops.first(where: { $0.id == job.id }),
+              let settings = preferences.storageForDeliveredDrop(record),
+              job.auth == .s3(settings) else { return }
+
+        well.hud.offerLinks(publicLink: settings.afterUpload == .publicLink,
+                            visibleFrame: well.screen.visibleFrame) { [weak self, weak well] link in
+            guard let self, let well else { return }
+            do {
+                let title = try S3Clipboard.copyDelivered(
+                    record, from: self.preferences, action: link == .publicLink ? .publicLink : .temporary,
+                    expiry: link.expiry, to: self.pasteboard
+                )
+                let detail = link.expiry.map { "Expires in \($0.label)" } ?? "Public link"
+                well.showHUD(title, meta: detail, kind: .success)
+            } catch {
+                well.showHUD("Couldn’t copy link", meta: "See Drops", kind: .error)
+            }
+        }
+    }
+
     private func markDropDelivered(jobID: UUID, response: UploadResponse) {
         guard var record = preferences.recentDrops.first(where: { $0.id == jobID }) else { return }
         if !response.displayFilename.isEmpty {
@@ -1067,6 +1160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             }
         }
         record.byteSize = response.byteCount
+        record.objectKey = response.objectKey
         record.status = .delivered
         record.statusDetail = nil
         preferences.addOrUpdateDrop(record)

@@ -34,7 +34,7 @@ private final class DisplayUploadFixture: URLProtocol, @unchecked Sendable {
 
 final class MultiDisplayTests: XCTestCase {
     @MainActor
-    private func fixture() throws -> (AppDelegate, DropPreferences) {
+    private func fixture(pasteboard: NSPasteboard = .general) throws -> (AppDelegate, DropPreferences) {
         _ = NSApplication.shared
         let suite = "OSDrop.displays.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -48,7 +48,9 @@ final class MultiDisplayTests: XCTestCase {
         prefs.cornerInset = 0
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [DisplayUploadFixture.self]
-        let app = AppDelegate(preferences: prefs, uploader: DropUploader(configuration: config)) { id, screen in
+        let app = AppDelegate(
+            preferences: prefs, uploader: DropUploader(configuration: config), pasteboard: pasteboard
+        ) { id, screen in
             let well = DisplayWell(displayID: id, screen: screen, preferences: prefs, wallpaperSource: { _ in
                 XCTFail("Glass must never query the desktop image")
                 return nil
@@ -178,7 +180,7 @@ final class MultiDisplayTests: XCTestCase {
         app.trackFileDrag(at: away)
         app.mercuryView(well.view, hoverChanged: false)
         XCTAssertEqual(well.hud.current?.text, "Drop to Inbox")
-        XCTAssertEqual(well.hud.current?.meta, "HomeOS")
+        XCTAssertEqual(well.hud.current?.meta, "")
         XCTAssertEqual(well.hud.current?.kind, .watching(showsShortcut: true))
         XCTAssertEqual(well.hud.frame, hoverFrame)
         XCTAssertTrue(well.hud.ignoresMouseEvents)
@@ -194,7 +196,7 @@ final class MultiDisplayTests: XCTestCase {
         well.view.dropModifiers = { [] }
         XCTAssertEqual(well.view.draggingEntered(drag), .copy)
         XCTAssertEqual(well.hud.current?.text, "Release to drop")
-        XCTAssertEqual(well.hud.current?.meta, "Inbox · HomeOS")
+        XCTAssertEqual(well.hud.current?.meta, "Inbox")
         XCTAssertEqual(well.hud.current?.kind, .drag(allowed: true, showsShortcut: true))
         XCTAssertEqual(well.hud.frame.height, hoverFrame.height)
 
@@ -268,7 +270,7 @@ final class MultiDisplayTests: XCTestCase {
             app.mercuryView(well.view, hoverChanged: true)
             XCTAssertEqual(well.hud.current?.kind, .hover(showsShortcut: true))
             XCTAssertEqual(well.hud.current?.text, "Drop to Inbox")
-            XCTAssertEqual(well.hud.current?.meta, "home.example.com")
+            XCTAssertEqual(well.hud.current?.meta, "")
             XCTAssertGreaterThan(well.hud.frame.height, singleHeight + 20)
             let pad = WhisperHUDPanel.shadowInset
             let pills = well.hud.frame.insetBy(dx: pad, dy: pad)
@@ -329,7 +331,7 @@ final class MultiDisplayTests: XCTestCase {
         let point = CGPoint(x: screen.frame.midX, y: screen.frame.midY)
         app.trackFileDrag(at: point)
         XCTAssertEqual(well.hud.current?.text, "Drop to Files")
-        XCTAssertEqual(well.hud.current?.meta, "files.example.com")
+        XCTAssertEqual(well.hud.current?.meta, "")
         XCTAssertEqual(well.hud.current?.kind, .watching(showsShortcut: false))
         app.mercuryViewDragEnded(well.view)
 
@@ -401,6 +403,123 @@ final class MultiDisplayTests: XCTestCase {
     }
 
     @MainActor
+    func testSingleS3DropOffersLinksForDefaultAndChosenDestination() async throws {
+        guard let screen = NSScreen.screens.first else { throw XCTSkip("Requires a display") }
+        let board = NSPasteboard.withUniqueName()
+        let (app, prefs) = try fixture(pasteboard: board)
+        defer {
+            app.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            board.releaseGlobally()
+            _ = DisplayUploadFixture.takeRequests()
+        }
+        var settings = S3Settings()
+        settings.bucket = "photos"
+        settings.accessKey = "test"
+        settings.secretKey = "example"
+        let id = try prefs.saveS3(name: "Private", settings: settings)
+        settings.afterUpload = .publicLink
+        settings.publicBase = "https://cdn.example.com"
+        let publicID = try prefs.saveS3(name: "Public", settings: settings)
+        app.reconcileDisplays([screen])
+        let well = try XCTUnwrap(app.wells.first)
+        well.isVisible = true
+        let durations: [S3QuickLink] = [.temporary(.quarterHour), .temporary(.sixHours), .temporary(.day)]
+
+        func drop(choose: Bool) async throws -> S3QuickActionsPanel {
+            XCTAssertTrue(app.mercuryView(well.view, didReceive: [.png(Data([1]))], choosingDestination: choose))
+            let deadline = ContinuousClock.now + .seconds(4)
+            while well.hud.quickActions == nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let panel = try XCTUnwrap(well.hud.quickActions)
+            XCTAssertTrue(panel.isVisible)
+            XCTAssertFalse(panel.canBecomeKey)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+            XCTAssertTrue(well.hud.ignoresMouseEvents)
+            XCTAssertTrue(screen.visibleFrame.contains(panel.frame))
+            XCTAssertGreaterThan(panel.frame.width, 150)
+            let pad = WhisperHUDPanel.shadowInset
+            XCTAssertFalse(well.hud.frame.insetBy(dx: pad, dy: pad).intersects(panel.frame))
+            return panel
+        }
+
+        XCTAssertTrue(board.setString("unchanged", forType: .string))
+        let single = try await drop(choose: false)
+        XCTAssertEqual(single.links, durations)
+        XCTAssertEqual(board.string(forType: .string), "unchanged")
+        single.select(.temporary(.sixHours))
+        let signed = try XCTUnwrap(board.string(forType: .string))
+        XCTAssertTrue(signed.contains("X-Amz-Expires=21600&"))
+        XCTAssertTrue(signed.contains("X-Amz-Signature="))
+        XCTAssertEqual(well.hud.current?.meta, "Expires in 6 hours")
+        XCTAssertNil(well.hud.quickActions)
+        XCTAssertFalse(single.isVisible)
+
+        app.chooseDestination = { picker in picker.choices.first { $0.id.connectionID == publicID }?.id }
+        let chosen = try await drop(choose: true)
+        XCTAssertEqual(chosen.links, [.publicLink] + durations)
+        XCTAssertEqual(prefs.defaultDestinationID?.connectionID, id)
+        let key = try XCTUnwrap(prefs.recentDrops.first?.objectKey)
+        let expected = "https://cdn.example.com/" + key
+        XCTAssertEqual(board.string(forType: .string), expected)
+        board.clearContents()
+        chosen.select(.publicLink)
+        XCTAssertEqual(board.string(forType: .string), expected)
+        XCTAssertNil(well.hud.quickActions)
+
+        let interrupted = try await drop(choose: false)
+        app.trackFileDrag(at: NSEvent.mouseLocation)
+        XCTAssertNil(well.hud.quickActions)
+        interrupted.select(.temporary(.day))
+        XCTAssertEqual(board.string(forType: .string), expected)
+        app.mercuryViewDragEnded(well.view)
+
+        let stale = try await drop(choose: true)
+        let clipboardVersion = board.changeCount
+        try prefs.removeS3(publicID)
+        stale.select(.temporary(.quarterHour))
+        XCTAssertEqual(well.hud.current?.kind, .error)
+        XCTAssertNil(well.hud.quickActions)
+        XCTAssertEqual(board.changeCount, clipboardVersion)
+    }
+
+    @MainActor
+    func testS3DropCopiesSignedLinksOnceAndSavesObjectKeys() async throws {
+        guard let screen = NSScreen.screens.first else { throw XCTSkip("Requires a display") }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let (app, prefs) = try fixture(pasteboard: board)
+        defer {
+            app.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            _ = DisplayUploadFixture.takeRequests()
+        }
+        var settings = S3Settings()
+        settings.bucket = "photos"
+        settings.accessKey = "test"
+        settings.secretKey = "example"
+        settings.afterUpload = .temporary
+        try prefs.saveS3(name: "Share", settings: settings)
+        app.reconcileDisplays([screen])
+        let well = try XCTUnwrap(app.wells.first)
+        well.isVisible = true
+        let items: [DroppedFileItem] = [.png(Data([1])), .png(Data([2]))]
+        XCTAssertTrue(app.mercuryView(well.view, didReceive: items))
+        let deadline = ContinuousClock.now + .seconds(4)
+        while well.hud.current?.kind != .success, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(well.hud.quickActions)
+        XCTAssertEqual(well.hud.current?.text, "2 links copied")
+        XCTAssertEqual(well.hud.current?.meta, "Expires in 24 hours")
+        let links = try XCTUnwrap(board.string(forType: .string)).components(separatedBy: "\n")
+        XCTAssertEqual(links.count, 2)
+        XCTAssertTrue(links.allSatisfy { $0.contains("X-Amz-Signature=") })
+        XCTAssertEqual(links.compactMap { URL(string: $0)?.lastPathComponent },
+                       prefs.recentDrops.reversed().compactMap(\.objectKey))
+        XCTAssertTrue(prefs.recentDrops.allSatisfy { prefs.storageForDeliveredDrop($0) == settings })
+    }
+
+    @MainActor
     func testDeliveredDropKeepsSuccessDespiteLatePointerAndDragEvents() async throws {
         guard let screen = NSScreen.screens.first else { throw XCTSkip("Requires a display") }
         let (app, prefs) = try fixture()
@@ -423,6 +542,7 @@ final class MultiDisplayTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(prefs.recentDrops.first?.status, .delivered)
+        XCTAssertNil(well.hud.quickActions)
         XCTAssertEqual(well.hud.current?.text, "Upload successful")
         XCTAssertEqual(well.hud.current?.meta, "example.com")
         app.mercuryView(well.view, hoverChanged: true)

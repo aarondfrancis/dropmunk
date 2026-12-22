@@ -6,6 +6,28 @@ import OSDropCore
 
 final class PresentationTests: XCTestCase {
     @MainActor
+    func testEditMenuRoutesCommandVToPaste() throws {
+        _ = NSApplication.shared
+        let menu = AppDelegate.makeMainMenu()
+        let edit = try XCTUnwrap(menu.item(withTitle: "Edit")?.submenu)
+        let paste = try XCTUnwrap(edit.item(withTitle: "Paste"))
+        XCTAssertNil(paste.target, "AppKit must use the focused field's responder chain")
+        XCTAssertEqual(paste.action, #selector(NSText.paste(_:)))
+        XCTAssertEqual(paste.keyEquivalentModifierMask, .command)
+
+        // Exercise key matching without reading or replacing the user's clipboard.
+        let editor = PasteProbe()
+        paste.target = editor
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: 0, context: nil, characters: "v", charactersIgnoringModifiers: "v",
+            isARepeat: false, keyCode: 9
+        ))
+        XCTAssertTrue(menu.performKeyEquivalent(with: event))
+        XCTAssertTrue(editor.didPaste)
+    }
+
+    @MainActor
     func testGlassIgnoresBoundPixelsAndDepthChangesItsShading() throws {
         let renderer = try WellSnapshot()
         let draw = renderer.draw
@@ -374,6 +396,12 @@ final class PresentationTests: XCTestCase {
             XCTAssertTrue(well.enableSetNeedsDisplay)
         }
     }
+}
+
+@MainActor
+private final class PasteProbe: NSObject {
+    private(set) var didPaste = false
+    @objc func paste(_ sender: Any?) { didPaste = true }
 }
 
 private final class HiddenPopoverContent: NSViewController {

@@ -20,7 +20,11 @@ extension SettingsController {
         return zip(targets, titles).map { target, label in
             var source = target.source
             if (counts[label.lowercased()]?.count ?? 0) > 1 {
-                source += target.authMode == .customWebhook ? " · Webhook" : " · Server"
+                switch target.authMode {
+                case .customWebhook: source += " · Webhook"
+                case .laravelOS: source += " · Server"
+                case .s3: source += " · S3"
+                }
             }
             return DestinationChoice(
                 id: target.id, name: target.name, source: source,
@@ -113,10 +117,9 @@ private struct DestinationPills: View {
                                     .font(.system(size: 13, weight: .medium))
                             } else {
                                 Circle().frame(width: 6, height: 6)
-                                    .shadow(color: DropmunkBrand.link.opacity(0.65), radius: 3)
                             }
                         }
-                        .foregroundStyle(DropmunkBrand.link)
+                        .foregroundStyle(choice.isDefault ? DropmunkBrand.amber : DropmunkBrand.quiet)
                         .frame(width: 14)
                         Text(choice.name)
                             .font(.system(size: 12, weight: .medium))
@@ -124,7 +127,7 @@ private struct DestinationPills: View {
                         Spacer(minLength: 0)
                         Text(choice.source)
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.64))
+                            .foregroundStyle(PopoverTheme.textValue)
                     }
                     .lineLimit(1)
                     .truncationMode(.middle)

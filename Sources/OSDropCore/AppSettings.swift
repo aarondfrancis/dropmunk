@@ -103,6 +103,7 @@ public enum BackdropMode: String, CaseIterable, Codable, Identifiable, Sendable 
 
 public enum AuthMode: String, CaseIterable, Codable, Identifiable, Sendable {
     case laravelOS = "laravel_os"
+    case s3
     case customWebhook = "custom_webhook"
 
     public var id: String { rawValue }

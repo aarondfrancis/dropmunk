@@ -28,7 +28,7 @@ test("release layout requires both Finder positions and the background alias", m
       <key>backgroundImageAlias</key><data>${Buffer.from(image).toString("base64")}</data>
     </dict></plist>`);
     return Buffer.concat([
-      record("OS Drop.app", "Iloc", Buffer.concat([word(x), word(182)])),
+      record("Dropmunk.app", "Iloc", Buffer.concat([word(x), word(182)])),
       record("Applications", "Iloc", Buffer.concat([word(480), word(182)])),
       record(".", "icvp", opts),
     ]);
@@ -53,7 +53,7 @@ case "$1" in
   attach)
     shift 2
     until [[ "$1" == -mountpoint ]]; do shift; done
-    mkdir "$2/OS Drop.app"
+    mkdir "$2/Dropmunk.app"
     printf '%s' "$2" > "$TMPDIR/path"
     echo truncated ;;
   info)
@@ -63,7 +63,7 @@ case "$1" in
   detach)
     echo "$*" >> "$TMPDIR/detach"
     [[ "$2" == /dev/disk911 && "$FAIL" == 0 ]] || exit 1
-    rmdir "$(cat "$TMPDIR/path")/OS Drop.app" ;;
+    rmdir "$(cat "$TMPDIR/path")/Dropmunk.app" ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o700 });
@@ -88,5 +88,5 @@ test("a busy disk gets one forced retry and keeps its mount on failure", macOnly
   assert.equal(result.status, 72);
   assert.deepEqual(attempts, ["detach /dev/disk911 -quiet", "detach /dev/disk911 -force -quiet"]);
   assert.match(result.stderr, /could not detach \/dev\/disk911/);
-  assert.ok(existsSync(join(point, "OS Drop.app")));
+  assert.ok(existsSync(join(point, "Dropmunk.app")));
 });

@@ -117,6 +117,46 @@ private final class SettingsFixtureProtocol: URLProtocol, @unchecked Sendable {
 
 final class SettingsControllerTests: XCTestCase {
     @MainActor
+    func testDropDetailsFollowTheSelectedRecordThroughRetryAndDelivery() throws {
+        let controller = try fixture()
+        let prefs = controller.preferences
+        controller.selectedTab = .recent
+        var record = DropRecord(filename: "Report.pdf", byteSize: -1, fileExtension: "pdf",
+                                routeLabel: "Archive", status: .failed, statusDetail: "Offline",
+                                sourcePath: "/tmp/Report.pdf", authMode: .customWebhook)
+        prefs.addOrUpdateDrop(record)
+        controller.selectedDropID = record.id
+        XCTAssertEqual(controller.selectedDrop?.statusDetail, "Offline")
+
+        var retried: UUID?
+        controller.onRetryDrop = { item, _ in retried = item.id }
+        controller.requestRetry(record)
+        XCTAssertEqual(retried, record.id)
+        record.status = .uploading
+        record.statusDetail = nil
+        prefs.addOrUpdateDrop(record)
+        prefs.notePreparedPayload(id: record.id, filename: record.filename, byteCount: 1024)
+        XCTAssertEqual(controller.selectedDrop?.status, .uploading)
+        XCTAssertEqual(controller.selectedDrop?.byteSize, 1024)
+
+        record.status = .delivered
+        record.byteSize = 1024
+        prefs.addOrUpdateDrop(record)
+        let newer = DropRecord(filename: "New.png", byteSize: 8, fileExtension: "png",
+                               routeLabel: "Inbox", status: .delivered, authMode: .laravelOS)
+        prefs.addOrUpdateDrop(newer)
+        XCTAssertEqual(controller.selectedDrop, record)
+        controller.selectedDropID = newer.id
+        XCTAssertEqual(controller.selectedDrop, newer)
+        controller.selectedTab = .destination
+        XCTAssertNil(controller.selectedDropID)
+        controller.selectedTab = .recent
+        controller.selectedDropID = record.id
+        prefs.clearHistory()
+        XCTAssertNil(controller.selectedDrop)
+    }
+
+    @MainActor
     func testUpdateBarFillsImmediatelyWhenDownloadJumpsToCompletion() throws {
         let model = UpdateProgressModel()
         XCTAssertNil(model.displayPercent)

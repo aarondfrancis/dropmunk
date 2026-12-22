@@ -135,7 +135,7 @@ final class GalleryTests: XCTestCase {
                         .frame(width: 192, height: 192).position(x: 200, y: 95)
                     if frame < 44 {
                         if frame < 26 {
-                            WhisperPillView(text: "Drop to Inbox", meta: "HomeOS",
+                            WhisperPillView(text: "Drop to Inbox", meta: "",
                                             kind: .watching(showsShortcut: true), corner: .topRight)
                                 .position(x: 200, y: 223)
                         } else {

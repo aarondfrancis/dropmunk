@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 if [[ "$BUILD_DIR" != /* ]]; then BUILD_DIR="$ROOT/$BUILD_DIR"; fi
-APP_BUNDLE="$BUILD_DIR/OS Drop.app"
+APP_BUNDLE="$BUILD_DIR/Dropmunk.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
@@ -123,7 +123,7 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
   SIGN_IDENTITY="${DETECTED_ID:--}"
 fi
 
-echo "▸ Signing OS Drop.app ($SIGN_IDENTITY)..."
+echo "▸ Signing Dropmunk.app ($SIGN_IDENTITY)..."
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
   codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null
 else

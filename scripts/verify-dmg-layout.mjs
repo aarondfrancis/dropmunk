@@ -18,7 +18,7 @@ function blob(store, name, type) {
 }
 
 export function verifyLayout(store) {
-  for (const [name, x] of [["OS Drop.app", 180], ["Applications", 480]]) {
+  for (const [name, x] of [["Dropmunk.app", 180], ["Applications", 480]]) {
     const position = blob(store, name, "Iloc");
     if (position.readUInt32BE(0) !== x || position.readUInt32BE(4) !== 182) {
       throw new Error(`Unexpected Finder position for ${name}`);

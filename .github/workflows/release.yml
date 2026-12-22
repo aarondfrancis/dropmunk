@@ -159,23 +159,23 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: bash .github/scripts/signing-keychain.sh import
 
-      - name: Build and sign universal OS Drop.app
+      - name: Build and sign universal Dropmunk.app
         env:
           SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           bash scripts/build-app.sh --universal
-          APP_BUNDLE="build/OS Drop.app"
+          APP_BUNDLE="build/Dropmunk.app"
           codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
           codesign -dv --verbose=4 "$APP_BUNDLE" 2>&1 | grep -E 'flags=.*runtime' >/dev/null
           ditto -c -k --keepParent "$APP_BUNDLE" "$RUNNER_TEMP/OSDrop-app-notarize.zip"
 
-      - name: Notarize and staple OS Drop.app
+      - name: Notarize and staple Dropmunk.app
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: bash .github/scripts/notarize.sh "$RUNNER_TEMP/OSDrop-app-notarize.zip" "build/OS Drop.app"
+        run: bash .github/scripts/notarize.sh "$RUNNER_TEMP/OSDrop-app-notarize.zip" "build/Dropmunk.app"
 
       - name: Package and sign universal DMG
         env:
@@ -184,8 +184,8 @@ jobs:
           set -euo pipefail
           mkdir -p release-artifacts
           REQUIRE_STYLED_DMG=1 bash scripts/package-dmg.sh \
-            --app "build/OS Drop.app" \
-            --output "release-artifacts/OSDrop_${RELEASE_TAG#v}_universal.dmg"
+            --app "build/Dropmunk.app" \
+            --output "release-artifacts/Dropmunk_${RELEASE_TAG#v}_universal.dmg"
 
       - name: Clean up ephemeral signing keychain
         if: always()
@@ -196,7 +196,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: bash .github/scripts/notarize.sh "release-artifacts/OSDrop_${RELEASE_TAG#v}_universal.dmg"
+        run: bash .github/scripts/notarize.sh "release-artifacts/Dropmunk_${RELEASE_TAG#v}_universal.dmg"
 
       - name: Package updater archive, generate latest.json, and upload assets
         env:
@@ -204,16 +204,16 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
-          APP_BUNDLE="build/OS Drop.app"
-          DMG_NAME="OSDrop_${VERSION}_universal.dmg"
-          ARCHIVE_NAME="OSDrop_${VERSION}_universal.app.tar.gz"
+          APP_BUNDLE="build/Dropmunk.app"
+          DMG_NAME="Dropmunk_${VERSION}_universal.dmg"
+          ARCHIVE_NAME="Dropmunk_${VERSION}_universal.app.tar.gz"
           STAGED_DMG="release-artifacts/${DMG_NAME}"
           ARCHIVE_PATH="release-artifacts/${ARCHIVE_NAME}"
 
           codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
           xcrun stapler validate "$APP_BUNDLE"
 
-          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE_PATH" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
+          bash scripts/package-update.sh "$APP_BUNDLE" "$ARCHIVE_PATH"
 
           ARCHIVE_URL="https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}/${ARCHIVE_NAME}"
           DMG_URL="https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}/${DMG_NAME}"
@@ -241,8 +241,8 @@ jobs:
         with:
           name: release-macos-artifacts
           path: |
-            release-artifacts/OSDrop_*_universal.dmg
-            release-artifacts/OSDrop_*_universal.app.tar.gz
+            release-artifacts/Dropmunk_*_universal.dmg
+            release-artifacts/Dropmunk_*_universal.app.tar.gz
             release-artifacts/latest.json
           if-no-files-found: error
 
@@ -277,8 +277,8 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
-          DMG_FILE="OSDrop_${VERSION}_universal.dmg"
-          ARCHIVE_FILE="OSDrop_${VERSION}_universal.app.tar.gz"
+          DMG_FILE="Dropmunk_${VERSION}_universal.dmg"
+          ARCHIVE_FILE="Dropmunk_${VERSION}_universal.app.tar.gz"
           MANIFEST_FILE="latest.json"
 
           for f in "$DMG_FILE" "$ARCHIVE_FILE" "$MANIFEST_FILE"; do
@@ -303,7 +303,7 @@ jobs:
             local app="$1"
             local label="$2"
             if [[ ! -d "$app" ]]; then
-              echo "::error::OS Drop.app missing in $label"
+              echo "::error::Missing $app in $label"
               exit 1
             fi
             codesign --verify --deep --strict --verbose=2 "$app"
@@ -345,7 +345,7 @@ jobs:
 
           # 1. Verify DMG contents
           attach_dmg "$DMG_FILE" read
-          verify_app_bundle "$DMG_MOUNT_POINT/OS Drop.app" "DMG"
+          verify_app_bundle "$DMG_MOUNT_POINT/Dropmunk.app" "DMG"
           detach_dmg
 
           # Run the same validation and archive extraction as the in-app installer.
@@ -390,8 +390,8 @@ jobs:
           VERSION="${RELEASE_TAG#v}"
           bash .github/scripts/ensure-release-tag.sh --verify-only
           bash .github/scripts/ensure-draft-release.sh
-          DMG_FILE="OSDrop_${VERSION}_universal.dmg"
-          ARCHIVE_FILE="OSDrop_${VERSION}_universal.app.tar.gz"
+          DMG_FILE="Dropmunk_${VERSION}_universal.dmg"
+          ARCHIVE_FILE="Dropmunk_${VERSION}_universal.app.tar.gz"
           gh release download "$RELEASE_TAG" --repo "$REPOSITORY" \
             --pattern "$DMG_FILE" --pattern "$ARCHIVE_FILE" --pattern latest.json
           actual="$(sha256sum "$DMG_FILE" "$ARCHIVE_FILE" latest.json | sha256sum | awk '{print $1}')"

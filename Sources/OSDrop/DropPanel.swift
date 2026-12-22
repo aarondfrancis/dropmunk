@@ -132,9 +132,9 @@ enum WhisperKind: Equatable {
 
     var dotColor: Color {
         switch self {
-        case .hover, .watching: return DropmunkBrand.link
+        case .hover, .watching: return DropmunkBrand.amber
         case .drag(true, _): return .white
-        case .uploading: return DropmunkBrand.persimmon
+        case .uploading: return DropmunkBrand.amber
         case .success: return Color(red: 0.32, green: 0.82, blue: 0.60)
         case .error, .drag(false, _): return Color(red: 0.94, green: 0.43, blue: 0.43)
         }
@@ -148,10 +148,10 @@ struct WhisperCapsule: View {
 
     var body: some View {
         Capsule(style: .circular)
-            .fill(Color(red: 0.06, green: 0.07, blue: 0.09).opacity(reduceTransparency ? 1 : 0.84))
-            .overlay(Capsule(style: .circular).fill(DropmunkBrand.persimmon.opacity(highlighted ? 0.14 : 0)))
+            .fill(DropmunkBrand.midnight.opacity(reduceTransparency ? 1 : 0.92))
+            .overlay(Capsule(style: .circular).fill(DropmunkBrand.control.opacity(highlighted ? 0.38 : 0)))
             .overlay(Capsule(style: .circular).strokeBorder(
-                highlighted ? DropmunkBrand.link.opacity(0.9) : .white.opacity(0.14), lineWidth: 1
+                highlighted ? DropmunkBrand.quiet.opacity(0.9) : DropmunkBrand.quiet.opacity(0.2), lineWidth: 1
             ))
     }
 }
@@ -179,7 +179,7 @@ struct WhisperPillView: View {
             HStack(spacing: 5) {
                 Image(systemName: "option")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(DropmunkBrand.link)
+                    .foregroundStyle(DropmunkBrand.quiet)
                     .accessibilityHidden(true)
                 Text("Option-drag to choose")
                     .font(.system(size: 10.5))
@@ -206,7 +206,7 @@ struct WhisperPillView: View {
             if !meta.isEmpty {
                 Text(meta)
                     .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.58))
+                    .foregroundStyle(PopoverTheme.textValue)
                     .lineLimit(1)
             }
         }
@@ -221,6 +221,7 @@ final class WhisperHUDPanel: NSPanel {
     static let shadowInset: CGFloat = 24
     private let hosting: NSHostingView<WhisperPillView>
     private var dismissal: Task<Void, Never>?
+    private(set) var quickActions: S3QuickActionsPanel?
     private(set) var current: (text: String, meta: String, kind: WhisperKind)?
     private var lastAnchorFrame: CGRect = .zero
     private var lastCorner: DropCorner?
@@ -258,6 +259,7 @@ final class WhisperHUDPanel: NSPanel {
     ) {
         // A late tracking event must never replace upload feedback or cancel its timeout.
         if let current, !kind.canReplace(current.kind) { return }
+        removeQuickActions()
 
         let contentChanged = current?.text != text || current?.meta != meta || current?.kind != kind
         let geometryChanged = lastAnchorFrame != panelFrame || lastCorner != corner
@@ -313,15 +315,40 @@ final class WhisperHUDPanel: NSPanel {
 
         // Repeated mouse-enter events must not extend the lifetime of a hint.
         guard contentChanged || !kind.isHint else { return }
+        scheduleDismissal(after: kind.lifetime)
+    }
+
+    func offerLinks(publicLink: Bool, visibleFrame: CGRect, copy: @escaping (S3QuickLink) -> Void) {
+        guard current?.kind == .success, let corner = lastCorner, quickActions == nil else { return }
+        let panel = S3QuickActionsPanel(
+            publicLink: publicLink, message: frame.insetBy(dx: Self.shadowInset, dy: Self.shadowInset),
+            corner: corner, visibleFrame: visibleFrame,
+            hover: { [weak self] inside in
+                guard let self, self.quickActions != nil else { return }
+                self.scheduleDismissal(after: inside ? nil : .seconds(2))
+            }, copy: copy
+        )
+        quickActions = panel
+        scheduleDismissal(after: .seconds(6))
+        panel.alphaValue = alphaValue
+        panel.orderFrontRegardless()
+    }
+
+    private func scheduleDismissal(after lifetime: Duration?) {
         dismissal?.cancel()
         dismissal = nil
-        if let lifetime = kind.lifetime {
-            dismissal = Task { [weak self] in
-                do { try await Task.sleep(for: lifetime) } catch { return }
-                guard !Task.isCancelled else { return }
-                self?.hide()
-            }
+        guard let lifetime else { return }
+        dismissal = Task { [weak self] in
+            do { try await Task.sleep(for: lifetime) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.hide()
         }
+    }
+
+    private func removeQuickActions() {
+        let panel = quickActions
+        quickActions = nil
+        panel?.orderOut(nil)
     }
 
     func hideHover() {
@@ -335,6 +362,7 @@ final class WhisperHUDPanel: NSPanel {
 
     func hide(immediate: Bool = false) {
         guard current != nil || immediate else { return }
+        removeQuickActions()
         current = nil
         dismissal?.cancel()
         dismissal = nil

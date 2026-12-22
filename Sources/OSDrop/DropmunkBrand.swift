@@ -10,13 +10,33 @@ extension Bundle {
 }
 
 enum DropmunkBrand {
-    static let persimmon = Color(red: 1, green: 92 / 255, blue: 16 / 255)
-    static let link = Color(red: 1, green: 150 / 255, blue: 91 / 255)
-    static let ink = Color(red: 34 / 255, green: 12 / 255, blue: 4 / 255)
-    static let backdrop = LinearGradient(
-        colors: [Color(red: 1, green: 0.49, blue: 0.16), persimmon, Color(red: 1, green: 0.39, blue: 0.11)],
-        startPoint: .topLeading, endPoint: .bottomTrailing
+    /// Reserved for the current choice, the primary action, progress and update badges.
+    static let amber = Color(red: 246 / 255, green: 184 / 255, blue: 89 / 255)
+    static let amberFill = LinearGradient(
+        colors: [Color(red: 248 / 255, green: 192 / 255, blue: 103 / 255), Color(red: 238 / 255, green: 163 / 255, blue: 59 / 255)],
+        startPoint: .top, endPoint: .bottom
     )
+    static let onAmber = Color(red: 29 / 255, green: 20 / 255, blue: 6 / 255)
+    /// Links, icons and secondary actions.
+    static let quiet = Color(red: 185 / 255, green: 196 / 255, blue: 223 / 255)
+    /// Switches and sliders, where a white knob has to stand out from the fill.
+    static let control = Color(red: 101 / 255, green: 128 / 255, blue: 196 / 255)
+    static let title = Color(red: 238 / 255, green: 242 / 255, blue: 252 / 255)
+    static let midnight = Color(red: 24 / 255, green: 34 / 255, blue: 60 / 255)
+
+    // Only the chipmunk is persimmon. His colors live in MercuryWell.metal.
+    static let ink = Color(red: 34 / 255, green: 12 / 255, blue: 4 / 255)
+    static var backdrop: some View {
+        LinearGradient(stops: [
+            .init(color: Color(red: 39 / 255, green: 54 / 255, blue: 88 / 255), location: 0),
+            .init(color: Color(red: 28 / 255, green: 40 / 255, blue: 69 / 255), location: 0.45),
+            .init(color: Color(red: 19 / 255, green: 28 / 255, blue: 51 / 255), location: 1)
+        ], startPoint: .top, endPoint: .bottom)
+        .overlay(EllipticalGradient(
+            colors: [Color(red: 61 / 255, green: 80 / 255, blue: 128 / 255).opacity(0.75), .clear],
+            center: UnitPoint(x: 0.12, y: 0.14), endRadiusFraction: 0.6
+        ))
+    }
 
     @MainActor static let portrait = Bundle.dropmunkResources.url(forResource: "Dropmunk", withExtension: "png")
         .flatMap(NSImage.init(contentsOf:))

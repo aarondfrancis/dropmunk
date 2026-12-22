@@ -22,6 +22,7 @@ public struct UploadResponse: Equatable, Sendable {
     public let sha256Hex: String
     public let byteCount: Int64
     public let displayFilename: String
+    public let objectKey: String?
     public let responseSnippet: String?
 
     public init(
@@ -30,6 +31,7 @@ public struct UploadResponse: Equatable, Sendable {
         sha256Hex: String,
         byteCount: Int64,
         displayFilename: String = "",
+        objectKey: String? = nil,
         responseSnippet: String? = nil
     ) {
         self.statusCode = statusCode
@@ -37,6 +39,7 @@ public struct UploadResponse: Equatable, Sendable {
         self.sha256Hex = sha256Hex
         self.byteCount = byteCount
         self.displayFilename = displayFilename
+        self.objectKey = objectKey
         self.responseSnippet = responseSnippet
     }
 }
@@ -44,6 +47,7 @@ public struct UploadResponse: Equatable, Sendable {
 public enum UploadAuth: Equatable, Sendable {
     case bearer(String)
     case hmacSecret(String)
+    case s3(S3Settings)
 }
 
 public enum DropUploadError: LocalizedError, Sendable {
@@ -89,7 +93,7 @@ public final class DropUploader: Sendable {
         self.session = URLSession(configuration: configuration)
     }
 
-    /// Builds an authenticated URLRequest for uploading a file (Bearer OAuth or Dropmunk HMAC-SHA256 webhook).
+    /// Builds the request from the staged file. The S3 object key uses the final (possibly zipped) name.
     public static func buildUploadRequest(
         endpoint: URL,
         fileURL: URL,
@@ -97,11 +101,16 @@ public final class DropUploader: Sendable {
         auth: UploadAuth,
         routeHeader: String?
     ) throws -> (URLRequest, SignedPayloadMetadata) {
+        let (request, meta, _) = try prepareRequest(endpoint: endpoint, fileURL: fileURL,
+            displayFilename: displayFilename, auth: auth, routeHeader: routeHeader)
+        return (request, meta)
+    }
+
+    private static func prepareRequest(
+        endpoint: URL, fileURL: URL, displayFilename: String, auth: UploadAuth, routeHeader: String?
+    ) throws -> (URLRequest, SignedPayloadMetadata, String?) {
         let hmacKey: String
-        switch auth {
-        case .bearer: hmacKey = ""
-        case .hmacSecret(let s): hmacKey = s
-        }
+        if case .hmacSecret(let secret) = auth { hmacKey = secret } else { hmacKey = "" }
         let meta = try WebhookSigner.signFile(at: fileURL, secret: hmacKey)
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -117,6 +126,13 @@ public final class DropUploader: Sendable {
         switch auth {
         case .bearer(let token):
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        case .s3(let settings):
+            guard endpoint == (try settings.bucketURL()) else { throw DropUploadError.invalidEndpoint }
+            let key = try settings.objectKey(for: displayFilename)
+            let put = try S3Signer(settings).put(
+                key: key, sha256: meta.sha256Hex, mime: WebhookSigner.mimeType(for: fileURL)
+            )
+            return (put, meta, key)
         case .hmacSecret:
             request.setValue(meta.webhookID, forHTTPHeaderField: "Webhook-Id")
             request.setValue(meta.timestamp, forHTTPHeaderField: "Webhook-Timestamp")
@@ -124,10 +140,10 @@ public final class DropUploader: Sendable {
                 request.setValue(sig, forHTTPHeaderField: "Webhook-Signature")
             }
         }
-        return (request, meta)
+        return (request, meta, nil)
     }
 
-    /// Streams an immutable snapshot of a file (or auto-zipped folder) with Bearer OAuth or HMAC authentication.
+    /// Streams an immutable snapshot of a file (or auto-zipped folder) to the chosen destination.
     public func uploadFile(
         at sourceURL: URL,
         displayFilenameOverride: String? = nil,
@@ -148,7 +164,7 @@ public final class DropUploader: Sendable {
 
         try Task.checkCancellation()
 
-        let (request, meta) = try Self.buildUploadRequest(
+        let (request, meta, objectKey) = try Self.prepareRequest(
             endpoint: endpoint,
             fileURL: staged.payloadURL,
             displayFilename: staged.displayName,
@@ -171,6 +187,23 @@ public final class DropUploader: Sendable {
 
         guard let http = response as? HTTPURLResponse else {
             throw DropUploadError.transportFailure("Unexpected server response")
+        }
+
+        if let objectKey {
+            guard http.statusCode == 200 else {
+                // S3 XML errors can echo the signed request and access key ID.
+                let detail: String
+                switch http.statusCode {
+                case 301, 307, 400: detail = "Check the S3 region and endpoint."
+                case 401, 403: detail = "Check S3 credentials and PutObject permission."
+                case 404: detail = "S3 bucket not found."
+                case 412: detail = "Object already exists. Rename the file or use randomized names."
+                default: detail = "S3 upload failed."
+                }
+                throw DropUploadError.httpFailure(http.statusCode, detail)
+            }
+            return UploadResponse(statusCode: http.statusCode, webhookID: "", sha256Hex: meta.sha256Hex,
+                                  byteCount: meta.byteCount, displayFilename: staged.displayName, objectKey: objectKey)
         }
 
         if http.statusCode == 401 {
@@ -220,6 +253,14 @@ public final class DropUploader: Sendable {
         switch auth {
         case .bearer(let token):
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        case .s3(let settings):
+            do {
+                guard endpoint == (try settings.bucketURL()) else { throw DropUploadError.invalidEndpoint }
+                request = try S3Signer(settings).headBucket()
+                request.timeoutInterval = 15
+            } catch {
+                return HandshakeResult(ok: false, statusCode: nil, latencyMs: 0, message: error.localizedDescription)
+            }
         case .hmacSecret(let secret):
             let meta = WebhookSigner.sign(data: payload, secret: secret)
             request.setValue(meta.webhookID, forHTTPHeaderField: "Webhook-Id")
@@ -236,6 +277,16 @@ public final class DropUploader: Sendable {
             let ms = max(1, Int(round((CFAbsoluteTimeGetCurrent() - started) * 1000)))
             guard let http = response as? HTTPURLResponse else {
                 return HandshakeResult(ok: false, statusCode: nil, latencyMs: ms, message: "Invalid HTTP response")
+            }
+            if case .s3 = auth {
+                let message: String
+                switch http.statusCode {
+                case 200: message = "Bucket reachable · \(ms)ms"
+                case 403: message = "HeadBucket denied. Uploads can still work without ListBucket permission."
+                default: message = "Bucket check failed (HTTP \(http.statusCode)). Check the region and endpoint."
+                }
+                return HandshakeResult(ok: http.statusCode == 200, statusCode: http.statusCode,
+                                       latencyMs: ms, message: message)
             }
             if (200...299).contains(http.statusCode) {
                 return HandshakeResult(

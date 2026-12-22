@@ -1,14 +1,20 @@
 #!/bin/sh
-# Build, verify and atomically install OS Drop. Set LAUNCH=1 to open it.
+# Build, verify and atomically install Dropmunk. Set LAUNCH=1 to open it.
 # INSTALL_DIR, BUILD_DIR, INSTALL_BUNDLE, SKIP_BUILD and UNIVERSAL are optional.
 set -eu
 
 cd "$(dirname "$0")/.."
-APP="OS Drop.app"
+APP="Dropmunk.app"
 BUNDLE_ID="com.aarondfrancis.osdrop"
 DEST_DIR="${INSTALL_DIR:-/Applications}"
 BUILD_ROOT="${BUILD_DIR:-$PWD/build}"
 BUILT="${INSTALL_BUNDLE:-$BUILD_ROOT/$APP}"
+# An in-place update must use the installed path and its lock. Never
+# create a second copy alongside a legacy installation.
+if [ ! -e "$DEST_DIR/$APP" ] && [ ! -L "$DEST_DIR/$APP" ] && [ ! -d "$DEST_DIR/.$APP.previous" ] &&
+   { [ -d "$DEST_DIR/OS Drop.app" ] || [ -d "$DEST_DIR/.OS Drop.app.previous" ]; }; then
+  APP="OS Drop.app"
+fi
 dest="$DEST_DIR/$APP"
 old="$DEST_DIR/.$APP.previous"
 lock="$DEST_DIR/.$APP.install.lock"
@@ -74,12 +80,12 @@ guard renamex_np(args[1], args[2], UInt32(RENAME_SWAP)) == 0 else {
 }
 
 if running; then
-  echo "Quitting OS Drop…"
+  echo "Quitting Dropmunk…"
   osascript -e "tell application id \"$BUNDLE_ID\" to quit" || true
   i=0
   while running; do
     i=$((i + 1))
-    [ "$i" -le 20 ] || { echo "error: OS Drop didn't quit" >&2; exit 1; }
+    [ "$i" -le 20 ] || { echo "error: Dropmunk didn't quit" >&2; exit 1; }
     sleep 0.5
   done
 fi
@@ -108,7 +114,7 @@ launch_app() {
 }
 
 if [ "${LAUNCH:-0}" = 1 ] && ! launch_app; then
-  echo "error: OS Drop failed to launch" >&2
+  echo "error: Dropmunk failed to launch" >&2
   if [ "$keep_backup" = 1 ]; then
     if exchange_apps; then
       keep_backup=0
@@ -120,4 +126,4 @@ if [ "${LAUNCH:-0}" = 1 ] && ! launch_app; then
   exit 1
 fi
 keep_backup=0
-echo "Installed OS Drop $version at $dest"
+echo "Installed Dropmunk $version at $dest"

@@ -10,18 +10,19 @@ enum PopoverTheme {
     static let height: CGFloat = 544
     static let horizontalInset: CGFloat = 14
 
-    static let surface = Color(red: 30 / 255, green: 30 / 255, blue: 32 / 255)
-    static let cardFill = Color.white.opacity(0.05)
-    static let cardBorder = Color.white.opacity(0.08)
-    static let hairline = Color.white.opacity(0.10)
-    static let footerDivider = Color.white.opacity(0.08)
+    static let surface = DropmunkBrand.midnight
+    private static let moonlight = Color(red: 150 / 255, green: 175 / 255, blue: 235 / 255)
+    static let cardFill = moonlight.opacity(0.08)
+    static let cardBorder = moonlight.opacity(0.14)
+    static let hairline = moonlight.opacity(0.16)
+    static let footerDivider = moonlight.opacity(0.14)
 
     static let textPrimary = Color.white.opacity(0.92)
     static let textRow = Color.white.opacity(0.88)
-    static let textSecondary = Color.white.opacity(0.50)
-    static let textValue = Color.white.opacity(0.60)
-    static let textSubtle = Color.white.opacity(0.45)
-    static let textFooter = Color.white.opacity(0.40)
+    static let textSecondary = DropmunkBrand.quiet.opacity(0.73)
+    static let textValue = DropmunkBrand.quiet.opacity(0.86)
+    static let textSubtle = DropmunkBrand.quiet.opacity(0.66)
+    static let textFooter = DropmunkBrand.quiet.opacity(0.59)
 
     static let guideAmber = Color(red: 240 / 255, green: 176 / 255, blue: 58 / 255)
 }
@@ -33,6 +34,7 @@ struct SettingsPopoverView: View {
     @ObservedObject var prefs: DropPreferences
     @ObservedObject private var well: DisplayWell
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmClearSavedImages = false
     @State private var confirmHistoryRecovery = false
 
@@ -113,7 +115,7 @@ struct SettingsPopoverView: View {
         }
         .frame(width: PopoverTheme.width, height: PopoverTheme.height)
         .background(PopoverTheme.surface)
-        .tint(DropmunkBrand.persimmon)
+        .tint(DropmunkBrand.quiet)
         .preferredColorScheme(.dark)
     }
 
@@ -123,7 +125,7 @@ struct SettingsPopoverView: View {
         let needsSignIn = controller.sessionIssue?.blocksUpload == true
         return HStack(spacing: 8) {
             DropmunkMark.silhouette
-                .foregroundStyle(DropmunkBrand.persimmon)
+                .foregroundStyle(DropmunkBrand.quiet)
                 .frame(width: 20, height: 20)
                 .accessibilityHidden(true)
 
@@ -164,7 +166,7 @@ struct SettingsPopoverView: View {
                         .background(Capsule().fill(Color.white.opacity(0.14)))
                 } else if tab == .updates && controller.updateInfo?.available == true {
                     Circle()
-                        .fill(DropmunkBrand.persimmon)
+                        .fill(DropmunkBrand.amber)
                         .frame(width: 5, height: 5)
                 }
             }
@@ -176,6 +178,35 @@ struct SettingsPopoverView: View {
     // MARK: - Drops Pane
 
     private var recentDropsPane: some View {
+        let selected = controller.selectedDrop
+        return ZStack(alignment: .top) {
+            // Keep the scroll view mounted so Back restores the exact position.
+            dropHistory
+                .offset(x: selected == nil ? 0 : -PopoverTheme.width)
+                .disabled(selected != nil)
+                .allowsHitTesting(selected == nil)
+                .accessibilityHidden(selected != nil)
+
+            if let selected {
+                DropDetailsPane(controller: controller, record: selected) { showDropDetails(nil) }
+                    .id(selected.id)
+                    .transition(.move(edge: .trailing))
+            }
+        }
+        .clipped()
+        .onChange(of: selected?.id) { _, id in
+            if id == nil, controller.selectedDropID != nil { controller.selectedDropID = nil }
+        }
+    }
+
+    @MainActor
+    private func showDropDetails(_ id: UUID?) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            controller.selectedDropID = id
+        }
+    }
+
+    private var dropHistory: some View {
         Group {
             if prefs.recentDrops.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
@@ -251,65 +282,78 @@ struct SettingsPopoverView: View {
     }
 
     private func dropRow(_ drop: DropRecord) -> some View {
-        HStack(spacing: 9) {
-            Text(drop.fileExtension.uppercased().prefix(4))
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 3)
-                .background(RoundedRectangle(cornerRadius: 4.5).fill(badgeColor(for: drop.fileExtension)))
+        let canRetry = drop.status == .failed && drop.sourcePath != nil
+        return Button { showDropDetails(drop.id) } label: {
+            HStack(spacing: 8) {
+                DropFileBadge(fileExtension: drop.fileExtension)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(drop.filename)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(PopoverTheme.textPrimary)
-                    .lineLimit(1)
-                Text([drop.routeLabel, drop.sourceLabel].compactMap { $0 }.joined(separator: " · "))
-                    .font(.system(size: 11))
-                    .foregroundStyle(PopoverTheme.textValue)
-                    .lineLimit(1)
-                HStack(spacing: 5) {
-                    Text(drop.formattedSize)
-                    Text("·")
-                    Text(drop.timestamp, style: .relative)
-                    if let detail = drop.statusDetail, drop.status == .failed {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(drop.filename)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(PopoverTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text([drop.routeLabel, drop.sourceLabel].compactMap { $0 }.joined(separator: " · "))
+                        .font(.system(size: 11))
+                        .foregroundStyle(PopoverTheme.textValue)
+                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(drop.formattedSize)
                         Text("·")
-                        Text(detail).foregroundStyle(.red)
+                        Text(drop.timestamp, style: .relative)
+                        if let detail = drop.statusDetail, drop.status == .failed {
+                            Text("·")
+                            Text(detail).foregroundStyle(.red)
+                        }
                     }
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(PopoverTheme.textSecondary)
+                    .lineLimit(1)
                 }
-                .font(.system(size: 10.5))
-                .foregroundStyle(PopoverTheme.textSecondary)
-                .lineLimit(1)
+
+                Spacer(minLength: 0)
+                switch drop.status {
+                case .failed:
+                    if canRetry {
+                        // Reserve space for the separate Retry button over this row.
+                        Color.clear.frame(width: 44, height: 24)
+                    } else {
+                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+                    }
+                case .uploading:
+                    ProgressView().controlSize(.small)
+                case .delivered:
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.green.opacity(0.85))
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(PopoverTheme.textSubtle)
+                    .frame(width: 8)
+                    .accessibilityHidden(true)
             }
-
-            Spacer()
-
-            if drop.status == .failed {
-                if drop.sourcePath != nil {
-                    Button("Retry") {
-                        controller.requestRetry(drop)
-                    }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(DropmunkBrand.link)
-                    .disabled(controller.installingUpdate)
-                    .help(drop.statusDetail ?? "Retry this drop")
-                } else {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundStyle(.red)
-                        .help(drop.statusDetail ?? "Drop failed")
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(DropActionStyle())
+        .accessibilityHint("Show drop details")
+        .overlay(alignment: .trailing) {
+            if canRetry {
+                Button { controller.requestRetry(drop) } label: {
+                    Text("Retry")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DropmunkBrand.quiet)
+                        .frame(width: 44, height: 24)
+                        .contentShape(Rectangle())
                 }
-            } else if drop.status == .uploading {
-                ProgressView().controlSize(.small)
-            } else {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(Color.green.opacity(0.85))
+                .buttonStyle(DropActionStyle())
+                .disabled(controller.installingUpdate)
+                .help(drop.statusDetail ?? "Retry this drop")
+                .padding(.trailing, 26)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
         .contextMenu {
             if let image = prefs.savedRetryImage(for: drop) {
                 Button("Show Saved Image in Finder") {
@@ -384,7 +428,7 @@ struct SettingsPopoverView: View {
                                     .buttonStyle(.plain)
                                     .focusEffectDisabled()
                                     .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(DropmunkBrand.link)
+                                    .foregroundStyle(DropmunkBrand.quiet)
                                     .padding(.leading, 96)
                                     .padding(.top, 3)
                             }
@@ -411,6 +455,7 @@ struct SettingsPopoverView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .toggleStyle(.switch)
+                        .tint(DropmunkBrand.control)
                         .controlSize(.small)
                         .onChange(of: prefs.windowLayer) { _, _ in
                             controller.onWindowLayerChanged?()
@@ -479,6 +524,7 @@ struct SettingsPopoverView: View {
                             Toggle("", isOn: $prefs.showMenuBarIcon)
                                 .labelsHidden()
                                 .toggleStyle(.switch)
+                                .tint(DropmunkBrand.control)
                                 .controlSize(.small)
                                 .onChange(of: prefs.showMenuBarIcon) { _, _ in
                                     controller.onMenuBarVisibilityChanged?()
@@ -501,6 +547,7 @@ struct SettingsPopoverView: View {
                                 ))
                                 .labelsHidden()
                                 .toggleStyle(.switch)
+                                .tint(DropmunkBrand.control)
                                 .controlSize(.small)
                             }
                             .frame(height: 24)
@@ -535,7 +582,7 @@ struct SettingsPopoverView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 10) {
                             DropmunkMark.silhouette
-                                .foregroundStyle(DropmunkBrand.persimmon)
+                                .foregroundStyle(DropmunkBrand.quiet)
                                 .frame(width: 31, height: 31)
                                 .accessibilityHidden(true)
 
@@ -595,12 +642,12 @@ struct SettingsPopoverView: View {
                                         } label: {
                                             Text(controller.installingUpdate ? "Installing…" : "Install v\(targetVer) & Relaunch")
                                                 .font(.system(size: 12.5, weight: .semibold))
-                                                .foregroundStyle(DropmunkBrand.ink)
+                                                .foregroundStyle(DropmunkBrand.onAmber)
                                                 .frame(maxWidth: .infinity)
                                                 .frame(height: 26)
                                                 .background(
                                                     RoundedRectangle(cornerRadius: 6)
-                                                        .fill(DropmunkBrand.persimmon)
+                                                        .fill(DropmunkBrand.amber)
                                                         .overlay(
                                                             RoundedRectangle(cornerRadius: 6)
                                                                 .fill(
@@ -624,7 +671,7 @@ struct SettingsPopoverView: View {
                                             .buttonStyle(.plain)
                                             .focusEffectDisabled()
                                             .font(.system(size: 12))
-                                            .foregroundStyle(DropmunkBrand.link)
+                                            .foregroundStyle(DropmunkBrand.quiet)
                                             .disabled(controller.installingUpdate)
                                         }
                                     }
@@ -705,7 +752,7 @@ struct SettingsPopoverView: View {
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
                     .font(.system(size: 11))
-                    .foregroundStyle(DropmunkBrand.link)
+                    .foregroundStyle(DropmunkBrand.quiet)
                 }
                 .padding(.horizontal, 2)
                 .padding(.bottom, 14)
@@ -730,11 +777,11 @@ struct SettingsPopoverView: View {
             if info.available, let newVer = info.newVersion {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(DropmunkBrand.persimmon)
+                        .fill(DropmunkBrand.amber)
                         .frame(width: 6, height: 6)
                     Text("v\(newVer) is available")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(DropmunkBrand.link)
+                        .foregroundStyle(DropmunkBrand.quiet)
                 }
             } else {
                 HStack(spacing: 5) {
@@ -827,6 +874,30 @@ struct SettingsPopoverView: View {
             .padding(.horizontal, PopoverTheme.horizontalInset)
             .frame(height: 35)
         }
+    }
+}
+
+struct DropActionStyle: ButtonStyle {
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(.white.opacity(configuration.isPressed ? 0.12 : hovering ? 0.06 : 0),
+                        in: RoundedRectangle(cornerRadius: 7))
+            .onHover { hovering = $0 }
+    }
+}
+
+struct DropFileBadge: View {
+    let fileExtension: String
+
+    var body: some View {
+        Text(fileExtension.uppercased().prefix(4))
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 4.5).fill(badgeColor(for: fileExtension)))
     }
 
     private func badgeColor(for ext: String) -> Color {
@@ -1007,7 +1078,7 @@ private struct MacSlider: View {
                     .frame(height: 4)
 
                 Capsule()
-                    .fill(DropmunkBrand.persimmon)
+                    .fill(DropmunkBrand.control)
                     .frame(width: max(4, thumbX), height: 4)
 
                 Circle()
@@ -1218,7 +1289,7 @@ private struct AppearanceDesktopPreview: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(DropmunkBrand.link)
+                    .foregroundStyle(DropmunkBrand.quiet)
                 }
             }
             .padding(.horizontal, 12)
@@ -1347,17 +1418,21 @@ private struct MarkdownReleaseNotesView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .tint(DropmunkBrand.link)
+        .tint(DropmunkBrand.quiet)
         .textSelection(.enabled)
     }
 
     private func inlineText(_ raw: String) -> Text {
         // Turn bare https:// URLs into markdown links so AttributedString makes them clickable.
         let linked = Self.autolinkBareURLs(in: raw)
-        if let attr = try? AttributedString(
+        if var attr = try? AttributedString(
             markdown: linked,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) {
+            // The quiet link color is close to body text, so underline links too.
+            for (link, range) in attr.runs[AttributeScopes.FoundationAttributes.LinkAttribute.self] where link != nil {
+                attr[range][AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] = .single
+            }
             return Text(attr)
         }
         return Text(verbatim: raw)
@@ -1422,6 +1497,7 @@ struct UpdateProgressView: View {
             } else {
                 ProgressView()
                     .progressViewStyle(.linear)
+                    .tint(DropmunkBrand.amber)
                     .controlSize(.small)
             }
         }
@@ -1444,7 +1520,7 @@ private struct UpdateBarStyle: ProgressViewStyle {
                 .fill(Color.white.opacity(0.14))
                 .overlay(alignment: .leading) {
                     Capsule()
-                        .fill(DropmunkBrand.persimmon)
+                        .fill(DropmunkBrand.amber)
                         .frame(width: geometry.size.width * (configuration.fractionCompleted ?? 0))
                 }
         }

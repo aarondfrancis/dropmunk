@@ -9,12 +9,14 @@ struct DestinationsPane: View {
     private enum Editor: Equatable {
         case server
         case webhook(UUID?)
+        case s3(UUID?, duplicate: Bool = false)
     }
 
     private struct Removal: Identifiable {
         let id: UUID
         let name: String
-        let isServer: Bool
+        let kind: AuthMode
+        var isServer: Bool { kind == .laravelOS }
     }
 
     @State private var editor: Editor?
@@ -25,7 +27,7 @@ struct DestinationsPane: View {
     @State private var hoveringAdd = false
 
     private var busy: Bool { controller.signingIn || controller.testingHandshake }
-    private var empty: Bool { prefs.oauthConnections.isEmpty && prefs.webhookConnections.isEmpty }
+    private var empty: Bool { prefs.oauthConnections.isEmpty && prefs.webhookConnections.isEmpty && prefs.s3Connections.isEmpty }
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -48,12 +50,14 @@ struct DestinationsPane: View {
                                 }
                             }
                         } message: {
-                            Text("Dropmunk will back up the unreadable settings and start with an empty list. You’ll need to sign in and add webhooks again. Your drop history and Keychain items will stay on this Mac.")
+                            Text("Dropmunk will back up the unreadable settings and start with an empty list. You’ll need to set up your destinations again. Your drop history and Keychain items will stay on this Mac.")
                         }
                 } else {
                     switch editor {
                     case .server:
                         connectServer
+                    case .s3(let id, let duplicate):
+                        S3Editor(prefs: prefs, source: id, duplicate: duplicate) { editor = nil }
                     case .webhook(let id):
                         WebhookEditor(prefs: prefs, id: id) { editor = nil }
                     case nil:
@@ -73,13 +77,16 @@ struct DestinationsPane: View {
         .alert(item: $removal) { item in
             Alert(
                 title: Text(item.isServer ? "Sign out of \(item.name)?" : "Remove \(item.name)?"),
-                message: Text("This removes \(item.isServer ? "the account and its destinations" : "the webhook") from this Mac. To send any failed drops there again, you’ll need to drop the files again."),
+                message: Text("This removes \(item.isServer ? "the account and its destinations" : "the destination") from this Mac. To send any failed drops there again, you’ll need to drop the files again."),
                 primaryButton: .destructive(Text(item.isServer ? "Sign Out" : "Remove")) {
                     if item.isServer {
                         controller.signOut(item.id)
                     } else {
                         controller.invalidateAccountOperations()
-                        do { try prefs.removeWebhook(item.id) }
+                        do {
+                            if item.kind == .s3 { try prefs.removeS3(item.id) }
+                            else { try prefs.removeWebhook(item.id) }
+                        }
                         catch { localError = error.localizedDescription }
                     }
                 },
@@ -89,7 +96,11 @@ struct DestinationsPane: View {
         .onChange(of: controller.setupRequest, initial: true) { _, choice in
             guard let choice else { return }
             controller.setupRequest = nil
-            edit(choice == .server ? .server : .webhook(nil))
+            switch choice {
+            case .server: edit(.server)
+            case .webhook: edit(.webhook(nil))
+            case .s3: edit(.s3(nil))
+            }
         }
         .onChange(of: controller.signingIn, initial: true) { _, signingIn in
             if !signingIn, editor == .server, controller.handshakeStatus?.ok == true {
@@ -121,7 +132,7 @@ struct DestinationsPane: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             Text("Where should your drops go?")
                 .font(.system(size: 15, weight: .semibold))
-            Text("Connect a server or add a webhook. Your first destination becomes the default.")
+            Text("Your first destination becomes the default.")
                 .font(.system(size: 12))
                 .foregroundStyle(PopoverTheme.textValue)
                 .fixedSize(horizontal: false, vertical: true)
@@ -131,6 +142,8 @@ struct DestinationsPane: View {
                 MacGroupedCard {
                     VStack(spacing: 0) {
                         addRow("Connect a Server", detail: "Sign in with Laravel OS or another compatible server.", icon: "person.crop.circle", action: .server)
+                        Divider()
+                        addRow("Add S3 Storage", detail: "Upload to a bucket and optionally copy a link.", icon: "externaldrive", action: .s3(nil))
                         Divider()
                         addRow("Add a Webhook", detail: "Send files to a URL with an optional signing key.", icon: "link", action: .webhook(nil))
                     }
@@ -142,7 +155,7 @@ struct DestinationsPane: View {
     private func addRow(_ title: String, detail: String, icon: String, action: Editor) -> some View {
         Button { edit(action) } label: {
             HStack(spacing: 10) {
-                Image(systemName: icon).font(.system(size: 19)).frame(width: 24).foregroundStyle(DropmunkBrand.link)
+                Image(systemName: icon).font(.system(size: 19)).frame(width: 24).foregroundStyle(DropmunkBrand.quiet)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.system(size: 13, weight: .medium))
                     Text(detail).font(.system(size: 11.5)).foregroundStyle(PopoverTheme.textValue)
@@ -213,7 +226,10 @@ struct DestinationsPane: View {
                 serverCard(account, targets: groups[account.id] ?? [])
             }
             ForEach(prefs.webhookConnections) { hook in
-                if let target = groups[hook.id]?.first { webhookCard(hook, target: target) }
+                if let target = groups[hook.id]?.first { singleCard(target) }
+            }
+            ForEach(prefs.s3Connections) { bucket in
+                if let target = groups[bucket.id]?.first { singleCard(target) }
             }
         }
     }
@@ -222,12 +238,13 @@ struct DestinationsPane: View {
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         return Menu {
             Button("Connect a Server…", systemImage: "person.crop.circle") { edit(.server) }
+            Button("Add S3 Storage…", systemImage: "externaldrive") { edit(.s3(nil)) }
             Button("Add a Webhook…", systemImage: "link") { edit(.webhook(nil)) }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "plus")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(DropmunkBrand.link)
+                    .foregroundStyle(DropmunkBrand.quiet)
                 Text("Add")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(PopoverTheme.textPrimary)
@@ -274,7 +291,7 @@ struct DestinationsPane: View {
                         Button("Sign In Again…") { controller.startOAuthSignIn(replacing: id) }
                         Divider()
                         Button("Sign Out…", role: .destructive) {
-                            removal = Removal(id: id, name: account.name, isServer: true)
+                            removal = Removal(id: id, name: account.name, kind: .laravelOS)
                         }
                     } label: { Image(systemName: "ellipsis.circle") }
                         .menuStyle(.borderlessButton)
@@ -309,17 +326,24 @@ struct DestinationsPane: View {
         }
     }
 
-    private func webhookCard(_ hook: WebhookConnection, target: DropDestination) -> some View {
-        MacGroupedCard {
+    private func singleCard(_ target: DropDestination) -> some View {
+        let id = target.id.connectionID
+        let storage = target.authMode == .s3
+        return MacGroupedCard {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 4) {
                     destinationRow(target)
                     Menu {
-                        Button("Edit Webhook…") { edit(.webhook(hook.id)) }
-                            .disabled(prefs.webhookSettings(for: hook.id) == nil)
+                        if storage {
+                            Button("Edit S3 Storage…") { edit(.s3(id)) }.disabled(!target.isAvailable)
+                            Button("Duplicate…") { edit(.s3(id, duplicate: true)) }.disabled(!target.isAvailable)
+                        } else {
+                            Button("Edit Webhook…") { edit(.webhook(id)) }
+                                .disabled(prefs.webhookSettings(for: id) == nil)
+                        }
                         Divider()
-                        Button("Remove Webhook…", role: .destructive) {
-                            removal = Removal(id: hook.id, name: target.name, isServer: false)
+                        Button(storage ? "Remove S3 Storage…" : "Remove Webhook…", role: .destructive) {
+                            removal = Removal(id: id, name: target.name, kind: target.authMode)
                         }
                     } label: { Image(systemName: "ellipsis.circle") }
                         .menuStyle(.borderlessButton)
@@ -328,11 +352,11 @@ struct DestinationsPane: View {
                         .disabled(busy)
                         .accessibilityLabel("Manage \(target.name)")
                 }
-                if let error = prefs.credentialError(for: hook.id) {
+                if let error = prefs.credentialError(for: id) {
                     notice(error)
-                    Button("Retry Keychain") { prefs.reloadCredentials(for: hook.id) }.padding(.vertical, 6)
+                    Button("Retry Keychain") { prefs.reloadCredentials(for: id) }.padding(.vertical, 6)
                 }
-                feedback(hook.id)
+                feedback(id)
             }
             .padding(.horizontal, 10)
         }
@@ -368,11 +392,14 @@ struct DestinationsPane: View {
                 HStack(spacing: 8) {
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 15))
-                        .foregroundStyle(selected ? DropmunkBrand.link : PopoverTheme.textFooter)
+                        .foregroundStyle(selected ? DropmunkBrand.amber : PopoverTheme.textFooter)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(target.name).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
                         if denied {
                             Text("Access denied").font(.system(size: 10.5)).foregroundStyle(PopoverTheme.guideAmber)
+                        } else if let storage = prefs.s3Settings(for: target.id.connectionID) {
+                            Text("\(storage.bucket) · \(storage.afterUpload.label)")
+                                .font(.system(size: 10.5)).foregroundStyle(PopoverTheme.textValue).lineLimit(1)
                         } else if target.authMode == .customWebhook {
                             Text("Webhook · " + target.source)
                                 .font(.system(size: 10.5)).foregroundStyle(PopoverTheme.textValue).lineLimit(1)
@@ -393,7 +420,7 @@ struct DestinationsPane: View {
             .help(selected ? "\(target.name) is the default" : "Make \(target.name) the default")
             Button("Test") { controller.runHandshake(for: target.id) }
                 .buttonStyle(.plain)
-                .foregroundStyle(DropmunkBrand.link)
+                .foregroundStyle(DropmunkBrand.quiet)
                 .font(.system(size: 11))
                 .disabled(!target.isAvailable || busy)
                 .help("Test Connection to \(target.name)")

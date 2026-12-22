@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import OSDropCore
 
-enum SetupChoice { case server, webhook }
+enum SetupChoice { case server, webhook, s3 }
 
 struct WelcomeView: View {
     let choose: (SetupChoice) -> Void
@@ -16,6 +16,7 @@ struct WelcomeView: View {
             Text("Dropmunk")
                 .font(.system(size: 35, weight: .semibold, design: .rounded))
                 .tracking(-0.9)
+                .foregroundStyle(DropmunkBrand.title)
             Text("Drop a file into the dent in your desktop.\nIt goes straight to the destination you choose.")
                 .font(.system(size: 15))
                 .multilineTextAlignment(.center)
@@ -36,7 +37,10 @@ struct WelcomeView: View {
             .keyboardShortcut(.defaultAction)
             .padding(.top, 25)
 
-            Button("Add a Webhook") { choose(.webhook) }
+            HStack(spacing: 22) {
+                Button("Add a Webhook") { choose(.webhook) }
+                Button("Add S3 Storage") { choose(.s3) }
+            }
                 .buttonStyle(.plain)
                 .font(.system(size: 14, weight: .medium))
                 .underline()
@@ -56,19 +60,20 @@ struct WelcomeView: View {
             .padding(.horizontal, 22)
             .padding(.bottom, 20)
         }
-        .foregroundStyle(DropmunkBrand.ink)
+        .foregroundStyle(DropmunkBrand.quiet)
         .frame(width: 520, height: 644)
         .background(DropmunkBrand.backdrop)
-        .preferredColorScheme(.light)
+        .preferredColorScheme(.dark)
     }
 }
 
 private struct WelcomeButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(.white)
-            .background(Capsule().fill(DropmunkBrand.ink.opacity(configuration.isPressed ? 0.76 : 1)))
-            .shadow(color: DropmunkBrand.ink.opacity(0.22), radius: 6, y: 4)
+            .foregroundStyle(DropmunkBrand.onAmber)
+            .background(Capsule().fill(DropmunkBrand.amberFill))
+            .brightness(configuration.isPressed ? -0.08 : 0)
+            .shadow(color: .black.opacity(0.3), radius: 6, y: 4)
     }
 }
 
@@ -81,7 +86,7 @@ final class WelcomeWindow: NSWindow {
         guard !defaults.bool(forKey: key) else { return false }
         defaults.set(true, forKey: key)
         return !prefs.destinationLoadFailed && !prefs.historyLoadFailed
-            && prefs.oauthConnections.isEmpty && prefs.webhookConnections.isEmpty
+            && prefs.oauthConnections.isEmpty && prefs.webhookConnections.isEmpty && prefs.s3Connections.isEmpty
             && prefs.recentDrops.isEmpty && !prefs.showBlendMigrationNotice
     }
 

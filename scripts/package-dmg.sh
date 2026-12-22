@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packages a signed OS Drop.app into a styled macOS DMG with hidden support files.
+# Packages a signed Dropmunk.app into a styled macOS DMG with hidden support files.
 #
 # Usage:
 #   bash scripts/package-dmg.sh [--app <path>] [--output <path>] [--sign-identity <id>]
@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/dmg-mount.sh"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 if [[ "$BUILD_DIR" != /* ]]; then BUILD_DIR="$ROOT/$BUILD_DIR"; fi
-APP_BUNDLE="$BUILD_DIR/OS Drop.app"
+APP_BUNDLE="$BUILD_DIR/Dropmunk.app"
 OUTPUT_DMG=""
 SIGN_IDENTITY="${SIGN_IDENTITY:-${APPLE_SIGNING_IDENTITY:-}}"
 
@@ -49,7 +49,7 @@ else
 fi
 
 if [[ -z "$OUTPUT_DMG" ]]; then
-  OUTPUT_DMG="$BUILD_DIR/OSDrop_${APP_VERSION}_${ARCH_SUFFIX}.dmg"
+  OUTPUT_DMG="$BUILD_DIR/Dropmunk_${APP_VERSION}_${ARCH_SUFFIX}.dmg"
 fi
 
 WORK_DIR="$(mktemp -d)"
@@ -73,8 +73,8 @@ mkdir -p "$STAGING_DIR/.background" "$(dirname "$OUTPUT_DMG")"
 echo "▸ Generating DMG background artwork..."
 swift "$ROOT/scripts/generate-dmg-background.swift" "$STAGING_DIR/.background/dmg-background.tiff"
 
-echo "▸ Staging OS Drop.app for DMG..."
-ditto "$APP_BUNDLE" "$STAGING_DIR/OS Drop.app"
+echo "▸ Staging Dropmunk.app for DMG..."
+ditto "$APP_BUNDLE" "$STAGING_DIR/Dropmunk.app"
 ln -s /Applications "$STAGING_DIR/Applications"
 
 ICON_SRC="$APP_BUNDLE/Contents/Resources/AppIcon.icns"
@@ -97,7 +97,7 @@ echo "▸ Mounting disk image to apply Finder layout..."
 attach_dmg "$RW_DMG" layout
 MOUNT_POINT="$DMG_MOUNT_POINT"
 
-# Identify the precise mounted disk even if another OS Drop volume is open.
+# Identify the precise mounted disk even if another Dropmunk volume is open.
 sleep 1
 if osascript - "$MOUNT_POINT" <<'APPLESCRIPT'
 on run argv
@@ -118,7 +118,7 @@ on run argv
             set icon size of viewOptions to 128
             set text size of viewOptions to 13
             set background picture of viewOptions to artwork
-            set position of item "OS Drop.app" of layoutWindow to {180, 182}
+            set position of item "Dropmunk.app" of layoutWindow to {180, 182}
             set position of item "Applications" of layoutWindow to {480, 182}
             delay 1
             update mountedFolder without registering applications
@@ -158,7 +158,7 @@ sleep 1
 detach_dmg
 
 echo "▸ Converting to compressed UDZO DMG..."
-CANDIDATE="$WORK_DIR/OS Drop.dmg"
+CANDIDATE="$WORK_DIR/Dropmunk.dmg"
 hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$CANDIDATE" >/dev/null
 
 echo "▸ Verifying Finder metadata and artwork..."

@@ -3,6 +3,26 @@ import Foundation
 extension DropPreferences {
     public var oauthConnections: [OAuthConnection] { destinationStore.catalog.accounts }
     public var webhookConnections: [WebhookConnection] { destinationStore.catalog.webhooks }
+    public var s3Connections: [S3Connection] { destinationStore.catalog.storage ?? [] }
+    public func s3Settings(for id: UUID) -> S3Settings? { destinationStore.storage[id] }
+
+    @discardableResult
+    public func saveS3(id: UUID? = nil, name: String, settings: S3Settings) throws -> UUID {
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard DropDestination.validName(label) else { throw DestinationError.invalidName }
+        guard !s3Connections.contains(where: { $0.id != id && $0.name.lowercased() == label.lowercased() })
+        else { throw DestinationError.duplicateName }
+        if let id, s3Settings(for: id) == nil { throw DestinationError.unavailable }
+        let connection = S3Connection(id: id ?? UUID(), name: label)
+        try destinationStore.store(connection, settings: settings)
+        return connection.id
+    }
+
+    public func removeS3(_ id: UUID) throws {
+        guard s3Connections.contains(where: { $0.id == id }) else { throw DestinationError.unavailable }
+        try destinationStore.remove(id)
+    }
+
     public var destinationLoadFailed: Bool { destinationStore.loadFailed }
     public var defaultDestinationID: DropDestinationID? { destinationStore.catalog.defaultID }
     public var defaultDestination: DropDestination? { defaultDestinationID.flatMap(destination) }
@@ -130,6 +150,7 @@ extension DropPreferences {
         }
         set {
             var catalog = destinationStore.catalog
+            guard newValue != .s3 else { return }
             catalog.defaultID = newValue == .laravelOS ? legacyOAuth?.preferredID : .webhook(DestinationCatalog.legacyWebhookID)
             try? destinationStore.commit(catalog)
         }

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Generates and validates `latest.json` for OS Drop's GitHub Releases auto-updater.
+ * Generates and validates `latest.json` for Dropmunk's GitHub Releases auto-updater.
  *
  * Usage:
  *   node scripts/generate-update-manifest.mjs \
- *     --version 0.2.0 \
- *     --archive path/to/OSDrop_0.2.0_universal.app.tar.gz \
- *     --url https://github.com/aarondfrancis/os-drop/releases/download/v0.2.0/OSDrop_0.2.0_universal.app.tar.gz \
- *     --dmg-url https://github.com/aarondfrancis/os-drop/releases/download/v0.2.0/OSDrop_0.2.0_universal.dmg \
+ *     --version 0.2.1 \
+ *     --archive path/to/Dropmunk_0.2.1_universal.app.tar.gz \
+ *     --url https://github.com/aarondfrancis/os-drop/releases/download/v0.2.1/Dropmunk_0.2.1_universal.app.tar.gz \
+ *     --dmg-url https://github.com/aarondfrancis/os-drop/releases/download/v0.2.1/Dropmunk_0.2.1_universal.dmg \
  *     --notes "Release notes" \
  *     --output path/to/latest.json
  */

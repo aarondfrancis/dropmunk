@@ -12,6 +12,8 @@ extension DropPreferences {
     private func credentials(for target: DropDestination) -> UploadAuth? {
         guard target.isAvailable else { return nil }
         switch target.authMode {
+        case .s3:
+            return s3Settings(for: target.id.connectionID).map(UploadAuth.s3)
         case .laravelOS:
             return oauthToken(for: target.id.connectionID).map(UploadAuth.bearer)
         case .customWebhook:
@@ -39,6 +41,7 @@ extension DropPreferences {
     }
 
     private func matchesOwner(_ owner: DropAccount?, of target: DropDestination) -> Bool {
+        if target.authMode == .s3 { return owner != nil && owner == target.account }
         if target.authMode == .customWebhook { return owner == nil }
         guard let owner, let connection = oauthConnection(target.id.connectionID) else { return false }
         return connection.matches(owner)
@@ -68,7 +71,7 @@ extension DropPreferences {
         case .laravelOS:
             if record.account == nil { return legacyRetryConfirmation(for: record)?.destinationID }
             return DropDestinationID(connectionID: DestinationCatalog.legacyAccountID, destinationID: "inbox")
-        case nil: return nil
+        case .s3, nil: return nil
         }
     }
 
@@ -92,6 +95,16 @@ extension DropPreferences {
             target: target, retry: record
         ) else { return (nil, DestinationError.unavailable.localizedDescription) }
         return (job, nil)
+    }
+
+    /// Re-sign only for the original bucket, key owner and folder. Never persist a bearer URL.
+    public func storageForDeliveredDrop(_ record: DropRecord) -> S3Settings? {
+        guard record.status == .delivered, record.authMode == .s3, let key = record.objectKey,
+              let id = record.destinationID, let target = destination(id), target.authMode == .s3,
+              record.endpointFingerprint == DropDestination.fingerprint(target.endpoint),
+              matchesOwner(record.account, of: target), let settings = s3Settings(for: id.connectionID),
+              key.hasPrefix(settings.folder) else { return nil }
+        return settings
     }
 
     public func legacyRetryConfirmation(for record: DropRecord) -> LegacyRetryConfirmation? {

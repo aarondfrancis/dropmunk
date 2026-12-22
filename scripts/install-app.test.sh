@@ -3,7 +3,7 @@
 set -eu
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
-app="OS Drop.app"
+app="Dropmunk.app"
 unset INSTALL_BUNDLE UNIVERSAL LAUNCH
 export INSTALL_DIR="$root/apps with spaces" SKIP_BUILD=1 BUILD_DIR="$root/build products"
 built="$BUILD_DIR/$app"
@@ -22,7 +22,7 @@ cat > "$root/bin/osascript" <<'MOCK'
 MOCK
 cat > "$root/bin/open" <<'MOCK'
 #!/bin/sh
-[ "$1" = "$INSTALL_DIR/OS Drop.app" ] || exit 1
+[ "$1" = "$INSTALL_DIR/Dropmunk.app" ] || exit 1
 touch "$INSTALL_DIR/attempted"
 [ "${ALLOW_LAUNCH:-0}" = 1 ] || exit 1
 touch "$INSTALL_DIR/running"
@@ -86,6 +86,17 @@ INSTALL_DIR="$root/first install" BUILD_DIR="build products" LAUNCH=1 ALLOW_LAUN
 test -f "$root/first install/running"
 test -f "$root/first install/$app/replacement"
 test ! -e "$root/first install/$app/stale"
+# Use the existing path for a legacy install and keep the old updater lock.
+legacy="$root/legacy"
+mkdir -p "$legacy/OS Drop.app"
+shlock -p "$$" -f "$legacy/.OS Drop.app.install.lock"
+if INSTALL_DIR="$legacy" sh "$installer" 2>"$root/error"; then exit 1; fi
+grep -q "acquire install lock" "$root/error"
+rm "$legacy/.OS Drop.app.install.lock"
+INSTALL_DIR="$legacy" sh "$installer"
+test -f "$legacy/OS Drop.app/replacement"
+test ! -e "$legacy/$app"
+
 # If rollback itself fails, keep the previous copy and report where to recover it.
 mkdir -p "$root/recovery/$app"
 touch "$root/recovery/$app/original"

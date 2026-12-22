@@ -4,9 +4,7 @@
 //   - Directory 1: 1320 x 800 at 144 DPI (sRGB)
 //
 // Matches the 660 x 428 Finder DMG window (400pt content + 28pt title bar) with icons at
-// (180, 182) and (480, 182) in top-left Finder coordinates. The mid-tone copper band
-// behind Finder's icon labels (y ≈ 248–272) keeps both Light Mode (black) and Dark Mode
-// (white) Finder labels legible.
+// (180, 182) and (480, 182) in top-left Finder coordinates.
 import AppKit
 import CoreGraphics
 import CoreText
@@ -98,49 +96,13 @@ func renderPNG(scale: Int, to url: URL) {
     cg.translateBy(x: 0, y: CGFloat(pxH))
     cg.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
 
-    // Keep the persimmon icon distinct from the warm cream above it. The
-    // darker center gives Finder's light and dark icon labels enough contrast.
-    let skyColors: [CGColor] = [
-        srgb(1.000, 0.932, 0.802),
-        srgb(1.000, 0.790, 0.587),
-        srgb(1.000, 0.538, 0.240),
-        srgb(0.837, 0.330, 0.115),
-        srgb(1.000, 0.502, 0.225),
-        srgb(1.000, 0.688, 0.416),
-    ]
-    let skyLocations: [CGFloat] = [0.0, 0.22, 0.44, 0.64, 0.82, 1.0]
-    if let skyGrad = CGGradient(colorsSpace: cs, colors: skyColors as CFArray, locations: skyLocations) {
-        cg.drawLinearGradient(
-            skyGrad,
-            start: CGPoint(x: 0, y: 0),
-            end: CGPoint(x: 0, y: heightPt),
-            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-        )
+    // A quiet, warm paper background keeps the saturated icon and folder distinct.
+    let paper = [srgb(0.998, 0.992, 0.980), srgb(0.926, 0.919, 0.910)]
+    if let gradient = CGGradient(colorsSpace: cs, colors: paper as CFArray, locations: [0, 1]) {
+        cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 0, y: heightPt), options: [])
     }
 
-    // 2. Smooth eased elliptical corner vignette (no hard transition ring)
-    cg.saveGState()
-    cg.translateBy(x: 330, y: 230)
-    cg.scaleBy(x: 490, y: 315)
-    let vignetteColors: [CGColor] = [
-        srgb(0.318, 0.070, 0.013, 0.00),
-        srgb(0.318, 0.070, 0.013, 0.06),
-        srgb(0.318, 0.070, 0.013, 0.22),
-        srgb(0.318, 0.070, 0.013, 0.48),
-    ]
-    if let vignetteGrad = CGGradient(colorsSpace: cs, colors: vignetteColors as CFArray, locations: [0.42, 0.64, 0.83, 1.0]) {
-        cg.drawRadialGradient(
-            vignetteGrad,
-            startCenter: .zero,
-            startRadius: 0,
-            endCenter: .zero,
-            endRadius: 1,
-            options: [.drawsAfterEndLocation]
-        )
-    }
-    cg.restoreGState()
-
-    // 3. Minimal fading hairline arrow between Dropmunk icon and Applications folder (exact icon centerline y = 182)
+    let arrowInk = srgb(0.35, 0.32, 0.30, 0.76)
     let arrowY = iconCenterYFromTop
     let x0 = appCenterX + 86 // 266
     let x1 = applicationsCenterX - 89 // 391
@@ -153,8 +115,8 @@ func renderPNG(scale: Int, to url: URL) {
     cg.addPath(strokedShaft)
     cg.clip()
     let arrowColors: [CGColor] = [
-        srgb(1.0, 1.0, 1.0, 0.0),
-        srgb(1.0, 1.0, 1.0, 0.84),
+        arrowInk.copy(alpha: 0)!,
+        arrowInk,
     ]
     if let arrowGrad = CGGradient(colorsSpace: cs, colors: arrowColors as CFArray, locations: [0.0, 1.0]) {
         cg.drawLinearGradient(
@@ -172,14 +134,14 @@ func renderPNG(scale: Int, to url: URL) {
     headPath.addLine(to: CGPoint(x: x1, y: arrowY))
     headPath.addLine(to: CGPoint(x: x1 - 7.0, y: arrowY + 6.5))
     cg.addPath(headPath)
-    cg.setStrokeColor(srgb(1.0, 1.0, 1.0, 0.84))
+    cg.setStrokeColor(arrowInk)
     cg.setLineWidth(1.6)
     cg.setLineCap(.round)
     cg.setLineJoin(.round)
     cg.strokePath()
     cg.restoreGState()
 
-    // 4. Floor instruction caption rendered directly via CoreText (zero AppKit double-scaling!)
+    // Draw the caption at the same point size on both displays.
     //    In unflipped CG coordinates: baseline y = heightPt - 372 = 28pt from bottom edge.
     cg.restoreGState()
 
@@ -194,7 +156,7 @@ func renderPNG(scale: Int, to url: URL) {
 
     let captionAttrs: [NSAttributedString.Key: Any] = [
         .font: styledFont,
-        .foregroundColor: srgb(0.134, 0.048, 0.016, 0.98),
+        .foregroundColor: srgb(0.32, 0.30, 0.29),
         .kern: 0.1,
     ]
     let attrString = NSAttributedString(string: "Drag the chipmunk to Applications", attributes: captionAttrs)
@@ -205,10 +167,10 @@ func renderPNG(scale: Int, to url: URL) {
     CTLineDraw(line, cg)
     cg.restoreGState()
 
-    // 5. Subtle monochrome anti-banding grain directly in the pixel buffer (±2.5 / 255)
+    // Add just enough monochrome grain to prevent banding (±1 / 255).
     var noise = DeterministicNoise()
     for idx in stride(from: 0, to: pixels.count, by: 4) {
-        let delta = Int(noise.nextByte() % 7) - 3
+        let delta = Int(noise.nextByte() % 3) - 1
         pixels[idx] = UInt8(clamping: Int(pixels[idx]) + delta)
         pixels[idx + 1] = UInt8(clamping: Int(pixels[idx + 1]) + delta)
         pixels[idx + 2] = UInt8(clamping: Int(pixels[idx + 2]) + delta)

@@ -109,15 +109,34 @@ final class UpdateInstallationTests: XCTestCase {
         try assertCleanOriginal()
     }
 
+    func testLegacyArchiveUpdatesDropmunkAtItsInstalledPath() async throws {
+        let installed = root.appendingPathComponent("Dropmunk.app", isDirectory: true)
+        try fm.moveItem(at: new, to: installed)
+        try await AppUpdater.atomicSwapApp(extractedApp: old, destination: installed, verifyStaged: { staged in
+            XCTAssertEqual(staged.lastPathComponent, "Dropmunk.app")
+        }) { app in
+            XCTAssertEqual(app, installed)
+            XCTAssertEqual(AppUpdater.installingProcessID(for: app), getpid())
+            XCTAssertEqual(try String(contentsOf: app.appendingPathComponent("Contents/version"), encoding: .utf8), "OS Drop.app")
+        }
+        XCTAssertNil(AppUpdater.installingProcessID(for: installed))
+    }
+
     func testReleaseArchiveRoundTrip() throws {
         let packaged = ProcessInfo.processInfo.environment["OSDROP_TEST_BUNDLE"]
         let source = packaged.map { URL(fileURLWithPath: $0) } ?? old
-        let archive = root.appendingPathComponent("update.app.tar.gz")
-        let tar = try AppUpdater.runProcess("/usr/bin/tar", arguments: [
-            "--no-mac-metadata", "-czf", archive.path, "-C", source.deletingLastPathComponent().path, source.lastPathComponent
-        ])
-        XCTAssertEqual(tar.status, 0, tar.stderr)
+        let archive: URL
+        if packaged != nil {
+            archive = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["OSDROP_TEST_ARCHIVE"]))
+        } else {
+            archive = root.appendingPathComponent("update.app.tar.gz")
+            let tar = try AppUpdater.runProcess("/usr/bin/tar", arguments: [
+                "--no-mac-metadata", "-czf", archive.path, "-C", source.deletingLastPathComponent().path, source.lastPathComponent
+            ])
+            XCTAssertEqual(tar.status, 0, tar.stderr)
+        }
         let extracted = try AppUpdater.extractArchive(archive, to: root.appendingPathComponent("staging"))
+        XCTAssertEqual(extracted.lastPathComponent, "OS Drop.app")
         if packaged != nil {
             let signature = try AppUpdater.runProcess(
                 "/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", extracted.path]
@@ -141,12 +160,12 @@ final class UpdateInstallationTests: XCTestCase {
         let repository = try XCTUnwrap(env["GITHUB_REPOSITORY"])
         let team = try XCTUnwrap(env["APPLE_TEAM_ID"])
         let staging = URL(fileURLWithPath: try XCTUnwrap(env["UPDATE_STAGING"]), isDirectory: true)
-        let rootURL = "https://github.com/\(repository)/releases/download/\(tag)/OSDrop_\(version)_universal"
+        let rootURL = "https://github.com/\(repository)/releases/download/\(tag)/Dropmunk_\(version)_universal"
         let data = try Data(contentsOf: workspace.appendingPathComponent("latest.json"))
         guard data.count <= AppUpdater.maxManifestBytes else { return XCTFail("Oversized manifest") }
         let manifest = try JSONDecoder().decode(UpdateManifest.self, from: data)
         let validated = try AppUpdater.validateManifest(manifest, allowLocalhostHTTP: false)
-        let archive = workspace.appendingPathComponent("OSDrop_\(version)_universal.app.tar.gz")
+        let archive = workspace.appendingPathComponent("Dropmunk_\(version)_universal.app.tar.gz")
         let size = try archive.resourceValues(forKeys: [.fileSizeKey]).fileSize
         guard validated.version.description == version,
               manifest.url == "\(rootURL).app.tar.gz", manifest.dmgUrl == "\(rootURL).dmg",

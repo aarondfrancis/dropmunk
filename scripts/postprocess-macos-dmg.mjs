@@ -106,8 +106,8 @@ if (process.platform !== "darwin") {
 const requestedPaths = process.argv.slice(2);
 if (requestedPaths[0] === "--mounted") {
   const mountPoint = requestedPaths[1];
-  if (!mountPoint || !existsSync(path.join(mountPoint, "OS Drop.app"))) {
-    throw new Error("Expected a mounted OS Drop disk image");
+  if (!mountPoint || !existsSync(path.join(mountPoint, "Dropmunk.app"))) {
+    throw new Error("Expected a mounted Dropmunk disk image");
   }
   markInvisibleRecursive(path.join(mountPoint, ".background"));
   markInvisible(path.join(mountPoint, ".VolumeIcon.icns"));

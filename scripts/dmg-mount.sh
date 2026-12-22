@@ -17,7 +17,7 @@ attach_dmg() {
   esac
   DMG_MOUNT_ROOT="$(mktemp -d)"
   if [[ "$mode" != layout ]]; then
-    DMG_MOUNT_POINT="$DMG_MOUNT_ROOT/OS Drop"
+    DMG_MOUNT_POINT="$DMG_MOUNT_ROOT/Dropmunk"
     mkdir "$DMG_MOUNT_POINT"
     options+=(-mountpoint "$DMG_MOUNT_POINT")
   fi
@@ -28,8 +28,8 @@ attach_dmg() {
     return 72
   fi
   DMG_ATTACHMENT_UNKNOWN=0
-  if [[ "$result" != 0 || -z "$DMG_DEVICE" || -z "$DMG_MOUNT_POINT" || ! -d "$DMG_MOUNT_POINT/OS Drop.app" ]]; then
-    echo "error: could not mount OS Drop image at $DMG_MOUNT_POINT" >&2
+  if [[ "$result" != 0 || -z "$DMG_DEVICE" || -z "$DMG_MOUNT_POINT" || ! -d "$DMG_MOUNT_POINT/Dropmunk.app" ]]; then
+    echo "error: could not mount Dropmunk image at $DMG_MOUNT_POINT" >&2
     return 1
   fi
 }
@@ -90,7 +90,7 @@ detach_dmg() {
     fi
   fi
   # Never recursively delete a mount point.
-  if [[ -d "$DMG_MOUNT_ROOT/OS Drop" ]]; then rmdir "$DMG_MOUNT_ROOT/OS Drop" || return 1; fi
+  if [[ -d "$DMG_MOUNT_ROOT/Dropmunk" ]]; then rmdir "$DMG_MOUNT_ROOT/Dropmunk" || return 1; fi
   rm -f "$DMG_MOUNT_ROOT/attach.plist"
   rmdir "$DMG_MOUNT_ROOT" || return 1
   DMG_MOUNT_ROOT=""

@@ -1,6 +1,6 @@
 # Dropmunk
 
-Dropmunk is a free Mac app by [Aaron Francis](https://aaronfrancis.com). It puts a little glass chipmunk on each of your displays. Drop a file on him and he'll send it to Laravel OS or a webhook.
+Dropmunk is a free Mac app by [Aaron Francis](https://aaronfrancis.com). It puts a little glass chipmunk on each of your displays. Drop a file on him and he'll send it to Laravel OS, a webhook or an S3 bucket.
 
 He'll also stuff it in his cheek.
 
@@ -14,16 +14,19 @@ He'll also stuff it in his cheek.
 
 ## Send your first file
 
-[Download Dropmunk for Mac](https://github.com/aarondfrancis/os-drop/releases/latest). Open the universal DMG, drag the app into **Applications** and open it. You'll need macOS 14 or later on an Apple silicon or Intel Mac.
+[Download Dropmunk for Mac](https://github.com/aarondfrancis/os-drop/releases/latest). Open the universal DMG, drag **Dropmunk** into **Applications** and open it. You'll need macOS 14 or later on an Apple silicon or Intel Mac.
+
+Already have **OS Drop** in Applications? [Update it in place](#updating-from-os-drop) to avoid installing a second copy.
 
 On the [welcome screen](store/welcome.png), pick where your files should go.
 
 - **Connect a Server** to use Laravel OS or another server that supports [OAuth drop destinations](docs/oauth-destinations.md). Enter your server URL, click **Sign In…** and approve the destinations in your browser.
 - **Add a Webhook** to send files straight to a URL. Give it a name, paste the URL and add a signing key if your server expects one. Click **Save**. You can [try this locally](#local-webhook-test-receiver) without a Laravel OS account.
+- **Add S3 Storage** to [upload to a bucket and copy a link](#drop-a-file-and-paste-a-link).
 
 Now drag a file, folder or image toward the chipmunk. He'll pop up above your windows and show you where the file will go. Drop it on him. The orange ring tracks the upload, and his cheeks fill up as it goes.
 
-Right-click the chipmunk and open **Drops** to see what went where.
+Right-click the chipmunk and open **Drops** to see what went where. Click any row to see the filename, size, destination, drop time and status.
 
 ## Send this one somewhere else
 
@@ -42,11 +45,23 @@ Hold **⌥ Option** as you drop the PDF. Click **Receipts** in the list under th
   </picture>
 </p>
 
-To change the default, right-click the chipmunk, open **Destinations** and click a destination. That choice applies to every display. Use **Add** to connect more servers and webhooks.
+To change the default, right-click the chipmunk, open **Destinations** and click a destination. That choice applies to every display. Use **Add** to connect more destinations.
 
 Laravel OS can offer Inbox and destinations from enabled plugins. If you signed in before you added a plugin, choose **Sign In Again…** from the server menu to approve the new destination. The refresh button reloads the destinations you've already approved. If your default disappears, Dropmunk asks where to send the next file.
 
 [Try the HomeOS demo](docs/oauth-destinations.md#try-it-locally) to play with Inbox and Receipts on your Mac.
+
+## Drop a file and paste a link
+
+Say you want to send someone a screenshot. Open **Destinations → Add → Add S3 Storage** and name it **Share for 24h**. Pick Amazon S3, Cloudflare R2, DigitalOcean Spaces, Backblaze B2, MinIO or another S3-compatible provider. Enter your bucket, access key ID and secret access key. For R2, paste the whole S3 API URL into **Endpoint**. If it ends in your bucket name, Dropmunk fills in **Bucket** for you. For other providers that ask for an endpoint, use the service URL without the bucket name.
+
+Use a private bucket, choose **Copy temporary link** and leave the expiration at **24 hours**. Save it. Option-drop a screenshot, pick **Share for 24h** and wait for **Link copied**. Now paste it into a message. Drop three screenshots together and you'll get three links, one per line.
+
+Anyone with a [temporary link](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html) can download the file until the link expires or the credentials stop working. The file stays in your bucket. Need another link? Open **Drops**, click the file and pick how long the link should last. You can also copy its `s3://` path there.
+
+To use the same keys for another destination, choose **Duplicate…** from the destination menu. Each copy keeps its own settings in Keychain. Pick **Upload only** to leave your clipboard alone, **Copy object path** for an S3 path, or **Copy public link** for files you already serve publicly. For public links, enter the bucket's public root URL, such as `https://files.example.com`. Dropmunk appends the folder and filename. It never changes your bucket permissions. Expiring a temporary link won't make a public file private.
+
+Give the key permission to write objects and, for temporary links, read them. **Test** checks bucket access, which can require extra permissions even when uploads work. Dropmunk uses a single upload per file or zipped folder, up to 5 GiB or your provider's lower limit. Randomized filenames help avoid collisions. If you keep original names, make sure they're unique.
 
 ## Make yourself at home
 
@@ -67,7 +82,7 @@ Dropmunk takes no screenshots and needs no Screen Recording permission. The chip
 
 ## Updating from OS Drop
 
-Dropmunk used to be called OS Drop. We kept the `OS Drop.app` filename and the `OSDrop_` release filenames so existing installations can update in place. Your Laravel OS account and saved webhook appear together in **Destinations**, with your previous choice as the default.
+Dropmunk used to be called OS Drop. Open your existing copy and check for updates in **Updates**. In-app updates keep the filename you already have, so Finder may still show `OS Drop.app`. Your Laravel OS account and saved webhook appear together in **Destinations**, with your previous choice as the default.
 
 Dropmunk checks for updates automatically. You can also check manually from **Updates**. Before replacing the app, Dropmunk verifies the download checksum, code signature, bundle ID, version and Apple Developer Team ID. If startup fails, it restores the previous version.
 
@@ -81,7 +96,7 @@ Keep the original file or folder in place until the upload finishes. Dropmunk ma
 
 Sign-in uses your browser, PKCE and a local callback. Each account has its own bearer token. Dropmunk stores account tokens, webhook URLs and signing keys in your Mac's login Keychain. If it can't read a credential, it disables that connection. Other destinations keep working.
 
-If Dropmunk can't read the saved destination list, open **Destinations** and choose **Back Up and Reset…**. Dropmunk saves a copy of the damaged settings and shows it in Finder. Sign in again and add your webhooks. Your drop history and Keychain items stay on your Mac.
+If Dropmunk can't read the saved destination list, open **Destinations** and choose **Back Up and Reset…**. Dropmunk saves a copy of the damaged settings and shows it in Finder. Set up your destinations again. Your drop history and Keychain items stay on your Mac.
 
 ## Building from Source
 
@@ -91,14 +106,14 @@ Requires macOS 14+, Xcode / Swift 5.10+, and Node.js 22+ for builds and verifica
 # Run the full verification suite (Swift tests, script tests, installer tests, release build)
 bash scripts/verify.sh
 
-# Build signed OS Drop.app (native arch)
+# Build signed Dropmunk.app (native arch)
 bash scripts/build-app.sh
 
-# Build universal (arm64 + x86_64) signed OS Drop.app and styled DMG
+# Build universal (arm64 + x86_64) signed Dropmunk.app and styled DMG
 bash scripts/build-app.sh --universal
 bash scripts/package-dmg.sh
 
-# Build and atomically install to /Applications/OS Drop.app (and launch)
+# Build, install in /Applications and launch (updates an existing OS Drop.app in place)
 LAUNCH=1 sh scripts/install-app.sh
 ```
 
@@ -120,7 +135,7 @@ Use `workflow_dispatch` in `.github/workflows/release.yml` on `main` with a `vX.
 
 1. Preflights Apple notarization credentials (`xcrun notarytool history`).
 2. Verifies a passing CI run on the release commit, creates an immutable annotated tag, and opens a draft GitHub Release.
-3. Builds a universal (`arm64` + `x86_64`) Hardened Runtime `.app`, signs with Developer ID + timestamp, notarizes and staples `OS Drop.app`, builds + signs + notarizes + staples `OSDrop_<version>_universal.dmg`, archives `OSDrop_<version>_universal.app.tar.gz`, and publishes `latest.json`.
+3. Builds, signs, notarizes and staples a universal `Dropmunk.app` and `Dropmunk_<version>_universal.dmg`. The updater archive keeps the `OS Drop.app` folder name that older clients expect. The workflow publishes its URL and checksum in `latest.json`.
 4. Checks the DMG layout, then extracts the update archive using the in-app installer. Verifies the manifest, digest, signatures, versions, architectures and notarization.
 5. Downloads the draft assets again and checks the bytes and release notes before publishing. Only a newer stable version becomes `latest`.
 

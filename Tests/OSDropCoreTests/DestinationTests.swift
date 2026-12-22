@@ -146,7 +146,8 @@ final class DestinationTests: XCTestCase {
 
     @MainActor
     func testMigratesBothConnectionsAndOriginalDefaultOnlyOnce() throws {
-        for mode in AuthMode.allCases {
+        // The pre-catalog app only supported these two modes.
+        for mode in [AuthMode.laravelOS, .customWebhook] {
             let store = InMemorySecretStore()
             try store.saveSecret("old-token", account: "oauth-access-token")
             try store.saveSecret("old-key", account: "webhook-signing-key")

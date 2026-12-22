@@ -137,7 +137,7 @@ public enum DestinationError: LocalizedError {
         case .changedAccount: return "This is a different account. Add it as a new connection."
         case .invalidCatalog: return "Couldn’t read your saved destinations. Your settings haven’t been replaced."
         case .missingSecret: return "The saved credentials are missing. Reconnect or restore Keychain access."
-        case .duplicateName: return "That webhook name is taken. Pick another name so you can tell them apart."
+        case .duplicateName: return "That destination name is taken. Pick another name so you can tell them apart."
         case .duplicateAccount: return "That account is already connected. Use Sign In Again to reconnect."
         }
     }
@@ -147,7 +147,11 @@ public enum DestinationError: LocalizedError {
 struct DestinationCatalog: Codable {
     var accounts: [OAuthConnection] = []
     var webhooks: [WebhookConnection] = []
+    // Optional so existing v1 catalogs decode without a migration.
+    var storage: [S3Connection]?
     var defaultID: DropDestinationID?
+
+    var ids: [UUID] { accounts.map(\.id) + webhooks.map(\.id) + (storage ?? []).map(\.id) }
 
     // If Keychain is locked, refer to the original OS Drop setting until the
     // migration can finish. Never copy that URL into the new catalog.
@@ -227,6 +231,16 @@ struct DestinationStore {
                 endpoint: endpoint, routeHeader: hook.route.headerValue, account: nil
             ))
         }
+        for connection in catalog.storage ?? [] {
+            let settings = storage[connection.id]
+            let url = try? settings?.bucketURL()
+            result.append(DropDestination(
+                id: connection.destinationID, name: connection.name,
+                source: settings?.bucket ?? "S3", authMode: .s3,
+                maxBytes: 5 * 1024 * 1024 * 1024, isAvailable: url != nil,
+                endpoint: url?.absoluteString ?? "", routeHeader: nil, account: settings?.owner
+            ))
+        }
         return result
     }
 
@@ -237,6 +251,7 @@ struct DestinationStore {
     var loadFailed: Bool { unreadableCatalog != nil }
     private(set) var tokens: [UUID: String] = [:]
     private(set) var webhooks: [UUID: WebhookSettings] = [:]
+    private(set) var storage: [UUID: S3Settings] = [:]
     private(set) var errors: [UUID: String] = [:]
 
     init(defaults: UserDefaults, keychain: SecretStore, deferMigration: Bool = false) {
@@ -248,14 +263,14 @@ struct DestinationStore {
             catalog = DestinationCatalog.migrate(defaults)
         } else if let data = stored as? Data,
                   let saved = try? JSONDecoder().decode(DestinationCatalog.self, from: data),
-                  Set(saved.accounts.map(\.id) + saved.webhooks.map(\.id)).count == saved.accounts.count + saved.webhooks.count {
+                  Set(saved.ids).count == saved.ids.count {
             catalog = saved
         } else {
             catalog = DestinationCatalog()
             unreadableCatalog = stored
             return
         }
-        var ids = catalog.accounts.map(\.id) + catalog.webhooks.map(\.id)
+        var ids = catalog.ids
         if migrating {
             // Check legacy items even when the old setup was interrupted halfway.
             ids += [DestinationCatalog.legacyAccountID, DestinationCatalog.legacyWebhookID]
@@ -296,9 +311,12 @@ struct DestinationStore {
            catalog.usesLegacyWebhook || !catalog.webhooks.contains(where: { $0.id == id }) {
             return Self.legacyHookKey
         }
+        if catalog.storage?.contains(where: { $0.id == id }) == true { return Self.storageKey(id) }
         return Self.connectionKey(id)
     }
 
+    // Keep storage credentials out of the token namespace even if a catalog entry changes type.
+    private static func storageKey(_ id: UUID) -> String { "dropmunk.s3." + id.uuidString }
     private static func connectionKey(_ id: UUID) -> String { "dropmunk.connection." + id.uuidString }
 
     mutating func stageLegacyWebhook(_ hook: WebhookConnection, endpoint: String) throws {
@@ -323,6 +341,7 @@ struct DestinationStore {
     mutating func reload(_ id: UUID) {
         tokens[id] = nil
         webhooks[id] = nil
+        storage[id] = nil
         do {
             let item = key(for: id)
             let value = try keychain.readSecret(account: item)
@@ -341,6 +360,12 @@ struct DestinationStore {
                       let settings = try? JSONDecoder().decode(WebhookSettings.self, from: Data(value.utf8)),
                       !hook.signed || !settings.signingKey.isEmpty else { throw DestinationError.missingSecret }
                 webhooks[id] = settings
+            } else if catalog.storage?.contains(where: { $0.id == id }) == true {
+                guard let value, let settings = try? JSONDecoder().decode(S3Settings.self, from: Data(value.utf8)) else {
+                    throw DestinationError.missingSecret
+                }
+                try settings.validate()
+                storage[id] = settings
             } else if catalog.accounts.contains(where: { $0.id == id }) {
                 guard let value, !value.isEmpty else { throw DestinationError.missingSecret }
                 tokens[id] = value
@@ -383,7 +408,7 @@ struct DestinationStore {
         } else {
             updated.accounts.append(account)
         }
-        if makeDefault || (catalog.accounts.isEmpty && catalog.webhooks.isEmpty) {
+        if makeDefault || catalog.ids.isEmpty {
             updated.defaultID = account.preferredID
         } else if let current = updated.defaultID, current.connectionID == account.id,
                   previous?.profile.destinations.first(where: { $0.id == current.destinationID })?.endpoint !=
@@ -406,7 +431,7 @@ struct DestinationStore {
         } else {
             updated.webhooks.append(webhook)
         }
-        if makeDefault || (catalog.accounts.isEmpty && catalog.webhooks.isEmpty) {
+        if makeDefault || catalog.ids.isEmpty {
             updated.defaultID = webhook.destinationID
         }
         let migrating = id == DestinationCatalog.legacyWebhookID && catalog.usesLegacyWebhook && !legacyFormat
@@ -428,10 +453,28 @@ struct DestinationStore {
         }
     }
 
+    mutating func store(_ connection: S3Connection, settings: S3Settings) throws {
+        try settings.validate()
+        var updated = catalog
+        var entries = updated.storage ?? []
+        if let index = entries.firstIndex(where: { $0.id == connection.id }) {
+            entries[index] = connection
+        } else {
+            entries.append(connection)
+        }
+        updated.storage = entries
+        if catalog.ids.isEmpty { updated.defaultID = connection.destinationID }
+        let secret = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
+        try write(secret, for: connection.id, account: Self.storageKey(connection.id))
+        storage[connection.id] = settings
+        try commit(updated)
+    }
+
     mutating func remove(_ id: UUID, signOut: Bool = false) throws {
         var updated = catalog
         updated.accounts.removeAll { $0.id == id }
         updated.webhooks.removeAll { $0.id == id }
+        updated.storage?.removeAll { $0.id == id }
         if id == DestinationCatalog.legacyWebhookID { updated.usesLegacyWebhook = false }
         if updated.defaultID?.connectionID == id { updated.defaultID = nil }
         // Sign-out must clear the local session even if the keychain is locked.
@@ -448,6 +491,7 @@ struct DestinationStore {
         } else {
             try write(nil, for: id)
             webhooks[id] = nil
+            storage[id] = nil
             try commit(updated)
             if id == DestinationCatalog.legacyWebhookID { defaults.removeObject(forKey: Self.legacyEndpointKey) }
         }

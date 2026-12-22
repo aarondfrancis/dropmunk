@@ -30,6 +30,7 @@ public struct DropRecord: Identifiable, Codable, Equatable, Sendable {
     public let timestamp: Date
     public var status: Status
     public var statusDetail: String?
+    public var objectKey: String?
     public let sourcePath: String?
     public internal(set) var endpointURL: String?
     public let routeHeader: String?
@@ -152,7 +153,7 @@ extension QueuedDropJob {
         return DropRecord(
             id: id, filename: displayFilename, byteSize: -1, fileExtension: ext.isEmpty ? "file" : ext,
             routeLabel: destinationLabel, status: .uploading, sourcePath: sourceURL.path,
-            endpointURL: authMode == .customWebhook ? nil : endpointURL,
+            endpointURL: authMode == .laravelOS ? endpointURL : nil,
             routeHeader: routeHeader, authMode: authMode, destinationID: destinationID,
             endpointFingerprint: DropDestination.fingerprint(endpointURL), sourceLabel: hostLabel, account: account
         )

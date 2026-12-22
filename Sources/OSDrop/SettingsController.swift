@@ -10,7 +10,19 @@ final class SettingsController: ObservableObject {
     private let oauthClient: OAuthClient
     private let updater: AppUpdater
 
-    @Published var selectedTab: Tab = .destination
+    @Published var selectedTab: Tab = .destination {
+        didSet {
+            if selectedTab != .recent, selectedDropID != nil { selectedDropID = nil }
+        }
+    }
+    @Published var selectedDropID: UUID?
+
+    // Resolve the live record on each history change, including retries and completed uploads.
+    var selectedDrop: DropRecord? {
+        guard let selectedDropID else { return nil }
+        return preferences.recentDrops.first { $0.id == selectedDropID }
+    }
+
     @Published var setupRequest: SetupChoice?
     @Published private(set) var activityConnectionID: UUID?
     @Published private(set) var testedDestinationName: String?
