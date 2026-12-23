@@ -21,7 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private let preferences: DropPreferences
     private let uploader: DropUploader
     private let pasteboard: NSPasteboard
-    private lazy var settingsController = SettingsController(preferences: preferences, uploader: uploader)
+    private(set) lazy var settingsController = SettingsController(preferences: preferences, uploader: uploader)
     private let makeWell: @MainActor (CGDirectDisplayID, NSScreen) -> DisplayWell
     private(set) var wells: [DisplayWell] = []
     private weak var popoverWell: DisplayWell?
@@ -491,6 +491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     func popoverDidClose(_ notification: Notification) {
         guard !isRepositioningPopover, !popover.isShown else { return }
         settingsController.selectedDropID = nil
+        settingsController.showsFocusRings = false
         if settingsController.selectedTab == .appearance {
             preferences.dismissBlendMigrationNotice()
         }
@@ -628,7 +629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         inputMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
             MainActor.assumeIsolated { self?.handleInput(event, global: true) }
         }
-        localInputMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+        localInputMonitor = NSEvent.addLocalMonitorForEvents(matching: events.union(.keyDown)) { [weak self] event in
             MainActor.assumeIsolated { self?.handleInput(event, global: false) }
             return event
         }
@@ -654,7 +655,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
 
         switch event.type {
+        case .keyDown where event.keyCode == 48: // Tab
+            guard !settingsController.showsFocusRings, popover?.isShown == true,
+                  event.window === popover.contentViewController?.view.window else { break }
+            settingsController.showsFocusRings = true
         case .leftMouseDown, .leftMouseUp:
+            if event.type == .leftMouseDown { settingsController.showsFocusRings = false }
             dragPoll.reset()
             if event.type == .leftMouseDown { wells.forEach { $0.hud.hideHover() } }
             globalDragEnded()

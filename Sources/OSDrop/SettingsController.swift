@@ -37,6 +37,9 @@ final class SettingsController: ObservableObject {
     @Published var launchAtLogin: Bool = false
     @Published var launchAtLoginNotice: String?
     @Published var updateInfo: UpdateInfo?
+    /// macOS focuses a control when Settings opens, and clicking elsewhere leaves it focused.
+    /// Show where focus is only once Tab is used.
+    @Published var showsFocusRings = false
     @Published var checkingForUpdates: Bool = false
     @Published var installingUpdate: Bool = false
     @Published var installingVersion: String?

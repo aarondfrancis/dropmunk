@@ -116,6 +116,7 @@ struct SettingsPopoverView: View {
         .frame(width: PopoverTheme.width, height: PopoverTheme.height)
         .background(PopoverTheme.surface)
         .tint(DropmunkBrand.quiet)
+        .focusEffectDisabled(!controller.showsFocusRings)
         .preferredColorScheme(.dark)
     }
 
@@ -1036,6 +1037,7 @@ struct MacSegmentedControl<Item: Identifiable & Equatable, Label: View>: View {
                                 )
                         )
                         .contentShape(Rectangle())
+                        .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])

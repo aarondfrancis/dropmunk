@@ -27,6 +27,48 @@ final class AccessibilityTests: XCTestCase {
         XCTAssertFalse(well.accessibilityPerformPress(), "Report failure when nothing can handle the press")
     }
 
+    /// With keyboard navigation on, macOS focuses a tab as Settings opens and a click leaves it focused.
+    @MainActor
+    func testFocusRingsShowOnlyWhileUsingTheKeyboard() throws {
+        guard let screen = NSScreen.screens.first else { throw XCTSkip("Requires a display for a popover") }
+        let fixture = try AppFixture(self)
+        defer { fixture.close() }
+        let app = fixture.app
+        app.setupPopover()
+        app.popover.animates = false
+        app.reconcileDisplays([screen])
+        let well = try XCTUnwrap(app.wells.first)
+        defer { app.popover.close() }
+        func press(_ keyCode: UInt16, in window: NSWindow) throws {
+            app.handleInput(try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: keyCode
+            )), global: false)
+        }
+        let tab: UInt16 = 48, space: UInt16 = 49
+
+        XCTAssertTrue(well.view.accessibilityPerformPress())
+        let settings = try XCTUnwrap(app.popover.contentViewController?.view.window)
+        XCTAssertFalse(app.settingsController.showsFocusRings)
+        try press(space, in: settings)
+        try press(tab, in: well.panel)
+        XCTAssertFalse(app.settingsController.showsFocusRings)
+
+        try press(tab, in: settings)
+        XCTAssertTrue(app.settingsController.showsFocusRings)
+        app.handleInput(try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: settings.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        )), global: false)
+        XCTAssertTrue(app.popover.isShown)
+        XCTAssertFalse(app.settingsController.showsFocusRings)
+
+        try press(tab, in: settings)
+        XCTAssertTrue(app.settingsController.showsFocusRings)
+        app.popover.close()
+        XCTAssertFalse(app.settingsController.showsFocusRings, "Settings must reopen without a ring")
+    }
+
     @MainActor
     func testPressAndReopenAlwaysOpenSettings() throws {
         guard let screen = NSScreen.screens.first else { throw XCTSkip("Requires a display for a popover") }
