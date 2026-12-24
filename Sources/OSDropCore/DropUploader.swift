@@ -81,7 +81,16 @@ public enum DropUploadError: LocalizedError, Sendable {
     }
 }
 
+private extension URLRequest {
+    mutating func setWebhookHeaders(_ metadata: SignedPayloadMetadata) {
+        setValue(metadata.webhookID, forHTTPHeaderField: "Webhook-Id")
+        setValue(metadata.timestamp, forHTTPHeaderField: "Webhook-Timestamp")
+        setValue(metadata.signature, forHTTPHeaderField: "Webhook-Signature")
+    }
+}
+
 public final class DropUploader: Sendable {
+    private static let httpsRequired = "macOS requires HTTPS for this destination."
     private let session: URLSession
 
     public init(
@@ -140,11 +149,7 @@ public final class DropUploader: Sendable {
             )
             return (put, meta, key)
         case .hmacSecret:
-            request.setValue(meta.webhookID, forHTTPHeaderField: "Webhook-Id")
-            request.setValue(meta.timestamp, forHTTPHeaderField: "Webhook-Timestamp")
-            if let sig = meta.signature {
-                request.setValue(sig, forHTTPHeaderField: "Webhook-Signature")
-            }
+            request.setWebhookHeaders(meta)
         }
         return (request, meta, nil)
     }
@@ -197,7 +202,7 @@ public final class DropUploader: Sendable {
         } catch where Task.isCancelled || error is CancellationError {
             throw DropUploadError.cancelled
         } catch let error as URLError where error.code == .appTransportSecurityRequiresSecureConnection {
-            throw DropUploadError.transportFailure("macOS requires HTTPS for this destination.")
+            throw DropUploadError.transportFailure(Self.httpsRequired)
         } catch let error as URLError where [.networkConnectionLost, .notConnectedToInternet, .timedOut].contains(error.code) {
             throw DropUploadError.transportFailure("\(error.localizedDescription) Check delivery before retrying.")
         } catch {
@@ -243,19 +248,17 @@ public final class DropUploader: Sendable {
 
     /// Sends a ping handshake using Bearer OAuth or HMAC signing to verify connectivity & auth.
     public func testHandshake(endpointRaw: String, auth: UploadAuth, routeHeader: String? = nil) async -> HandshakeResult {
+        func failure(_ message: String, latencyMs: Int = 0) -> HandshakeResult {
+            HandshakeResult(ok: false, statusCode: nil, latencyMs: latencyMs, message: message)
+        }
+
         guard let endpoint = WebhookSigner.validateEndpoint(endpointRaw) else {
-            return HandshakeResult(
-                ok: false,
-                statusCode: nil,
-                latencyMs: 0,
-                message: "Use https:// or http://localhost"
-            )
+            return failure("Use https:// or http://localhost")
         }
 
         let payload = Data("{\"ping\":true,\"client\":\"os-drop\"}".utf8)
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
-        request.timeoutInterval = 15
         request.httpBody = payload
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "X-Drop-Ping")
@@ -268,59 +271,47 @@ public final class DropUploader: Sendable {
             do {
                 guard endpoint == (try settings.bucketURL()) else { throw DropUploadError.invalidEndpoint }
                 request = try S3Signer(settings).headBucket()
-                request.timeoutInterval = 15
             } catch {
-                return HandshakeResult(ok: false, statusCode: nil, latencyMs: 0, message: error.localizedDescription)
+                return failure(error.localizedDescription)
             }
         case .hmacSecret(let secret):
             let meta = WebhookSigner.sign(data: payload, secret: secret)
-            request.setValue(meta.webhookID, forHTTPHeaderField: "Webhook-Id")
-            request.setValue(meta.timestamp, forHTTPHeaderField: "Webhook-Timestamp")
-            if let sig = meta.signature {
-                request.setValue(sig, forHTTPHeaderField: "Webhook-Signature")
-            }
+            request.setWebhookHeaders(meta)
         }
+        request.timeoutInterval = 15
 
         let started = CFAbsoluteTimeGetCurrent()
+        var elapsedMs: Int { max(1, Int(round((CFAbsoluteTimeGetCurrent() - started) * 1000))) }
         let delegate = UploadDelegate(onProgress: { _ in })
         do {
             let (data, response) = try await delegate.send(session.dataTask(with: request))
-            let ms = max(1, Int(round((CFAbsoluteTimeGetCurrent() - started) * 1000)))
+            let ms = elapsedMs
             guard let http = response as? HTTPURLResponse else {
-                return HandshakeResult(ok: false, statusCode: nil, latencyMs: ms, message: "Invalid HTTP response")
+                return failure("Invalid HTTP response", latencyMs: ms)
             }
+            let status = http.statusCode
             if case .s3 = auth {
-                let message = http.statusCode == 200
-                    ? "Bucket reachable · \(ms)ms" : S3Failure.bucketCheckMessage(http)
-                return HandshakeResult(ok: http.statusCode == 200, statusCode: http.statusCode,
-                                       latencyMs: ms, message: message)
+                let reachable = status == 200
+                let message = reachable ? "Bucket reachable · \(ms)ms" : S3Failure.bucketCheckMessage(http)
+                return HandshakeResult(ok: reachable, statusCode: status, latencyMs: ms, message: message)
             }
-            if (200...299).contains(http.statusCode) {
+            if (200...299).contains(status) {
                 return HandshakeResult(
-                    ok: true,
-                    statusCode: http.statusCode,
-                    latencyMs: ms,
-                    message: "\(http.statusCode) OK · \(ms)ms"
+                    ok: true, statusCode: status, latencyMs: ms, message: "\(status) OK · \(ms)ms"
                 )
             }
-            let failure = ServerFailure(http, data: data, auth: auth, limit: 120)
+            let rejection = ServerFailure(http, data: data, auth: auth, limit: 120)
+            let message = rejection.detail.isEmpty
+                ? "HTTP \(status) · \(ms)ms" : "HTTP \(status): \(rejection.detail)"
             return HandshakeResult(
-                ok: false,
-                statusCode: http.statusCode,
-                latencyMs: ms,
-                message: failure.detail.isEmpty
-                    ? "HTTP \(http.statusCode) · \(ms)ms" : "HTTP \(http.statusCode): \(failure.detail)",
-                insufficientScope: failure.insufficientScope
+                ok: false, statusCode: status, latencyMs: ms,
+                message: message, insufficientScope: rejection.insufficientScope
             )
         } catch {
-            let ms = max(1, Int(round((CFAbsoluteTimeGetCurrent() - started) * 1000)))
-            return HandshakeResult(
-                ok: false,
-                statusCode: nil,
-                latencyMs: ms,
-                message: (error as? URLError)?.code == .appTransportSecurityRequiresSecureConnection
-                    ? "macOS requires HTTPS for this destination." : error.localizedDescription
-            )
+            let ms = elapsedMs
+            let message = (error as? URLError)?.code == .appTransportSecurityRequiresSecureConnection
+                ? Self.httpsRequired : error.localizedDescription
+            return failure(message, latencyMs: ms)
         }
     }
 

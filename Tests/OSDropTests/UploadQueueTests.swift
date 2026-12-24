@@ -128,6 +128,37 @@ private final class QueueFixture {
 final class UploadQueueTests: XCTestCase {
     private let image = DroppedFileItem.png(Data([1, 2, 3]))
 
+    func testWebhookPingHeadersWithAndWithoutSigningKey() async throws {
+        let server = QueueServer()
+        defer { server.remove() }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [QueueProtocol.self]
+        let uploader = DropUploader(configuration: config)
+        let payload = Data(#"{"ping":true,"client":"os-drop"}"#.utf8)
+
+        for secret in ["fixture", ""] {
+            let ping = await uploader.testHandshake(
+                endpointRaw: server.endpoint, auth: .hmacSecret(secret), routeHeader: "receipts"
+            )
+            XCTAssertTrue(ping.ok)
+            XCTAssertEqual(ping.message, "200 OK · \(ping.latencyMs)ms")
+            let request = try XCTUnwrap(server.requests.last)
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.timeoutInterval, 15)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Drop-Ping"), "1")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Drop-Route"), "receipts")
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertNil(request.value(forHTTPHeaderField: "Idempotency-Key"))
+            let id = try XCTUnwrap(request.value(forHTTPHeaderField: "Webhook-Id"))
+            let timestamp = try XCTUnwrap(request.value(forHTTPHeaderField: "Webhook-Timestamp"))
+            let expected = WebhookSigner.sign(
+                data: payload, secret: secret, webhookID: id, timestamp: try XCTUnwrap(Int64(timestamp))
+            )
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Webhook-Signature"), expected.signature)
+        }
+    }
+
     @MainActor
     func testSharingEditKeepsQueuedUploadsAndCapturedExpiryButCanDisableAutoCopy() async throws {
         let f = try QueueFixture()
