@@ -266,6 +266,8 @@ final class BrandTests: XCTestCase {
         let well = try XCTUnwrap(f.app.wells.first)
         let view = well.view
         view.setPresentation(visible: true, reduceMotion: false)
+        let sound = FakeChew()
+        view.chewSound = sound
         XCTAssertTrue(f.app.mercuryView(view, didReceive: [.png(Data([1]))]))
         try await f.wait("First upload started") { f.receiver.paths.count == 1 }
         // Restart the tuck because real frames can finish it while we await the receiver.
@@ -275,6 +277,8 @@ final class BrandTests: XCTestCase {
         let first = view.animationState
         XCTAssertGreaterThan(first.tuck, 0)
         XCTAssertLessThan(first.tuck, 1)
+        XCTAssertEqual(sound.log.last, "play")
+        sound.log = []
 
         XCTAssertFalse(f.app.mercuryView(view, didReceive: [.png(Data())]))
         XCTAssertEqual(well.hud.current?.kind, .error)
@@ -287,6 +291,7 @@ final class BrandTests: XCTestCase {
         view.advanceAnimation(by: 0.05)
         XCTAssertGreaterThan(view.animationState.progress, first.progress)
         XCTAssertGreaterThan(view.animationState.error, 0)
+        XCTAssertEqual(sound.log, [], "A rejected drop shouldn't stop or restart the sound")
 
         f.receiver.release()
         try await f.wait("Original upload finished") { well.hud.current?.kind == .success }
