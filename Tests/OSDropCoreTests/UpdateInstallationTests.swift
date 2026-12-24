@@ -307,6 +307,18 @@ final class UpdateInstallationTests: XCTestCase {
         }
     }
 
+    func testVersionSuffixesPreserveHyphensAndOnlyBuildAllowsNumericPadding() throws {
+        let version = try SemVer.parse("1.2.3-rc-1.0+build-2.007")
+        XCTAssertEqual(version.prerelease, ["rc-1", "0"])
+        XCTAssertEqual(version.build, ["build-2", "007"])
+        for suffix in ["-", "+", "-+build", "-rc.", "+.build", "-00", "-é", "+a+b"] {
+            let raw = "1.2.3" + suffix
+            XCTAssertThrowsError(try SemVer.parse(raw)) {
+                XCTAssertEqual($0 as? AppUpdaterError, .invalidVersion(raw))
+            }
+        }
+    }
+
     func testPrereleaseIdentifiersDoNotRequireMachineIntegers() throws {
         let large = try SemVer.parse("1.0.0-9999999999999999999999")
         let larger = try SemVer.parse("1.0.0-10000000000000000000000")

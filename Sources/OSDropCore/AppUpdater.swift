@@ -36,41 +36,21 @@ public struct SemVer: Comparable, Sendable, Equatable, CustomStringConvertible {
     }
 
     public static func parse(_ raw: String) throws -> SemVer {
-        guard !raw.isEmpty else {
-            throw AppUpdaterError.invalidVersion(raw)
+        func splitSuffix(
+            _ version: Substring, at separator: Character, validating isValid: (String) -> Bool
+        ) throws -> (Substring, [String]) {
+            guard let index = version.firstIndex(of: separator) else { return (version, []) }
+            let suffix = version[version.index(after: index)...]
+            let parts = suffix.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+            guard parts.allSatisfy(isValid) else { throw AppUpdaterError.invalidVersion(raw) }
+            return (version[..<index], parts)
         }
 
-        let buildSplit = raw.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)
-        if buildSplit.count == 2 && buildSplit[1].isEmpty {
-            throw AppUpdaterError.invalidVersion(raw)
-        }
-        let buildParts: [String]
-        if buildSplit.count == 2 {
-            buildParts = buildSplit[1].split(separator: ".", omittingEmptySubsequences: false).map(String.init)
-            guard buildParts.allSatisfy(Self.isValidBuildIdentifier) else {
-                throw AppUpdaterError.invalidVersion(raw)
-            }
-        } else {
-            buildParts = []
-        }
-
-        let preSplit = buildSplit[0].split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
-        if preSplit.count == 2 && preSplit[1].isEmpty {
-            throw AppUpdaterError.invalidVersion(raw)
-        }
-        let preParts: [String]
-        if preSplit.count == 2 {
-            preParts = preSplit[1].split(separator: ".", omittingEmptySubsequences: false).map(String.init)
-            guard preParts.allSatisfy(Self.isValidPrereleaseIdentifier) else {
-                throw AppUpdaterError.invalidVersion(raw)
-            }
-        } else {
-            preParts = []
-        }
-
-        let coreParts = preSplit[0].split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        let (version, buildParts) = try splitSuffix(raw[...], at: "+", validating: isValidBuildIdentifier)
+        let (core, preParts) = try splitSuffix(version, at: "-", validating: isValidPrereleaseIdentifier)
+        let coreParts = core.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
         guard coreParts.count == 3,
-              coreParts.allSatisfy(Self.isValidNumericCorePart),
+              coreParts.allSatisfy(Self.isValidNumericIdentifier),
               let major = Int(coreParts[0]),
               let minor = Int(coreParts[1]),
               let patch = Int(coreParts[2]) else {
@@ -93,14 +73,10 @@ public struct SemVer: Comparable, Sendable, Equatable, CustomStringConvertible {
         if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
 
         // A normal version has higher precedence than a pre-release version.
-        if lhs.prerelease.isEmpty && rhs.prerelease.isEmpty { return false }
         if lhs.prerelease.isEmpty { return false }
         if rhs.prerelease.isEmpty { return true }
 
-        let count = min(lhs.prerelease.count, rhs.prerelease.count)
-        for idx in 0..<count {
-            let a = lhs.prerelease[idx]
-            let b = rhs.prerelease[idx]
+        for (a, b) in zip(lhs.prerelease, rhs.prerelease) {
             if a == b { continue }
             // Numeric prerelease identifiers are unbounded and have no leading zeros.
             let aNumeric = a.allSatisfy(\.isNumber)
@@ -112,25 +88,14 @@ public struct SemVer: Comparable, Sendable, Equatable, CustomStringConvertible {
         return lhs.prerelease.count < rhs.prerelease.count
     }
 
-    private static func isValidNumericCorePart(_ part: String) -> Bool {
-        guard !part.isEmpty, part.allSatisfy(\.isASCII), part.allSatisfy(\.isNumber) else {
-            return false
-        }
-        if part.count > 1 && part.first == "0" {
-            return false
-        }
-        return true
+    private static func isValidNumericIdentifier(_ part: String) -> Bool {
+        guard !part.isEmpty, part.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
+        return part.count == 1 || part.first != "0"
     }
 
     private static func isValidPrereleaseIdentifier(_ part: String) -> Bool {
-        guard !part.isEmpty else { return false }
-        guard part.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else {
-            return false
-        }
-        if part.allSatisfy(\.isNumber) && part.count > 1 && part.first == "0" {
-            return false
-        }
-        return true
+        if part.allSatisfy(\.isNumber) { return isValidNumericIdentifier(part) }
+        return isValidBuildIdentifier(part)
     }
 
     private static func isValidBuildIdentifier(_ part: String) -> Bool {
@@ -491,27 +456,16 @@ public actor AppUpdater {
         let info: UpdateInfo
         do {
             let (manifest, candidate, _) = try await fetchManifest()
-            if try Self.isNewer(current: current, candidate: candidate) {
-                info = UpdateInfo(
-                    available: true,
-                    currentVersion: current,
-                    newVersion: candidate.description,
-                    pubDate: manifest.pubDate,
-                    releaseNotes: manifest.notes,
-                    downloadURL: manifest.url,
-                    dmgURL: manifest.dmgUrl,
-                    error: nil
-                )
-            } else {
-                info = UpdateInfo(
-                    available: false,
-                    currentVersion: current,
-                    pubDate: manifest.pubDate,
-                    releaseNotes: manifest.notes,
-                    dmgURL: manifest.dmgUrl,
-                    error: nil
-                )
-            }
+            let available = try Self.isNewer(current: current, candidate: candidate)
+            info = UpdateInfo(
+                available: available,
+                currentVersion: current,
+                newVersion: available ? candidate.description : nil,
+                pubDate: manifest.pubDate,
+                releaseNotes: manifest.notes,
+                downloadURL: available ? manifest.url : nil,
+                dmgURL: manifest.dmgUrl
+            )
         } catch {
             return UpdateInfo(
                 available: false,
