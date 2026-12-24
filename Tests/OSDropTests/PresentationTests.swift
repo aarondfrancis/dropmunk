@@ -415,6 +415,8 @@ final class PresentationTests: XCTestCase {
         well.setUploading(true, progress: 0.25)
         for _ in 0..<6 { well.advanceAnimation(by: 0.1) }
         XCTAssertFalse(well.isPaused)
+        XCTAssertEqual(well.preferredFramesPerSecond, 120, "Still chewing")
+        well.advanceAnimation(by: MercuryWellView.chewDuration - 0.6 + 0.01)
         XCTAssertEqual(well.preferredFramesPerSecond, 30)
         well.setUploading(true, progress: 1)
         XCTAssertEqual(well.preferredFramesPerSecond, 120)

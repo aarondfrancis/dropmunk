@@ -8,6 +8,63 @@ import OSDropCore
 /// Check that the real views stay legible, then optionally export store captures.
 /// Nothing here reads the user's drop history, Keychain, or desktop pixels.
 final class GalleryTests: XCTestCase {
+    /// Optional offline capture using the app's Metal pipeline and HUD.
+    @MainActor
+    func testChewPreview() throws {
+        guard let path = ProcessInfo.processInfo.environment["DROPMUNK_CHEW_DIR"] else { return }
+        _ = NSApplication.shared
+        let shader = try WellSnapshot(side: 832)
+        let cursor = NSCursor.arrow.image
+        for frame in 0..<264 {
+            try autoreleasepool {
+                let t = CGFloat(frame) / 60
+                func ease(_ a: CGFloat, _ b: CGFloat) -> CGFloat {
+                    let f = min(1, max(0, (t - a) / (b - a)))
+                    return f * f * (3 - 2 * f)
+                }
+                let drag = ease(0.42, 1.13)
+                let progress = ease(1.2, 3.29)
+                let upload = ease(1.2, 1.38) - ease(3.3, 3.6)
+                let state = MercuryUniforms(
+                    cursor: SIMD2(-0.93, -0.81) * Float(1 - drag),
+                    time: Float(t), phase: Float(t * 3),
+                    drag: Float(ease(0.83, 1.13) - ease(1.2, 1.4)),
+                    upload: Float(upload), progress: Float(progress),
+                    pulse: t < 3.3 ? 0 : max(0, 1 - Float(t - 3.3) * 1.12),
+                    watching: Float(ease(0.34, 0.65) - ease(0.88, 1.12)),
+                    tuck: t < 1.2 ? 0 : max(0, 1 - Float(t - 1.2) / MercuryWellView.chewDuration)
+                )
+                let face = try shader.image(state)
+                let x = 17 + 227 * drag
+                let y = 306 - 47 * drag - 54 * sin(drag * .pi)
+                let scene = ZStack {
+                    GalleryWallpaper(dark: true)
+                    Image(decorative: face, scale: 2).position(x: 260, y: 192)
+                    if t < 1.2 {
+                        Image(systemName: "doc.fill").font(.system(size: 54)).foregroundStyle(.white)
+                            .overlay {
+                                Text("PDF").font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(.white).padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(.red, in: RoundedRectangle(cornerRadius: 4)).offset(y: 8)
+                            }.shadow(color: .black.opacity(0.4), radius: 5, y: 4)
+                            .position(x: x + 9, y: y + 14).opacity(ease(0.35, 0.51))
+                        WhisperPillView(text: "Drop to Inbox", meta: "", kind: .drag(allowed: true), corner: .topRight)
+                            .position(x: 260, y: 385).opacity(ease(0.47, 0.72))
+                    } else if t < 3.3 {
+                        WhisperPillView(text: "Coffee shop.pdf", meta: "\(Int(progress * 100))%",
+                                        kind: .uploading, corner: .topRight).position(x: 260, y: 385)
+                    } else {
+                        WhisperPillView(text: "Upload successful", meta: "Inbox",
+                                        kind: .success, corner: .topRight)
+                            .opacity(1 - ease(3.96, 4.22)).position(x: 260, y: 385)
+                    }
+                    Image(nsImage: cursor).opacity(ease(0.35, 0.51) - ease(1.2, 1.32)).position(x: x, y: y)
+                }.frame(width: 520, height: 436)
+                try save(scene, to: URL(fileURLWithPath: path).appendingPathComponent("\(frame).png"))
+            }
+        }
+    }
+
     /// Ordinary runs check legibility and write nothing. Set DROPMUNK_GALLERY_DIR to export too.
     @MainActor
     func testExportGallery() throws {
@@ -206,7 +263,7 @@ final class GalleryTests: XCTestCase {
                     time: Float(frame) / 20, drag: Float(ease(22, 31) - ease(66, 73)),
                     upload: Float(upload), progress: Float(progress),
                     pulse: frame < 100 ? 0 : Float(1 - ease(100, 122)),
-                    watching: Float(1 - ease(22, 31) + ease(123, 129)), tuck: frame < 68 ? 0 : Float(1 - ease(68, 78))
+                    watching: Float(1 - ease(22, 31) + ease(123, 129)), tuck: frame < 68 ? 0 : max(0, 1 - Float(frame - 68) / (20 * MercuryWellView.chewDuration))
                 )
                 let face = try shader.image(state)
                 let x = 23 + 208 * drag - 42 * pick

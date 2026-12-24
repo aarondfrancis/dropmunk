@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var uploadProgress = 0.0
     private var popoverAnchorPanel: PopoverAnchorPanel!
     private var statusItem: NSStatusItem?
+    var makeChewSound: () -> any ChewSound = { ChompPlayer() }
     private(set) var popover: NSPopover!
 
     private var dragMonitor: Any?
@@ -821,6 +822,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         for well in wells {
             well.view.gravity = Float(preferences.gravity)
             well.view.ambientSpeed = Float(preferences.ambientSpeed)
+            if preferences.chewingSounds != (well.view.chewSound != nil) {
+                well.view.chewSound = preferences.chewingSounds ? makeChewSound() : nil
+            }
         }
     }
 

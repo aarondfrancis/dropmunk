@@ -524,6 +524,26 @@ struct SettingsPopoverView: View {
                 MacGroupedCard {
                     VStack(spacing: 0) {
                         HStack {
+                            Text("Chewing Sounds")
+                                .font(.system(size: 13))
+                                .foregroundStyle(PopoverTheme.textRow)
+                                .accessibilityHidden(true)
+                            Spacer()
+                            Toggle("Chewing Sounds", isOn: $prefs.chewingSounds)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .tint(DropmunkBrand.control)
+                                .controlSize(.small)
+                                .onChange(of: prefs.chewingSounds) { _, _ in
+                                    controller.onRendererSettingsChanged?()
+                                }
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+
+                        rowDivider
+
+                        HStack {
                             Text("Show Menu Bar Icon")
                                 .font(.system(size: 13))
                                 .foregroundStyle(PopoverTheme.textRow)

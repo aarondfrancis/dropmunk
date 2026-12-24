@@ -215,6 +215,10 @@ public final class DropPreferences: ObservableObject {
     @Published public var showMenuBarIcon: Bool {
         didSet { defaults.set(showMenuBarIcon, forKey: Keys.showMenuBarIcon) }
     }
+
+    @Published public var chewingSounds: Bool {
+        didSet { defaults.set(chewingSounds, forKey: Keys.chewingSounds) }
+    }
     @Published public private(set) var recentDrops: [DropRecord] = []
 
     private enum Keys {
@@ -233,6 +237,7 @@ public final class DropPreferences: ObservableObject {
         static let backdropMode = "osdrop.backdropMode"
         static let showBlendMigrationNotice = "osdrop.showBlendMigrationNotice"
         static let showMenuBarIcon = "osdrop.showMenuBarIcon"
+        static let chewingSounds = "osdrop.chewingSounds"
         static let recentDrops = "osdrop.recentDrops"
     }
 
@@ -306,6 +311,7 @@ public final class DropPreferences: ObservableObject {
         }
         self.showBlendMigrationNotice = defaults.bool(forKey: Keys.showBlendMigrationNotice)
         self.showMenuBarIcon = defaults.bool(forKey: Keys.showMenuBarIcon)
+        self.chewingSounds = defaults.bool(forKey: Keys.chewingSounds)
 
         loadHistory(deferMigration: deferMigration)
     }
