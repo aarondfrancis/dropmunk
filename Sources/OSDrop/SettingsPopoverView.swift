@@ -634,7 +634,7 @@ struct SettingsPopoverView: View {
 
                         let activeInstallVersion = controller.installingVersion
                             ?? ((controller.updateInfo?.available == true) ? controller.updateInfo?.newVersion : nil)
-                        if activeInstallVersion != nil || controller.installingUpdate || controller.updateInstallError != nil {
+                        if activeInstallVersion != nil || controller.updateInstallError != nil {
                             let targetVer = activeInstallVersion ?? ""
                             rowDivider
 

@@ -542,7 +542,7 @@ final class SettingsControllerTests: XCTestCase {
         controller.installAvailableUpdate()
         XCTAssertFalse(controller.installingUpdate)
         XCTAssertTrue(controller.updateInstallError?.contains("active drops") == true)
-        controller.installingUpdate = true
+        controller.installingVersion = controller.updateInfo?.newVersion
         controller.checkForUpdates(automatic: true)
         controller.checkForUpdates()
         XCTAssertFalse(controller.checkingForUpdates)

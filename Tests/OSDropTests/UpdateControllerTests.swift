@@ -189,6 +189,8 @@ final class UpdateControllerTests: XCTestCase {
         try await wait("the relaunch") { relaunch.launched || controller.updateInstallError != nil }
         XCTAssertNil(controller.updateInstallError)
         XCTAssertEqual(controller.updateProgress.value?.percent, 100)
+        XCTAssertEqual(controller.installingVersion, "2.0.0")
+        XCTAssertTrue(controller.installingUpdate)
         return controller
     }
 
@@ -206,6 +208,8 @@ final class UpdateControllerTests: XCTestCase {
         try await wait("the quit reply") { !replies.isEmpty }
         XCTAssertEqual(replies, [true])
         XCTAssertEqual(relaunch.quits, 1)
+        XCTAssertNil(controller.installingVersion)
+        XCTAssertFalse(controller.installingUpdate)
         XCTAssertFalse(controller.quittingAfterUpdate)
         XCTAssertEqual(try installedVersion(), "2.0.0")
     }
@@ -219,6 +223,8 @@ final class UpdateControllerTests: XCTestCase {
         try await wait("the quit reply") { !replies.isEmpty }
         XCTAssertEqual(replies, [false])
         XCTAssertEqual(relaunch.quits, 0)
+        XCTAssertNil(controller.installingVersion)
+        XCTAssertFalse(controller.installingUpdate)
         XCTAssertEqual(controller.updateInstallError?.contains("previous app was restored"), true)
         XCTAssertEqual(try installedVersion(), "1.0.0")
     }

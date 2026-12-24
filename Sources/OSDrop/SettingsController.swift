@@ -41,8 +41,8 @@ final class SettingsController: ObservableObject {
     /// Show where focus is only once Tab is used.
     @Published var showsFocusRings = false
     @Published var checkingForUpdates: Bool = false
-    @Published var installingUpdate: Bool = false
     @Published var installingVersion: String?
+    var installingUpdate: Bool { installingVersion != nil }
     let updateProgress = UpdateProgressModel()
     @Published var updateInstallError: String?
 
@@ -211,7 +211,6 @@ final class SettingsController: ObservableObject {
             updateInstallError = "Wait for active drops to finish before installing v\(targetVersion)."
             return
         }
-        installingUpdate = true
         installingVersion = targetVersion
         updateProgress.value = nil
         updateInstallError = nil
@@ -227,7 +226,7 @@ final class SettingsController: ObservableObject {
                     self.updateProgress.value = progress
                 }
                 self?.installTask = nil
-                self?.installingUpdate = false
+                self?.installingVersion = nil
                 if let reply = self?.pendingQuitReply {
                     self?.pendingQuitReply = nil
                     relaunch.quit()
@@ -238,7 +237,6 @@ final class SettingsController: ObservableObject {
             } catch {
                 guard let self else { return }
                 self.installTask = nil
-                self.installingUpdate = false
                 self.installingVersion = nil
                 self.updateProgress.value = nil
                 self.updateInstallError = Task.isCancelled ? nil : error.localizedDescription
