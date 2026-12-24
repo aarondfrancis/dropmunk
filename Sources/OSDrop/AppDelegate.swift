@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var uploadProgress = 0.0
     private var popoverAnchorPanel: PopoverAnchorPanel!
     private var statusItem: NSStatusItem?
+    var makeChewSound: () -> any ChewSound = { ChompPlayer() }
     private(set) var popover: NSPopover!
 
     private var dragMonitor: Any?
@@ -361,9 +362,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             let cornerParent = NSMenuItem(title: "Corner", action: nil, keyEquivalent: "")
             cornerParent.submenu = cornerMenu
             menu.addItem(cornerParent)
-            let sound = menu.addItem(withTitle: "Chewing Sounds", action: #selector(toggleChomp), keyEquivalent: "")
-            sound.target = self
-            sound.state = MercuryWellView.soundEnabled ? .on : .off
 
             menu.addItem(.separator())
             menu.addItem(withTitle: "Quit Dropmunk", action: #selector(menuQuit), keyEquivalent: "q")
@@ -373,10 +371,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         } else {
             togglePopover(from: sender, preferredEdge: .minY)
         }
-    }
-
-    @objc private func toggleChomp() {
-        MercuryWellView.soundEnabled.toggle()
     }
 
     @objc private func menuSelectDestination(_ sender: NSMenuItem) {
@@ -828,6 +822,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         for well in wells {
             well.view.gravity = Float(preferences.gravity)
             well.view.ambientSpeed = Float(preferences.ambientSpeed)
+            if preferences.chewingSounds != (well.view.chewSound != nil) {
+                well.view.chewSound = preferences.chewingSounds ? makeChewSound() : nil
+            }
         }
     }
 

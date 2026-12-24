@@ -1,4 +1,3 @@
-import AVFoundation
 import AppKit
 import Metal
 import MetalKit
@@ -64,20 +63,14 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var targetProgress: Float = 0
     private var tuckVal: Float = 0
     static let chewDuration: Float = 2.1
-    static var soundEnabled: Bool {
-        get { !UserDefaults.standard.bool(forKey: "muteChomp") }
-        set { UserDefaults.standard.set(!newValue, forKey: "muteChomp") }
+    /// Nil when Chewing Sounds is off. Turning it off also cuts the current bite.
+    var chewSound: (any ChewSound)? {
+        didSet { if oldValue !== chewSound { oldValue?.stop() } }
     }
-    private lazy var chomp: AVAudioPlayer? = {
-        guard let url = Bundle.dropmunkResources.url(forResource: "Chomp", withExtension: "wav") else { return nil }
-        return try? AVAudioPlayer(contentsOf: url)
-    }()
-    private var playingChomp = false
 
     private func cancelChew() {
         tuckVal = 0
-        if playingChomp { chomp?.stop() }
-        playingChomp = false
+        chewSound?.stop()
     }
     private var pulseVal: Float = 0
     private var errorVal: Float = 0
@@ -291,11 +284,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             cancelChew()
             if isPresented && !reduceMotion && !resuming {
                 tuckVal = 1
-                if Self.soundEnabled, NSClassFromString("XCTestCase") == nil, let chomp {
-                    chomp.currentTime = 0
-                    chomp.volume = 0.58
-                    playingChomp = chomp.play()
-                }
+                chewSound?.play()
             }
         } else if !active {
             cancelChew()
@@ -644,11 +633,10 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         let dt: Float = isPaused ? 0 : elapsed
         simClock += dt * ambientSpeed
 
-        if playingChomp, let chomp, chomp.isPlaying {
-            // Follow the device clock even if frames were skipped.
-            tuckVal = max(0, 1 - Float(chomp.currentTime) / Self.chewDuration)
+        if let elapsed = chewSound?.elapsed {
+            // Follow the sound even if frames were skipped, but never take back a bite.
+            tuckVal = min(tuckVal, max(0, 1 - elapsed / Self.chewDuration))
         } else {
-            playingChomp = false
             tuckVal = max(0, tuckVal - dt / Self.chewDuration)
         }
         if pulseVal > 0 {
@@ -705,7 +693,8 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
     var animationState: MercuryUniforms {
         // Recenter as a file approaches so the progress ring and pulse fit.
-        let activity = max(min(1, tuckVal * 9), sWatching, sDrag, sUpload, min(1, max(pulseVal, sError) * 5))
+        let chewing = min(1, tuckVal * 9, (1 - tuckVal) * Self.chewDuration / 0.2)
+        let activity = max(sWatching, min(1, sDrag + sUpload + chewing), min(1, max(pulseVal, sError) * 5))
         return MercuryUniforms(
             cursor: reduceMotion ? .zero : sCursor,
             time: simClock,

@@ -2,7 +2,7 @@
 
 [Dropmunk](https://dropmunk.com) is a free, open-source Mac app by [Aaron Francis](https://aaronfrancis.com). It puts a little glass chipmunk on each of your displays. Drop a file on him and he'll send it to Laravel OS, a webhook or an S3 bucket.
 
-He'll also stuff it in his cheek.
+He'll eat it, too. Four bites!
 
 <p align="center">
   <picture>
@@ -72,11 +72,11 @@ Drag the chipmunk anywhere on your desktop. Each display remembers its own posit
   </picture>
 </p>
 
-By default the chipmunk rests on the desktop and floats above your windows when you drag a file. Turn off **Float when dragging** to keep him on the desktop. You can also turn on **Launch at Login** and **Show Menu Bar Icon** here.
+By default the chipmunk rests on the desktop and floats above your windows when you drag a file. Turn off **Float when dragging** to keep him on the desktop. You can also turn on **Launch at Login** and **Show Menu Bar Icon** here. Want to hear him eat? Turn on **Chewing Sounds**.
 
 **Glass** lets you see windows moving behind the chipmunk. **Wallpaper** bends a still image from your wallpaper file. Dropmunk switches back to Glass while floating above windows, moving or changing Spaces, and on displays where it can't find the wallpaper.
 
-Dropmunk takes no screenshots and needs no Screen Recording permission. The chipmunk stops animating when he settles. With Reduce Motion enabled, he draws on demand.
+Dropmunk takes no screenshots and needs no Screen Recording permission. The chipmunk stops animating when he settles. With Reduce Motion enabled, he draws on demand and skips the chewing, sound included.
 
 ## Updates
 

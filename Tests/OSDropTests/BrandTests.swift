@@ -13,6 +13,66 @@ final class BrandTests: XCTestCase {
         XCTAssertEqual(Float(clip.duration), MercuryWellView.chewDuration, accuracy: 0.001)
     }
 
+    @MainActor
+    func testAnimationFollowsTheSoundAndMutingStopsIt() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Requires Metal") }
+        let view = MercuryWellView(frame: .init(x: 0, y: 0, width: 148, height: 148))
+        view.setPresentation(visible: true, reduceMotion: false)
+        defer { view.setPresentation(visible: false, reduceMotion: false) }
+        let sound = FakeChew()
+        view.chewSound = sound
+        view.setUploading(true, progress: 0)
+        XCTAssertEqual(sound.log.last, "play")
+        view.advanceAnimation(by: 0.1)
+        let silent = view.animationState.tuck
+        XCTAssertLessThan(silent, 1, "The first bite shouldn't wait for the speakers")
+        sound.elapsed = 0.02
+        view.advanceAnimation(by: 0.01)
+        XCTAssertEqual(view.animationState.tuck, silent, "A late start shouldn't take back a bite")
+        sound.elapsed = MercuryWellView.chewDuration / 2
+        view.advanceAnimation(by: 0.01)
+        XCTAssertEqual(view.animationState.tuck, 0.5, accuracy: 0.001)
+
+        sound.log = []
+        view.chewSound = nil
+        XCTAssertEqual(sound.log, ["stop"])
+        view.advanceAnimation(by: 0.1)
+        XCTAssertGreaterThan(view.animationState.tuck, 0, "Muting shouldn't cut the animation")
+
+        view.triggerErrorFlash()
+        view.chewSound = sound
+        view.setUploading(true, progress: 0)
+        view.triggerErrorFlash()
+        XCTAssertEqual(sound.log.suffix(2), ["play", "stop"])
+        sound.log = []
+        view.setUploading(true, progress: 0.5, resuming: true)
+        view.triggerSuccessPulse()
+        view.setPresentation(visible: true, reduceMotion: true)
+        view.setUploading(true, progress: 0)
+        XCTAssertFalse(sound.log.contains("play"))
+    }
+
+    @MainActor
+    func testChewingSoundsAreOptInOnEveryDisplay() throws {
+        let fixture = try AppFixture(self)
+        defer { fixture.close() }
+        let app = fixture.app
+        var made = 0
+        app.makeChewSound = { made += 1; return FakeChew() }
+        app.setupPopover()
+        app.reconcileDisplays(NSScreen.screens)
+        guard !app.wells.isEmpty else { throw XCTSkip("Requires a display") }
+        XCTAssertTrue(app.wells.allSatisfy { $0.view.chewSound == nil })
+        fixture.prefs.chewingSounds = true
+        app.settingsController.onRendererSettingsChanged?()
+        app.settingsController.onRendererSettingsChanged?()
+        XCTAssertTrue(app.wells.allSatisfy { $0.view.chewSound != nil })
+        XCTAssertEqual(made, app.wells.count, "Other settings shouldn't replace the player")
+        fixture.prefs.chewingSounds = false
+        app.settingsController.onRendererSettingsChanged?()
+        XCTAssertTrue(app.wells.allSatisfy { $0.view.chewSound == nil })
+    }
+
     /// The app and the icon builder use one transparent render. Regenerate it
     /// explicitly on a Metal Mac. Ordinary tests and CI never modify assets,
     /// but they do fail when the shader no longer matches the shipped render.
@@ -171,6 +231,32 @@ final class BrandTests: XCTestCase {
         XCTAssertTrue(view.isPaused)
     }
 
+    /// Choose Files and Retry start an upload without a drag to wake him up first.
+    @MainActor
+    func testUploadWithoutADragEasesIn() throws {
+        let snapshot = try WellSnapshot(side: 128)
+        let view = MercuryWellView(frame: .init(x: 0, y: 0, width: 148, height: 148))
+        view.desktopBounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let panel = NSPanel(contentRect: CGRect(x: 1052, y: 652, width: 148, height: 148),
+                            styleMask: .borderless, backing: .buffered, defer: true)
+        panel.contentView = view
+        view.setPresentation(visible: true, reduceMotion: false)
+        defer {
+            view.setPresentation(visible: false, reduceMotion: false)
+            panel.contentView = nil
+        }
+        let resting = view.animationState
+        XCTAssertGreaterThan(resting.centerOffset.x, 0.1)
+        view.setUploading(true, progress: 0)
+        let start = view.animationState
+        XCTAssertEqual(start.tuck, 1)
+        XCTAssertEqual(start.centerOffset, resting.centerOffset, "He shouldn't jump to the center")
+        let change = zip(try snapshot.draw(0, start), try snapshot.draw(0, resting)).map { abs(Int($0) - Int($1)) }.max()
+        XCTAssertLessThan(try XCTUnwrap(change), 26, "He shouldn't turn orange in one frame")
+        for _ in 0..<15 { view.advanceAnimation(by: 1 / 60) }
+        XCTAssertEqual(view.animationState.centerOffset, .zero)
+    }
+
     @MainActor
     func testFeedbackNeverBleedsIntoTheNextBatch() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Requires Metal") }
@@ -192,4 +278,12 @@ final class BrandTests: XCTestCase {
         view.setUploading(true, progress: 0.2)
         XCTAssertEqual(view.animationState.error, 0)
     }
+}
+
+@MainActor
+private final class FakeChew: ChewSound {
+    var elapsed: Float?
+    var log: [String] = []
+    func play() { log.append("play") }
+    func stop() { log.append("stop") }
 }

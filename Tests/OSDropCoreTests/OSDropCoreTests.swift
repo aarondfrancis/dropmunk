@@ -238,11 +238,13 @@ final class OSDropCoreTests: XCTestCase {
         let store = InMemorySecretStore()
         let prefs = DropPreferences(defaults: defaults, keychain: store)
         XCTAssertFalse(prefs.showMenuBarIcon)
+        XCTAssertFalse(prefs.chewingSounds)
         XCTAssertEqual(prefs.windowLayer, .autoFloat)
         prefs.endpointURL = "https://os.home.internal/api/drops"
         XCTAssertTrue(prefs.updateSigningKey("secret_abc_123"))
         prefs.corner = .bottomRight
         prefs.showMenuBarIcon = true
+        prefs.chewingSounds = true
 
         XCTAssertEqual(try store.readSecret(account: "webhook-signing-key"), "secret_abc_123")
 
@@ -251,6 +253,7 @@ final class OSDropCoreTests: XCTestCase {
         XCTAssertEqual(reloaded.signingKey, "secret_abc_123")
         XCTAssertEqual(reloaded.corner, .bottomRight)
         XCTAssertTrue(reloaded.showMenuBarIcon)
+        XCTAssertTrue(reloaded.chewingSounds)
     }
 
     func testPKCEPairMatchesRFC7636S256() throws {

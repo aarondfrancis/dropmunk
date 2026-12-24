@@ -248,7 +248,8 @@ fragment float4 mercury_fragment(
     float2 gaze = u.cursor / max(1.0, length(u.cursor));
     Chew c = {};
     if (u.tuck > 0.0) c = chewAt(u.tuck);
-    float chewing = smoothstep(0.0, 0.115, u.tuck);
+    // Fade in as well as out. Without a drag he's still glass when the upload starts.
+    float chewing = smoothstep(0.0, 0.115, u.tuck) * smoothstep(0.0, 0.2, c.time);
     float engaged = saturate(u.drag + u.upload + chewing);
     float happy = smoothstep(0.07, 0.49, u.pulse);
     float worried = smoothstep(0.14, 0.65, u.error);

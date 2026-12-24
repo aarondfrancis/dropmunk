@@ -32,6 +32,7 @@ if plutil -extract NSScreenCaptureUsageDescription raw "$APP/Contents/Info.plist
 fi
 test -s "$APP/Contents/Resources/MercuryWell.metal"
 cmp "$ROOT/Sources/OSDrop/Resources/Dropmunk.png" "$APP/Contents/Resources/Dropmunk.png"
+cmp "$ROOT/Sources/OSDrop/Resources/Chomp.wav" "$APP/Contents/Resources/Chomp.wav"
 test -s "$APP/Contents/Resources/AppIcon.icns"
 "$APP/Contents/MacOS/OSDrop" --check-shaders
 
