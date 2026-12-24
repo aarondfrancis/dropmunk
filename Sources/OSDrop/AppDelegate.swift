@@ -361,6 +361,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             let cornerParent = NSMenuItem(title: "Corner", action: nil, keyEquivalent: "")
             cornerParent.submenu = cornerMenu
             menu.addItem(cornerParent)
+            let sound = menu.addItem(withTitle: "Chewing Sounds", action: #selector(toggleChomp), keyEquivalent: "")
+            sound.target = self
+            sound.state = MercuryWellView.soundEnabled ? .on : .off
 
             menu.addItem(.separator())
             menu.addItem(withTitle: "Quit Dropmunk", action: #selector(menuQuit), keyEquivalent: "q")
@@ -370,6 +373,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         } else {
             togglePopover(from: sender, preferredEdge: .minY)
         }
+    }
+
+    @objc private func toggleChomp() {
+        MercuryWellView.soundEnabled.toggle()
     }
 
     @objc private func menuSelectDestination(_ sender: NSMenuItem) {

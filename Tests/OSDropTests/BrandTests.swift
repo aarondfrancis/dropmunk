@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import MetalKit
 import XCTest
@@ -5,6 +6,13 @@ import OSDropCore
 @testable import OSDrop
 
 final class BrandTests: XCTestCase {
+    @MainActor
+    func testChewSoundMatchesAnimation() throws {
+        let url = try XCTUnwrap(Bundle.dropmunkResources.url(forResource: "Chomp", withExtension: "wav"))
+        let clip = try AVAudioPlayer(contentsOf: url)
+        XCTAssertEqual(Float(clip.duration), MercuryWellView.chewDuration, accuracy: 0.001)
+    }
+
     /// The app and the icon builder use one transparent render. Regenerate it
     /// explicitly on a Metal Mac. Ordinary tests and CI never modify assets,
     /// but they do fail when the shader no longer matches the shipped render.
@@ -142,7 +150,10 @@ final class BrandTests: XCTestCase {
         XCTAssertLessThan(first, 1)
         view.setUploading(true, progress: 0.09)
         XCTAssertEqual(view.animationState.tuck, first)
-        for _ in 0..<4 { view.advanceAnimation(by: 0.1) }
+        view.triggerSuccessPulse()
+        view.advanceAnimation(by: 0.45)
+        XCTAssertGreaterThan(view.animationState.tuck, 0, "Fast uploads should finish chewing")
+        view.advanceAnimation(by: MercuryWellView.chewDuration)
         XCTAssertEqual(view.animationState.tuck, 0)
         view.triggerSuccessPulse()
 

@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Metal
 import MetalKit
@@ -62,6 +63,22 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var targetUpload: Float = 0
     private var targetProgress: Float = 0
     private var tuckVal: Float = 0
+    static let chewDuration: Float = 2.1
+    static var soundEnabled: Bool {
+        get { !UserDefaults.standard.bool(forKey: "muteChomp") }
+        set { UserDefaults.standard.set(!newValue, forKey: "muteChomp") }
+    }
+    private lazy var chomp: AVAudioPlayer? = {
+        guard let url = Bundle.dropmunkResources.url(forResource: "Chomp", withExtension: "wav") else { return nil }
+        return try? AVAudioPlayer(contentsOf: url)
+    }()
+    private var playingChomp = false
+
+    private func cancelChew() {
+        tuckVal = 0
+        if playingChomp { chomp?.stop() }
+        playingChomp = false
+    }
     private var pulseVal: Float = 0
     private var errorVal: Float = 0
     private var cursorTarget = SIMD2<Float>(0, 0)
@@ -271,16 +288,24 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             clearError()
             // Moving an existing upload to a different display shouldn't replay the drop.
             sProgress = resuming ? targetProgress : 0
-            tuckVal = isPresented && !reduceMotion && !resuming ? 1 : 0
+            cancelChew()
+            if isPresented && !reduceMotion && !resuming {
+                tuckVal = 1
+                if Self.soundEnabled, NSClassFromString("XCTestCase") == nil, let chomp {
+                    chomp.currentTime = 0
+                    chomp.volume = 0.58
+                    playingChomp = chomp.play()
+                }
+            }
         } else if !active {
-            tuckVal = 0
+            cancelChew()
         }
         targetUpload = active ? 1.0 : 0.0
         updateFrameRateMode()
     }
 
     func triggerSuccessPulse() {
-        tuckVal = 0
+        // A fast upload can finish before the last bite. Keep chewing.
         clearError()
         lastDrop = .sent
         pulseVal = reduceMotion || fallback != nil ? 0 : 1.0
@@ -290,7 +315,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     func triggerErrorFlash() {
-        tuckVal = 0
+        cancelChew()
         pulseVal = 0
         clearError()
         errorVal = 1
@@ -323,7 +348,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             if targetWatching > 0 && targetDrag == 0 { cursorTarget = .zero }
             targetWatching = 0
             sWatching = 0
-            tuckVal = 0
+            cancelChew()
             pulseVal = 0
             clearError()
         }
@@ -619,7 +644,13 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         let dt: Float = isPaused ? 0 : elapsed
         simClock += dt * ambientSpeed
 
-        tuckVal = max(0, tuckVal - dt / 0.36)
+        if playingChomp, let chomp, chomp.isPlaying {
+            // Follow the device clock even if frames were skipped.
+            tuckVal = max(0, 1 - Float(chomp.currentTime) / Self.chewDuration)
+        } else {
+            playingChomp = false
+            tuckVal = max(0, tuckVal - dt / Self.chewDuration)
+        }
         if pulseVal > 0 {
             pulseVal = max(0, pulseVal - dt * 1.12)
         }
@@ -674,7 +705,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
     var animationState: MercuryUniforms {
         // Recenter as a file approaches so the progress ring and pulse fit.
-        let activity = max(sWatching, sDrag, sUpload, min(1, max(pulseVal, sError) * 5))
+        let activity = max(min(1, tuckVal * 9), sWatching, sDrag, sUpload, min(1, max(pulseVal, sError) * 5))
         return MercuryUniforms(
             cursor: reduceMotion ? .zero : sCursor,
             time: simClock,

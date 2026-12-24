@@ -15,7 +15,7 @@ struct MercuryUniforms {
     float  bgLuma;
     float  hasWallpaper;
     float  watching;   // file drag on this display, outside the well
-    float  tuck;       // 1 at upload start, 0 once the page has slipped into the cheek
+    float  tuck;       // 1 at upload start, 0 once the page has been eaten
     float2 centerOffset; // uses the transparent margin near a desktop edge
 };
 
@@ -105,7 +105,7 @@ static inline float3 bead(float2 p) {
 }
 
 static inline void expression(
-    thread float4 &out, float2 p, float aa, float2 gaze, float cheeks, float blink, float error
+    thread float4 &out, float2 p, float aa, float2 gaze, float cheeks, float blink, float error, float jaw
 ) {
     // Two soft, rounded cheek pouches. They fill from the inside as the upload advances.
     float2 halfFace = float2(abs(p.x), p.y);
@@ -155,6 +155,8 @@ static inline void expression(
     float mouthX = min(halfFace.x, 0.131);
     float smile = 0.421 + 0.048 * (1.0 - sq((mouthX - 0.066) / 0.066));
     float mouth = mix(smile, 0.434 + 2.3 * sq(mouthX), error);
+    float2 gape = (p - float2(0.0, 0.48 + 0.05 * jaw)) / float2(0.19, 0.052 + 0.092 * jaw);
+    paint(out, float3(0.19,0.036,0.014), smoothstep(0.02,0.51,jaw) * mask(length(gape)-1.0, aa * 6));
     float2 tooth = float2(abs(halfFace.x - 0.026) - 0.014, abs(p.y - 0.482) - 0.038);
     float toothD = min(max(tooth.x, tooth.y), 0.0) + length(max(tooth, float2(0.0))) - 0.010;
     paint(out, float3(1.0, 0.981, 0.915), (1.0 - error) * mask(max(toothD, mouth - p.y), aa));
@@ -162,34 +164,78 @@ static inline void expression(
     paint(out, float3(0.245, 0.075, 0.020), mask(lip, aa));
 }
 
-// Bend the page along the path into the cheek. The near end disappears
-// behind the curved lip while the folded corner and ink move with the page.
-static inline void tuckPage(thread float4 &out, float2 q, float aa, float remaining, float puff) {
-    float2 origin = float2(0.712, 0.27 - 0.12 * puff);
-    float2 axis = float2(0.68, -0.733);
-    float2 relative = q - origin;
-    float along = dot(relative, axis);
-    float across = dot(relative, float2(-axis.y, axis.x)) + 0.055 * sin(4.0 * along);
-    float fromTop = 0.785 * smoothstep(0.0, 0.83, remaining) - along;
-    float lip = -along - 0.87 * sq(across);
-    float corner = across - 0.088 - fromTop;
-    float shape = max(max(abs(across) - 0.202, -fromTop), corner * 0.707);
-    float alpha = smoothstep(0.0, 0.21, remaining) * (1.0 - smoothstep(0.90, 1.0, remaining));
-    float visible = alpha * mask(lip, aa);
-    paint(out, float3(0.29, 0.06, 0.01), 0.53 * visible * mask(shape - 0.021, 0.081));
+// Seconds from Chomp.wav onset. The paper advances only as the jaw closes.
+struct Chew {
+    float time, bite, open, eaten, swallow;
+};
 
-    float curl = falloff((along - 0.14) / 0.105);
-    float3 paper = mix(float3(1.0, 0.98, 0.94), float3(0.97, 0.75, 0.55), curl);
-    paper += float3(0.09) * falloff((along - 0.345) / 0.075);
-    paper *= 1.0 - 0.14 * falloff(lip / 0.05);
-    paper = mix(min(paper, 1.0), float3(1.0, 0.83, 0.65), mask(0.091 - across - fromTop, aa) *
-                mask(max(0.088 - across, fromTop - 0.114), aa));
-    float3 lines = abs(float3(0.152, 0.235, 0.317) - fromTop);
-    float text = min(min(lines.x, lines.y), max(lines.z, across - 0.047));
-    float ink = mask(max(text - 0.013, abs(across) - 0.124), aa);
-    paper = mix(paper, float3(0.57, 0.34, 0.20), ink * 0.73);
-    paint(out, paper, mask(shape, aa) * visible);
-    paint(out, float3(1.0, 0.88, 0.76), alpha * mask(max(abs(lip) - 0.010, abs(across) - 0.202), aa));
+constant float4 impacts = float4(0.31, 0.66, 0.97, 1.405);
+
+static inline Chew chewAt(float remaining) {
+    float t = 2.1 * (1.0 - remaining);
+    float4 delta = t - impacts;
+    float4 hit = (delta - 0.022) / 0.068;
+    float4 ready = (delta + 0.105) / 0.079;
+    float4 one = float4(1);
+    return { t, dot(exp(-hit * hit), one), dot(exp(-ready * ready), one),
+             dot(smoothstep(float4(-0.087), float4(0.026), delta), one) * 0.25,
+             falloff((t - 1.835) / 0.084) };
+}
+
+static inline void eatPage(thread float4 &out, float2 q, float aa, Chew c) {
+    float catchUp = smoothstep(0.0, 0.19, c.time);
+    float show = smoothstep(0.0, 0.07, c.time) * (1.0 - smoothstep(1.39, 1.44, c.time));
+    float angle = -0.28 * (1.0 - catchUp) + 0.085 * sin(c.eaten * 13.0 + 0.4);
+    float2 axis = float2(sin(angle), cos(angle));
+    float2 p = q - float2(-0.065 * (1.0 - catchUp), 0.475 + 0.025 * c.bite);
+    float y = dot(p, axis);
+    float x = dot(p, float2(axis.y, -axis.x)) + 0.04 * sin(y * 6.0) * c.open;
+    float end = 0.754 * (1.0 - c.eaten) - 0.35 * (1.0 - catchUp);
+    float v = end - y;
+    float lip = -y - 0.54 * x * x;
+    float fold = x - 0.129 - v;
+    float page = max(max(abs(x) - 0.267, -v), fold * 0.707);
+    float shape = max(page, lip);
+    paint(out, float3(0.25,0.046,0.01), show * 0.47 * mask(shape - 0.02, 0.071));
+    float3 paper = mix(float3(1.0,0.99,0.96), float3(0.91,0.70,0.54), falloff(y / 0.091));
+    paper -= float3(0.13,0.095,0.067) * falloff((v - 0.155) / 0.063);
+    float ink = min(abs(v - 0.32), min(abs(v - 0.412), abs(v - 0.504)));
+    paper = mix(paper, float3(0.39,0.45,0.57), mask(max(ink - 0.021, abs(x) - 0.173), aa));
+    paper = mix(paper, float3(0.92,0.25,0.13), mask(max(abs(v - 0.193) - 0.045, abs(x + 0.071) - 0.106), aa));
+    paper = mix(paper, float3(0.73,0.79,0.87), mask(max(0.129 - x, v - 0.138), aa));
+    paint(out, paper, show * mask(shape, aa));
+
+    // Keep the incisors in front of the paper as its top edge slides behind them.
+    float2 tooth = float2(abs(abs(q.x) - 0.034) - 0.016, abs(q.y - 0.503) - 0.036);
+    float teeth = min(max(tooth.x, tooth.y), 0.0) + length(max(tooth, float2(0.0))) - 0.012;
+    paint(out, float3(0.28,0.059,0.012), show * 0.51 * mask(teeth - 0.012, aa));
+    paint(out, float3(1.0,0.981,0.915), show * mask(teeth, aa));
+
+    // Tiny fingers grip the edges and follow the last scrap up to the teeth.
+    float grip = catchUp * (1.0 - smoothstep(1.41, 1.61, c.time));
+    float2 paw = float2(abs(x) - 0.271, y - min(0.256, end * 0.52) - 0.12 * (1.0 - grip));
+    paw.y -= paw.x * 0.38;
+    float dist = length(paw * float2(1.0, 0.84)) - 0.133 * grip;
+    paint(out, float3(0.33,0.056,0.005), grip * 0.55 * mask(dist - 0.015, 0.043));
+    float3 fur = mix(float3(0.76,0.18,0.02), float3(1,0.64,0.29), saturate(0.54 - 3.8 * paw.y));
+    fur += 0.15 * falloff(length(paw + float2(0.045,0.072)) / 0.065);
+    fur *= 1.0 - 0.31 * mask(abs(abs(paw.y) - 0.038) - 0.009, aa) * saturate(-paw.x * 12.0);
+    paint(out, fur, grip * mask(dist, aa));
+
+    for (int i = 0; i < 4; ++i) {
+        float u = (c.time - impacts[i]) / 0.285;
+        if (u <= 0 || u >= 1) continue;
+        for (int j = 0; j < 4; ++j) {
+            float side = j % 2 == 0 ? -1.0 : 1.0;
+            float2 pos = float2(side * (0.16 + (0.37 + 0.09 * j) * u),
+                                0.46 - (0.71 + 0.19 * j) * u + 1.07 * u * u);
+            float2 bit = q - pos;
+            float a = 8.0 * u + float(i + j);
+            float2 dir = float2(cos(a),sin(a));
+            float2 chip = abs(float2(dot(bit,dir),dot(bit,float2(-dir.y,dir.x))));
+            paint(out, float3(1,0.96,0.79), (1-u) * mask(max(chip.x - 0.038, chip.y - 0.023),aa));
+        }
+    }
 }
 
 fragment float4 mercury_fragment(
@@ -200,12 +246,17 @@ fragment float4 mercury_fragment(
     constexpr sampler bgSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 p = in.localP - u.centerOffset;
     float2 gaze = u.cursor / max(1.0, length(u.cursor));
-    float engaged = saturate(u.drag + u.upload);
+    Chew c = {};
+    if (u.tuck > 0.0) c = chewAt(u.tuck);
+    float chewing = smoothstep(0.0, 0.115, u.tuck);
+    float engaged = saturate(u.drag + u.upload + chewing);
     float happy = smoothstep(0.07, 0.49, u.pulse);
     float worried = smoothstep(0.14, 0.65, u.error);
     float awake = smoothstep(0.0, 1.0, saturate(engaged + u.watching + happy + worried));
     float blink = smoothstep(0.57, 0.71, u.pulse) * (1.0 - smoothstep(0.78, 0.93, u.pulse));
     float puff = max(u.upload * (0.14 + 0.86 * u.progress), smoothstep(0.51, 1.0, u.pulse));
+    blink = max(blink * (1.0 - chewing), max(smoothstep(0.38, 0.91, c.bite), c.swallow));
+    puff = max(puff, chewing * (0.76 * c.eaten + 0.36 * c.bite + 0.34 * c.swallow));
     float active = max(engaged, max(happy, worried));
     float elastic = sin((1.0 - u.pulse) * 13.0) * sq(u.pulse);
     float radius = 0.48 + 0.046 * u.hover * (1.0 - active) + 0.10 * active
@@ -213,6 +264,9 @@ fragment float4 mercury_fragment(
     float2 d = p - gaze * (0.027 * u.hover + 0.069 * u.drag);
     float2 warped = d - gaze * dot(d, gaze) * 0.060 * u.drag;
     float2 q = float2(warped.x, -warped.y) / radius;
+    float squash = 0.098 * c.bite - 0.048 * c.open - 0.066 * c.swallow;
+    q *= float2(1.0 - 0.66 * squash, 1.0 + squash);
+    q.y -= 0.089 * c.bite - 0.041 * c.open + 0.083 * c.swallow;
     float edge = headDistance(q);
     float2 gradient = float2(dfdx(edge), dfdy(edge));
     float aa = 0.64 * fwidth(q.x);
@@ -262,7 +316,7 @@ fragment float4 mercury_fragment(
         copper *= 1.0 - top * (0.30 * shadow + 0.14 * contact);
         paint(out, copper, inside * awake * 0.90);
         float4 face = out;
-        expression(face, q, aa, float2(gaze.x, -gaze.y) * saturate(u.watching + u.drag), puff, blink, worried);
+        expression(face, q, aa, float2(gaze.x, -gaze.y) * saturate(u.watching + u.drag), puff, blink, worried, c.open);
         out = mix(out, face, awake * inside);
         float2 innerEar = earSpace(q) + float2(0.0, 0.017);
         paint(out, float3(0.38, 0.066, 0.008), 0.44 * awake * mask(
@@ -292,7 +346,7 @@ fragment float4 mercury_fragment(
         paint(out, mix(float3(0.72, 0.72, 0.75), float3(1.0, 0.405, 0.08), filled),
               (0.49 + 0.51 * filled) * u.upload * mask(distance - thickness, 0.008));
     }
-    if (u.tuck > 0.0) tuckPage(out, q, aa, u.tuck, puff);
+    if (u.tuck > 0.0) eatPage(out, q, aa, c);
     if (u.pulse > 0.0) {
         float wave = falloff((length(d) - mix(0.94, 0.63, u.pulse)) / 0.042);
         paint(out, float3(0.47, 0.99, 0.76), 0.68 * u.pulse * wave);
