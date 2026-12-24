@@ -298,6 +298,27 @@ final class UploadQueueTests: XCTestCase {
     }
 
     @MainActor
+    func testWaitingTwiceDeliversAndRepliesOnlyToTheFirstRequest() async throws {
+        let f = try QueueFixture()
+        defer { f.close() }
+        f.server.state.withLock { $0.holding = true }
+        try f.send([image])
+        try await f.wait { f.server.requests.count == 1 }
+        var replies: [Bool] = []
+        XCTAssertEqual(f.queue.requestQuit(choose: { .wait }, reply: { replies.append($0) }), .terminateLater)
+        await Task.yield()
+        XCTAssertEqual(f.queue.requestQuit(choose: { .wait }, reply: { _ in XCTFail("Second reply") }), .terminateLater)
+        XCTAssertTrue(replies.isEmpty)
+        XCTAssertTrue(f.queue.quitting)
+
+        f.server.release()
+        try await f.wait { !replies.isEmpty }
+        XCTAssertEqual(replies, [true])
+        XCTAssertFalse(f.queue.busy)
+        XCTAssertEqual(f.reopen().recentDrops.map(\.status), [.delivered])
+    }
+
+    @MainActor
     func testWaitCanBeChangedToStopAndRepliesOnlyOnce() async throws {
         let f = try QueueFixture()
         defer { f.close() }

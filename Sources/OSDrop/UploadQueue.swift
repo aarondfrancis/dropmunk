@@ -77,6 +77,10 @@ final class UploadQueue {
                 ProcessInfo.processInfo.endActivity(activity)
                 task = nil
                 startNext()
+                if !busy, let reply = waitingReply {
+                    waitingReply = nil
+                    reply(true)
+                }
             }
             await run(batch)
         }
@@ -189,45 +193,41 @@ final class UploadQueue {
     enum QuitChoice { case wait, stop, cancel }
 
     private var askingAboutQuit = false
-    private var waitingForUploads = false
-    private var pendingReply: ((Bool) -> Void)?
+    private var waitingReply: ((Bool) -> Void)?
 
     /// Ask from the AppKit termination callback. A modal run loop started
     /// inside a main-queue task would block the upload continuations.
     func requestQuit(choose: () -> QuitChoice, reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
         guard busy || quitting else { return .terminateNow }
         guard !askingAboutQuit else { return .terminateCancel }
-        guard !quitting || waitingForUploads else { return .terminateLater }
+        guard !quitting || waitingReply != nil else { return .terminateLater }
         quitting = true
-        waitingForUploads = false
+        // Hold the original reply across the modal run loop, even if the queue drains.
+        let original = waitingReply
+        waitingReply = nil
         askingAboutQuit = true
         let choice = choose()
         askingAboutQuit = false
         if choice == .cancel {
             quitting = false
-            let cancel = pendingReply
-            pendingReply = nil
-            cancel?(false)
+            original?(false)
             return .terminateCancel
         }
-        if pendingReply == nil { pendingReply = reply }
-        waitingForUploads = choice == .wait
+        let finish = original ?? reply
+        if choice == .wait && busy {
+            waitingReply = finish
+            return .terminateLater
+        }
         if choice == .stop { stop() }
         Task {
-            if choice == .wait {
-                while waitingForUploads, let task { await task.value }
-                guard waitingForUploads else { return }
-                waitingForUploads = false
-            } else {
+            if choice == .stop {
                 let deadline = ContinuousClock.now + .seconds(3)
                 while busy && ContinuousClock.now < deadline {
                     try? await Task.sleep(for: .milliseconds(20))
                 }
                 preferences.markInFlightDropsInterrupted()
             }
-            let finish = pendingReply
-            pendingReply = nil
-            finish?(true)
+            finish(true)
         }
         return .terminateLater
     }
