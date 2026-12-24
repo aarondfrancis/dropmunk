@@ -171,6 +171,8 @@ final class BrandTests: XCTestCase {
         view.setPresentation(visible: true, reduceMotion: false)
         XCTAssertTrue(f.app.mercuryView(view, didReceive: [.png(Data([1]))]))
         try await f.wait("First upload started") { f.receiver.paths.count == 1 }
+        // Restart the tuck because real frames can finish it while we await the receiver.
+        view.setUploading(false, progress: 0)
         view.setUploading(true, progress: 0.25)
         view.advanceAnimation(by: 0.05)
         let first = view.animationState
