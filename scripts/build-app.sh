@@ -69,6 +69,7 @@ fi
 cp "$METAL_SRC" "$RES_DIR/MercuryWell.metal"
 
 cp "$ROOT/Sources/OSDrop/Resources/Dropmunk.png" "$RES_DIR/Dropmunk.png"
+cp "$ROOT/Sources/OSDrop/Resources/Chomp.wav" "$RES_DIR/Chomp.wav"
 
 # Generate the macOS .icns from the same portrait used during setup.
 if command -v iconutil >/dev/null 2>&1; then

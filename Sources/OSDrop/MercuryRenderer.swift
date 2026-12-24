@@ -62,6 +62,16 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var targetUpload: Float = 0
     private var targetProgress: Float = 0
     private var tuckVal: Float = 0
+    static let chewDuration: Float = 2.1
+    /// Nil when Chewing Sounds is off. Turning it off also cuts the current bite.
+    var chewSound: (any ChewSound)? {
+        didSet { if oldValue !== chewSound { oldValue?.stop() } }
+    }
+
+    private func cancelChew() {
+        tuckVal = 0
+        chewSound?.stop()
+    }
     private var pulseVal: Float = 0
     private var errorVal: Float = 0
     private var cursorTarget = SIMD2<Float>(0, 0)
@@ -271,16 +281,20 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             clearError()
             // Moving an existing upload to a different display shouldn't replay the drop.
             sProgress = resuming ? targetProgress : 0
-            tuckVal = isPresented && !reduceMotion && !resuming ? 1 : 0
+            cancelChew()
+            if isPresented && !reduceMotion && !resuming {
+                tuckVal = 1
+                chewSound?.play()
+            }
         } else if !active {
-            tuckVal = 0
+            cancelChew()
         }
         targetUpload = active ? 1.0 : 0.0
         updateFrameRateMode()
     }
 
     func triggerSuccessPulse() {
-        tuckVal = 0
+        // A fast upload can finish before the last bite. Keep chewing.
         clearError()
         lastDrop = .sent
         pulseVal = reduceMotion || fallback != nil ? 0 : 1.0
@@ -299,7 +313,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     func triggerErrorFlash() {
-        tuckVal = 0
+        cancelChew()
         pulseVal = 0
         lastDrop = .failed
         targetUpload = 0.0
@@ -336,7 +350,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             if targetWatching > 0 && targetDrag == 0 { cursorTarget = .zero }
             targetWatching = 0
             sWatching = 0
-            tuckVal = 0
+            cancelChew()
             pulseVal = 0
             clearError()
         }
@@ -632,7 +646,12 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         let dt: Float = isPaused ? 0 : elapsed
         simClock += dt * ambientSpeed
 
-        tuckVal = max(0, tuckVal - dt / 0.36)
+        if let elapsed = chewSound?.elapsed {
+            // Follow the sound even if frames were skipped, but never take back a bite.
+            tuckVal = min(tuckVal, max(0, 1 - elapsed / Self.chewDuration))
+        } else {
+            tuckVal = max(0, tuckVal - dt / Self.chewDuration)
+        }
         if pulseVal > 0 {
             pulseVal = max(0, pulseVal - dt * 1.12)
         }
@@ -687,7 +706,8 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
 
     var animationState: MercuryUniforms {
         // Recenter as a file approaches so the progress ring and pulse fit.
-        let activity = max(sWatching, sDrag, sUpload, min(1, max(pulseVal, sError) * 5))
+        let chewing = min(1, tuckVal * 9, (1 - tuckVal) * Self.chewDuration / 0.2)
+        let activity = max(sWatching, min(1, sDrag + sUpload + chewing), min(1, max(pulseVal, sError) * 5))
         return MercuryUniforms(
             cursor: reduceMotion ? .zero : sCursor,
             time: simClock,

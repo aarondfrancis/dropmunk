@@ -333,7 +333,7 @@ final class AccessibilityTests: XCTestCase {
         XCTAssertEqual(layouts, 2)
         _ = try find("Corner inset")
         _ = try find("Depth")
-        for name in ["Float when dragging", "Show Menu Bar Icon", "Launch at Login"] {
+        for name in ["Float when dragging", "Chewing Sounds", "Show Menu Bar Icon", "Launch at Login"] {
             XCTAssertEqual(try find(name).role, NSAccessibility.Role.checkBox.rawValue)
         }
         _ = try find("Move to \(DropCorner.bottomLeft.sentenceLabel)")
