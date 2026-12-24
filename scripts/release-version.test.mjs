@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { isNewerTag, validateVersion, versionForTag } from "./release-version.mjs";
 import { buildUpdateManifest } from "./generate-update-manifest.mjs";
@@ -35,4 +37,19 @@ test("manifest limits match the Swift updater", () => {
   assert.throws(() => buildUpdateManifest({ ...options, version: "0.1.9223372036854775808" }));
   assert.throws(() => buildUpdateManifest({ ...options, notes: "x".repeat(1024 * 1024) }));
   assert.throws(() => buildUpdateManifest({ ...options, url: "https://example.org/update#fragment" }));
+});
+
+test("release checks still run from a symlinked checkout", t => {
+  const root = mkdtempSync(join(tmpdir(), "dropmunk-link-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  symlinkSync(import.meta.dirname, join(root, "scripts"));
+  // Each call has bad input, so a script that skips its work would exit 0.
+  for (const [script, ...args] of [
+    ["release-version.mjs", "latest", "not-a-tag"],
+    ["generate-update-manifest.mjs"],
+    ["verify-dmg-layout.mjs", "/dev/null"]
+  ]) {
+    const result = spawnSync(process.execPath, [join(root, "scripts", script), ...args], { input: "", encoding: "utf8" });
+    assert.notEqual(result.status, 0, `${script} did nothing`);
+  }
 });

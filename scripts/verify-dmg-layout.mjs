@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 // Finder stores each position as the first two big-endian words of the
@@ -33,7 +33,8 @@ export function verifyLayout(store) {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Node resolves symlinks in import.meta.url but not in argv.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   verifyLayout(readFileSync(process.argv[2]));
   console.log("Verified Finder icon placement and background.");
 }

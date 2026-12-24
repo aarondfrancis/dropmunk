@@ -12,7 +12,7 @@
  *     --output path/to/latest.json
  */
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { validateVersion } from "./release-version.mjs";
@@ -92,7 +92,8 @@ function parseArgs(argv) {
   return args;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Node resolves symlinks in import.meta.url but not in argv.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = parseArgs(process.argv.slice(2));
   if (!args.version || !args.archive || !args.url || !args.output) {
     console.error(

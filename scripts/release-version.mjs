@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const MAX_COMPONENT = 9223372036854775807n; // Swift.Int on supported macOS architectures
@@ -28,7 +29,8 @@ export function isNewerTag(tag, previous) {
   return false;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Node resolves symlinks in import.meta.url but not in argv.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , command, value] = process.argv;
   try {
     if (command === "version") validateVersion(value);
