@@ -161,6 +161,41 @@ final class BrandTests: XCTestCase {
     }
 
     @MainActor
+    func testRejectedSecondDropPreservesUploadFeedback() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Requires Metal") }
+        let f = try AppFixture(self, holding: true)
+        defer { f.close() }
+        f.app.reconcileDisplays([FakeScreen(id: 503, frame: CGRect(x: 0, y: 0, width: 1400, height: 900))])
+        let well = try XCTUnwrap(f.app.wells.first)
+        let view = well.view
+        view.setPresentation(visible: true, reduceMotion: false)
+        XCTAssertTrue(f.app.mercuryView(view, didReceive: [.png(Data([1]))]))
+        try await f.wait("First upload started") { f.receiver.paths.count == 1 }
+        view.setUploading(true, progress: 0.25)
+        view.advanceAnimation(by: 0.05)
+        let first = view.animationState
+        XCTAssertGreaterThan(first.tuck, 0)
+        XCTAssertLessThan(first.tuck, 1)
+
+        XCTAssertFalse(f.app.mercuryView(view, didReceive: [.png(Data())]))
+        XCTAssertEqual(well.hud.current?.kind, .error)
+        XCTAssertEqual(view.accessibilityValue() as? String, "Uploading, 25%")
+        XCTAssertEqual(view.animationState.tuck, first.tuck)
+        view.setUploading(true, progress: 0.5)
+        XCTAssertEqual(view.accessibilityValue() as? String, "Uploading, 50%")
+        XCTAssertEqual(view.animationState.progress, first.progress)
+        XCTAssertEqual(view.animationState.tuck, first.tuck)
+        view.advanceAnimation(by: 0.05)
+        XCTAssertGreaterThan(view.animationState.progress, first.progress)
+        XCTAssertGreaterThan(view.animationState.error, 0)
+
+        f.receiver.release()
+        try await f.wait("Original upload finished") { well.hud.current?.kind == .success }
+        XCTAssertEqual(f.receiver.paths.count, 1)
+        XCTAssertEqual(view.accessibilityValue() as? String, "Last drop sent")
+    }
+
+    @MainActor
     func testFeedbackNeverBleedsIntoTheNextBatch() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Requires Metal") }
         let view = MercuryWellView(frame: .init(x: 0, y: 0, width: 148, height: 148))

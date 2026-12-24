@@ -987,7 +987,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         } else {
             let choices = settingsController.destinationChoices
             guard !choices.isEmpty else {
-                view.triggerErrorFlash()
+                view.triggerDropRejection()
                 settingsController.selectedTab = .destination
                 if popover != nil {
                     showPopover(from: view, preferredEdge: preferredPopoverEdge(for: well.panel.frame, in: well.screen))
@@ -1017,7 +1017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             uploads.enqueue(.init(jobs: try accept(), displayID: well.displayID, isRetry: isRetry))
             return true
         } catch {
-            well.view.triggerErrorFlash()
+            well.view.triggerDropRejection()
             well.showHUD("Drop not accepted", meta: error.localizedDescription, kind: .error)
             return false
         }

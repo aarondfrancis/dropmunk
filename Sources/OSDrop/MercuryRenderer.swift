@@ -289,13 +289,26 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         updateFrameRateMode()
     }
 
+    func triggerDropRejection() {
+        // A rejected drop never joined the queue. Keep the current batch playing.
+        if targetUpload > 0 {
+            flashError()
+        } else {
+            triggerErrorFlash()
+        }
+    }
+
     func triggerErrorFlash() {
         tuckVal = 0
         pulseVal = 0
-        clearError()
-        errorVal = 1
         lastDrop = .failed
         targetUpload = 0.0
+        flashError()
+    }
+
+    private func flashError() {
+        clearError()
+        errorVal = 1
         if reduceMotion || fallback != nil {
             errorReset = Task { [weak self, errorHold] in
                 do { try await Task.sleep(for: errorHold) } catch { return }
