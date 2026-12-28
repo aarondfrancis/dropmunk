@@ -90,6 +90,8 @@ public final class KeychainSecretStore: SecretStore {
             return nil
         }
         guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
+        // See deleteSecret. An erased item counts as deleted.
+        if let data = item as? Data, data.isEmpty { return nil }
         guard let data = item as? Data, let value = String(data: data, encoding: .utf8) else {
             throw KeychainError.unexpectedStatus(errSecDecode)
         }
@@ -102,7 +104,12 @@ public final class KeychainSecretStore: SecretStore {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        let status = calls.delete(query as CFDictionary)
+        var status = calls.delete(query as CFDictionary)
+        if status == errSecInvalidOwnerEdit {
+            // macOS only lets the app delete an item from the path that saved it, so this fails
+            // once the app is renamed or moved. It can still update the item. Erase the secret.
+            status = calls.update(query as CFDictionary, [kSecValueData as String: Data()] as CFDictionary)
+        }
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.unexpectedStatus(status)
         }

@@ -99,6 +99,25 @@ final class KeychainSecretStoreTests: XCTestCase {
         }
     }
 
+    func testDeleteErasesAnItemSavedFromAnotherPath() throws {
+        let security = FakeSecurity()
+        security.delete = errSecInvalidOwnerEdit
+        for status in [errSecSuccess, errSecItemNotFound] {
+            security.update = status
+            try security.store.deleteSecret(account: "account")
+        }
+        XCTAssertEqual(Array(security.names.prefix(3)), ["delete", "update", "attributes"])
+        assertItem(security.query(1))
+        XCTAssertEqual(security.query(2), [kSecValueData as String: Data()])
+        for status in denied {
+            security.update = status
+            assertStatus(status) { try security.store.deleteSecret(account: "account") }
+        }
+
+        security.copy = (errSecSuccess, Data() as CFData)
+        XCTAssertNil(try security.store.readSecret(account: "account"), "An erased secret is gone")
+    }
+
     func testDeleteAcceptsAMissingItemButReportsFailures() throws {
         let security = FakeSecurity()
         for status in [errSecSuccess, errSecItemNotFound] {
