@@ -100,6 +100,50 @@ final class AccessibilityTests: XCTestCase {
     }
 
     @MainActor
+    func testHeIsInFrontWithHisFaceOnWhileSettingsIsOpen() throws {
+        guard let screen = NSScreen.screens.first else { throw XCTSkip("Requires a display for a popover") }
+        let fixture = try AppFixture(self)
+        defer { fixture.close() }
+        let app = fixture.app
+        app.setupPopover()
+        app.popover.animates = false
+        app.reconcileDisplays([screen])
+        let well = try XCTUnwrap(app.wells.first)
+        defer { app.popover.close() }
+        func awake() -> Float {
+            well.view.setPresentation(visible: true, reduceMotion: true)
+            well.view.advanceAnimation(by: 0)
+            return well.view.animationState.awake
+        }
+        let hasMetal = well.view.device != nil
+        for mode in WindowLayerMode.allCases {
+            fixture.prefs.windowLayer = mode
+            app.settingsController.selectedTab = .destination
+            app.applyWindowLayers()
+            XCTAssertLessThan(well.panel.level.rawValue, NSWindow.Level.normal.rawValue)
+            // Launchers such as Raycast reopen the running app.
+            XCTAssertFalse(app.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false))
+            XCTAssertTrue(app.popover.isShown)
+            XCTAssertEqual(well.panel.level, .floating)
+            if hasMetal { XCTAssertEqual(awake(), 1) }
+
+            app.settingsController.selectedTab = .appearance
+            XCTAssertEqual(well.panel.level, .floating)
+            if hasMetal { XCTAssertEqual(awake(), 0, "Appearance previews his resting look") }
+            app.settingsController.selectedTab = .updates
+            if hasMetal { XCTAssertEqual(awake(), 1) }
+
+            app.reconcileDisplays([screen])
+            XCTAssertTrue(app.popover.isShown)
+            XCTAssertEqual(well.panel.level, .floating, "Moving Settings shouldn't drop him")
+
+            app.popover.close()
+            XCTAssertLessThan(well.panel.level.rawValue, NSWindow.Level.normal.rawValue)
+            if hasMetal { XCTAssertEqual(awake(), 0) }
+        }
+    }
+
+    @MainActor
     func testReopenBeforeADisplayIsAvailableIsHarmless() throws {
         let fixture = try AppFixture(self)
         defer { fixture.close() }

@@ -14,6 +14,7 @@ final class SettingsController: ObservableObject {
     @Published var selectedTab: Tab = .destination {
         didSet {
             if selectedTab != .recent, selectedDropID != nil { selectedDropID = nil }
+            if selectedTab != oldValue { onTabChanged?() }
         }
     }
     @Published var selectedDropID: UUID?
@@ -65,6 +66,7 @@ final class SettingsController: ObservableObject {
     var onLayoutChanged: (() -> Void)?
     var onRendererSettingsChanged: (() -> Void)?
     var onCornerChanged: (() -> Void)?
+    var onTabChanged: (() -> Void)?
     var onBackdropModeChanged: (() -> Void)?
     var onRetryWallpaper: ((DisplayWell) -> Void)?
     var onWindowLayerChanged: (() -> Void)?

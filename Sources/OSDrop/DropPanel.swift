@@ -33,8 +33,8 @@ final class DropPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func applyWindowLayer(_ mode: WindowLayerMode, draggingFiles: Bool = false) {
-        level = mode.floats(draggingFiles: draggingFiles)
+    func setFloating(_ floating: Bool) {
+        level = floating
             ? .floating
             : NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
     }

@@ -51,8 +51,12 @@ final class DisplayWell: ObservableObject {
         if wallpaperState != .glass { wallpaperState = .glass }
     }
 
+    /// Settings brings him forward but still previews his resting look, wallpaper included.
+    var floatsForSettings = false
+
     private var restingOnDesktop: Bool {
-        isVisible && !isDragging && layoutID == nil && panel.level.rawValue < NSWindow.Level.normal.rawValue
+        isVisible && !isDragging && layoutID == nil
+            && (floatsForSettings || panel.level.rawValue < NSWindow.Level.normal.rawValue)
     }
 
     private func wallpaperRequest() -> WallpaperRequest? {

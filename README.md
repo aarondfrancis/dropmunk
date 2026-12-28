@@ -72,7 +72,7 @@ Drag the chipmunk anywhere on your desktop. Each display remembers its own posit
   </picture>
 </p>
 
-By default the chipmunk rests on the desktop and floats above your windows when you drag a file. He stays there until the upload finishes and its message goes away. Turn off **Float when dragging** to keep him on the desktop. You can also turn on **Launch at Login** and **Show Menu Bar Icon** here. Want to hear him eat? Turn on **Chewing Sounds**.
+By default the chipmunk rests on the desktop and floats above your windows when you drag a file. He stays there until the upload finishes and its message goes away. Turn off **Float when dragging** to keep him on the desktop. He always comes forward while Settings is open. You can also turn on **Launch at Login** and **Show Menu Bar Icon** here. Want to hear him eat? Turn on **Chewing Sounds**.
 
 **Glass** lets you see windows moving behind the chipmunk. **Wallpaper** bends a still image from your wallpaper file. Dropmunk switches back to Glass while floating above windows, moving or changing Spaces, and on displays where it can't find the wallpaper.
 

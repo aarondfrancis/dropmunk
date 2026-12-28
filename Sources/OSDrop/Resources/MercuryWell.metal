@@ -18,6 +18,7 @@ struct MercuryUniforms {
     float  tuck;       // 1 at upload start, 0 once the page has been eaten
     float  feedback;   // 1 while an upload message is up
     float2 centerOffset; // uses the transparent margin near a desktop edge
+    float  awake;      // shows his face at rest, without growing or moving him
 };
 
 struct VertexOut {
@@ -254,7 +255,7 @@ fragment float4 mercury_fragment(
     float engaged = saturate(u.drag + u.upload + chewing);
     float happy = smoothstep(0.07, 0.49, u.pulse);
     float worried = smoothstep(0.14, 0.65, u.error);
-    float awake = smoothstep(0.0, 1.0, saturate(engaged + u.watching + happy + worried + u.feedback));
+    float awake = smoothstep(0.0, 1.0, saturate(engaged + u.watching + happy + worried + u.feedback + u.awake));
     float blink = smoothstep(0.57, 0.71, u.pulse) * (1.0 - smoothstep(0.78, 0.93, u.pulse));
     float puff = max(u.upload * (0.14 + 0.86 * u.progress), smoothstep(0.51, 1.0, u.pulse));
     blink = max(blink * (1.0 - chewing), max(smoothstep(0.38, 0.91, c.bite), c.swallow));

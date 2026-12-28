@@ -25,6 +25,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private let makeWell: @MainActor (CGDirectDisplayID, NSScreen) -> DisplayWell
     private(set) var wells: [DisplayWell] = []
     private weak var popoverWell: DisplayWell?
+    /// The well whose Settings popover is open. He's always in front with his face showing.
+    private weak var settingsWell: DisplayWell? {
+        didSet {
+            guard oldValue !== settingsWell else { return }
+            for well in [oldValue, settingsWell].compactMap({ $0 }) { updateWindowLayer(of: well) }
+            updateSettingsFace()
+        }
+    }
     private weak var uploadWell: DisplayWell? {
         didSet {
             guard oldValue !== uploadWell else { return }
@@ -232,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 popover.close()
                 popover.contentViewController = nil
                 popoverWell = nil
+                settingsWell = nil
             }
             if uploadWell === well { uploadWell = nil }
             well.remove()
@@ -252,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                         self.updateWindowLayer(of: well)
                     }
                 }
-                well.panel.applyWindowLayer(preferences.windowLayer, draggingFiles: needsToFloat(well))
+                applyWindowLayer(to: well)
                 well.panel.orderFrontRegardless()
             } else {
                 if well.isDragging {
@@ -284,6 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             guard let self, let well = self.popoverWell else { return }
             self.moveToCorner(well)
         }
+        settingsController.onTabChanged = { [weak self] in self?.updateSettingsFace() }
         settingsController.onBackdropModeChanged = { [weak self] in
             self?.refreshBackdrops()
         }
@@ -486,6 +496,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 popWindow.makeKeyAndOrderFront(nil)
             }
         }
+        if popover.isShown { settingsWell = well }
+    }
+
+    /// Appearance previews how he looks at rest, so leave his face off there.
+    private func updateSettingsFace() {
+        for well in wells {
+            well.view.setAwake(well === settingsWell && settingsController.selectedTab != .appearance)
+        }
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        guard !isRepositioningPopover else { return }
+        settingsWell?.view.setAwake(false)
     }
 
     /// Tints `NSPopoverFrame` (including the top/bottom arrow triangle) with the popover's
@@ -519,6 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             preferences.dismissBlendMigrationNotice()
         }
         popoverAnchorPanel.orderOut(nil)
+        settingsWell = nil
     }
 
     // MARK: - Backdrop Refresh & Workspace Observers
@@ -630,11 +654,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func applyWindowLayer(to well: DisplayWell) {
-        let needed = needsToFloat(well)
-        let floating = preferences.windowLayer.floats(draggingFiles: needed)
-        if floating { well.showGlass() }
-        well.panel.applyWindowLayer(preferences.windowLayer, draggingFiles: needed)
-        if !floating { refreshBackdrop(for: well) }
+        let layer = windowLayer(for: well)
+        if layer.floating && !layer.forSettings { well.showGlass() }
+        well.floatsForSettings = layer.forSettings
+        well.panel.setFloating(layer.floating)
+        // Settings raises him in place, so a wallpaper he already has still fits.
+        if (!layer.floating || layer.forSettings) && well.view.wallpaper == nil { refreshBackdrop(for: well) }
+    }
+
+    private func windowLayer(for well: DisplayWell) -> (floating: Bool, forSettings: Bool) {
+        let active = preferences.windowLayer.floats(draggingFiles: needsToFloat(well))
+        let forSettings = !active && !screensAsleep && settingsWell === well
+        return (active || forSettings, forSettings)
     }
 
     /// Stay up with the pill until the upload and its result are gone. Slow speakers can
@@ -647,10 +678,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func updateWindowLayer(of well: DisplayWell) {
         guard wells.contains(where: { $0 === well }) else { return }
-        let floating = preferences.windowLayer.floats(draggingFiles: needsToFloat(well))
-        guard floating != (well.panel.level == .floating) else { return }
+        let layer = windowLayer(for: well)
+        guard layer.floating != (well.panel.level == .floating)
+                || layer.forSettings != well.floatsForSettings else { return }
         applyWindowLayer(to: well)
-        if floating { well.panel.orderFrontRegardless() }
+        if layer.floating { well.panel.orderFrontRegardless() }
     }
 
     // MARK: - Space Gestures & Auto-Float File Drags

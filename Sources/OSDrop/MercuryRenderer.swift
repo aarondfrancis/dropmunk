@@ -20,6 +20,7 @@ struct MercuryUniforms {
     var tuck: Float = 0
     var feedback: Float = 0
     var centerOffset: SIMD2<Float> = .zero
+    var awake: Float = 0
 }
 
 @MainActor
@@ -63,6 +64,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var targetUpload: Float = 0
     private var targetProgress: Float = 0
     private var targetFeedback: Float = 0
+    private var targetAwake: Float = 0
     private var tuckVal: Float = 0 {
         didSet { if tuckVal == 0, oldValue > 0 { onChewEnd?() } }
     }
@@ -137,6 +139,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var sProgress: Float = 0
     private var sError: Float = 0
     private var sFeedback: Float = 0
+    private var sAwake: Float = 0
     private var sCursor = SIMD2<Float>(0, 0)
     private var simClock: Float = 0
     private var simPhase: Float = 0
@@ -353,6 +356,12 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         updateFrameRateMode()
     }
 
+    /// Shows his face where he rests. Glass is too faint to find over a window.
+    func setAwake(_ awake: Bool) {
+        targetAwake = awake ? 1 : 0
+        updateFrameRateMode()
+    }
+
     func triggerSuccessPulse() {
         // A fast upload can finish before the last bite. Keep chewing.
         clearError()
@@ -432,7 +441,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     private var animationFrameRate: Int? {
         guard isPresented, !reduceMotion else { return nil }
         let moving = abs(sHover - targetHover) > 0.01 || abs(sDrag - targetDrag) > 0.01
-            || abs(sWatching - targetWatching) > 0.01 || sFeedback != targetFeedback
+            || abs(sWatching - targetWatching) > 0.01 || sFeedback != targetFeedback || sAwake != targetAwake
             || abs(sUpload - targetUpload) > 0.01 || (targetUpload > 0 && abs(sProgress - targetProgress) > 0.01)
             || simd_distance_squared(sCursor, cursorTarget) > 0.0001
             || tuckVal > 0 || pulseVal > 0 || errorVal > 0 || sError > 0.01 || didDragWindow
@@ -725,6 +734,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         // Linear here and eased in the shader, to match the pill's own fade.
         let step = enableSetNeedsDisplay ? 1 : dt / Float(WhisperHUDPanel.fadeOut)
         sFeedback += min(step, max(-step, targetFeedback - sFeedback))
+        sAwake += min(step, max(-step, targetAwake - sAwake))
         sCursor += (cursorTarget - sCursor) * rate
 
         simPhase += dt * (0.55 + 0.9 * sHover + 2.4 * sDrag + 4.1 * sUpload) * ambientSpeed
@@ -782,7 +792,8 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             watching: sWatching,
             tuck: tuckVal,
             feedback: sFeedback,
-            centerOffset: restingOffset * (1 - activity)
+            centerOffset: restingOffset * (1 - activity),
+            awake: sAwake
         )
     }
 }
