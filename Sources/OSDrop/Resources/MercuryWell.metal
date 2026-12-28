@@ -16,6 +16,7 @@ struct MercuryUniforms {
     float  hasWallpaper;
     float  watching;   // file drag on this display, outside the well
     float  tuck;       // 1 at upload start, 0 once the page has been eaten
+    float  feedback;   // 1 while an upload message is up
     float2 centerOffset; // uses the transparent margin near a desktop edge
 };
 
@@ -253,12 +254,12 @@ fragment float4 mercury_fragment(
     float engaged = saturate(u.drag + u.upload + chewing);
     float happy = smoothstep(0.07, 0.49, u.pulse);
     float worried = smoothstep(0.14, 0.65, u.error);
-    float awake = smoothstep(0.0, 1.0, saturate(engaged + u.watching + happy + worried));
+    float awake = smoothstep(0.0, 1.0, saturate(engaged + u.watching + happy + worried + u.feedback));
     float blink = smoothstep(0.57, 0.71, u.pulse) * (1.0 - smoothstep(0.78, 0.93, u.pulse));
     float puff = max(u.upload * (0.14 + 0.86 * u.progress), smoothstep(0.51, 1.0, u.pulse));
     blink = max(blink * (1.0 - chewing), max(smoothstep(0.38, 0.91, c.bite), c.swallow));
     puff = max(puff, chewing * (0.76 * c.eaten + 0.36 * c.bite + 0.34 * c.swallow));
-    float active = max(engaged, max(happy, worried));
+    float active = max(max(engaged, smoothstep(0.0, 1.0, u.feedback)), max(happy, worried));
     float elastic = sin((1.0 - u.pulse) * 13.0) * sq(u.pulse);
     float radius = 0.48 + 0.046 * u.hover * (1.0 - active) + 0.10 * active
                  + 0.036 * u.drag + 0.027 * elastic + 0.006 * sin(u.time * 3.2) * engaged;

@@ -93,14 +93,63 @@ final class FakeDisplayTests: XCTestCase {
         let other = try XCTUnwrap(app.wells.last)
         XCTAssertTrue(app.mercuryView(source.view, didReceive: [.png(Data([1]))]))
         try await fixture.wait("The upload should start") { fixture.receiver.paths.count == 1 }
+        try await fixture.wait("The pill should show progress") { source.hud.current?.kind == .uploading }
+        let label = source.hud.current?.text
         app.reconcileDisplays([right])
         XCTAssertEqual((other.view.accessibilityValue() as? String)?.hasPrefix("Uploading"), true)
+        XCTAssertEqual(other.hud.current?.kind, .uploading, "The pill should move with him")
+        XCTAssertEqual(other.hud.current?.text, label)
+        XCTAssertEqual(other.panel.level, .floating)
         app.reconcileDisplays([right, left])
         fixture.receiver.release()
         try await fixture.wait("The upload should finish") { other.hud.current?.kind == .success }
         XCTAssertEqual(fixture.prefs.recentDrops.map(\.status), [.delivered])
         XCTAssertEqual(fixture.receiver.paths, ["/drops"])
         XCTAssertEqual(fixture.announcements.count, 1)
+    }
+
+    @MainActor
+    func testWellFloatsUntilTheUploadPillIsGone() async throws {
+        let fixture = try AppFixture(self, holding: true)
+        defer { fixture.close() }
+        let app = fixture.app
+        app.reconcileDisplays([left, right])
+        let well = try XCTUnwrap(app.wells.first)
+        let other = try XCTUnwrap(app.wells.last)
+        func resting(_ well: DisplayWell) -> Bool { well.panel.level.rawValue < NSWindow.Level.normal.rawValue }
+        app.mercuryViewDragEntered(well.view)
+        app.mercuryViewDragEnded(well.view)
+        XCTAssertEqual(well.panel.level, .floating, "Don't dip behind a window before the upload starts")
+        XCTAssertTrue(app.mercuryView(well.view, didReceive: [.png(Data([1]))]))
+        try await fixture.wait("The upload should start") { fixture.receiver.paths.count == 1 }
+        try await fixture.wait("The other display should settle") { resting(other) }
+        XCTAssertEqual(well.hud.current?.kind, .uploading)
+        XCTAssertEqual(well.panel.level, .floating)
+
+        fixture.receiver.release()
+        try await fixture.wait("The upload should finish") { well.hud.current?.kind == .success }
+        XCTAssertEqual(well.panel.level, .floating)
+        while well.hud.isVisible {
+            XCTAssertEqual(well.panel.level, .floating, "The well should outlast the pill")
+            if well.view.device != nil {
+                well.view.setPresentation(visible: true, reduceMotion: true)
+                well.view.advanceAnimation(by: 0)
+                XCTAssertEqual(well.view.animationState.feedback, well.hud.feedback == .showing ? 1 : 0,
+                               "He should be awake until the pill starts to fade")
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await fixture.wait("The well should settle with the pill") { resting(well) }
+
+        // A drop that never uploads settles after the grace period.
+        app.mercuryViewDragEntered(well.view)
+        app.mercuryViewDragEnded(well.view)
+        try await fixture.wait("An abandoned drag should settle") { resting(well) }
+
+        fixture.prefs.windowLayer = .desktop
+        XCTAssertTrue(app.mercuryView(well.view, didReceive: [.png(Data([2]))]))
+        try await fixture.wait("The second upload should finish") { well.hud.current?.kind == .success }
+        XCTAssertTrue(resting(well), "Float when dragging is off")
     }
 
     @MainActor

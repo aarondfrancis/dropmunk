@@ -224,6 +224,13 @@ final class WhisperHUDPanel: NSPanel {
     private(set) var dismissal: Task<Void, Never>?
     private(set) var quickActions: S3QuickActionsPanel?
     private(set) var current: (text: String, meta: String, kind: WhisperKind)?
+    static let fadeOut = 0.22
+    enum Feedback { case none, showing, fading }
+    /// Upload progress or its result, as opposed to a hint.
+    private(set) var feedback = Feedback.none {
+        didSet { if feedback != oldValue { onFeedbackChanged?() } }
+    }
+    var onFeedbackChanged: (() -> Void)?
     private var lastAnchorFrame: CGRect = .zero
     private var lastCorner: DropCorner?
 
@@ -273,6 +280,8 @@ final class WhisperHUDPanel: NSPanel {
             hosting.layoutSubtreeIfNeeded()
             current = (text, meta, kind)
         }
+
+        feedback = kind.isHint ? .none : .showing
 
         if contentChanged || geometryChanged || !isVisible {
             let size = hosting.fittingSize
@@ -373,18 +382,21 @@ final class WhisperHUDPanel: NSPanel {
         if immediate || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             hosting.alphaValue = 0
             orderOut(nil)
+            feedback = .none
             return
         }
+        if feedback == .showing { feedback = .fading }
 
         // The pointer may have left while the fade-in was still at zero.
         // Always finish the dismissal unless another message has taken over.
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.22
+            context.duration = Self.fadeOut
             hosting.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             Task { @MainActor in
                 guard let self, self.current == nil else { return }
                 self.orderOut(nil)
+                self.feedback = .none
             }
         })
     }

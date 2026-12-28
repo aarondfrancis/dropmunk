@@ -48,6 +48,7 @@ final class BlendTests: XCTestCase {
             well.panel.ignoresMouseEvents = true
             return well
         }
+        app.dropGrace = .zero
         app.reconcileDisplays(allScreens ? NSScreen.screens : Array(NSScreen.screens.prefix(1)))
         for well in app.wells { well.isVisible = true }
         return (app, prefs)

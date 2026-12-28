@@ -119,6 +119,8 @@ final class DisplayWell: ObservableObject {
         view.interactionDelegate = nil
         view.setPresentation(visible: false, reduceMotion: false)
         showGlass()
+        hud.onFeedbackChanged = nil
+        view.onChewEnd = nil
         hud.hide(immediate: true)
         panel.orderOut(nil)
     }

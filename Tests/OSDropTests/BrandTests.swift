@@ -301,6 +301,72 @@ final class BrandTests: XCTestCase {
     }
 
     @MainActor
+    func testFaceStaysUntilTheUploadMessageFades() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Requires Metal") }
+        let snapshot = try WellSnapshot(side: 128)
+        let view = MercuryWellView(frame: .init(x: 0, y: 0, width: 148, height: 148))
+        view.setPresentation(visible: true, reduceMotion: false)
+        defer { view.setPresentation(visible: false, reduceMotion: false) }
+        func orange() throws -> Int {
+            let pixels = try snapshot.draw(0, view.animationState)
+            return stride(from: 0, to: pixels.count, by: 4).filter {
+                abs(Int(pixels[$0]) - Int(pixels[$0 + 2])) > 60 && pixels[$0 + 3] > 200
+            }.count
+        }
+        func run(_ seconds: Float) { for _ in 0..<Int(seconds * 60) { view.advanceAnimation(by: 1 / 60) } }
+        XCTAssertEqual(try orange(), 0)
+        view.setFeedback(true)
+        view.setUploading(true, progress: 1)
+        run(0.5)
+        view.triggerSuccessPulse()
+        run(4)
+        XCTAssertEqual(view.animationState.tuck, 0)
+        XCTAssertEqual(view.animationState.pulse, 0)
+        XCTAssertGreaterThan(try orange(), 2000, "The message is still up")
+        XCTAssertTrue(view.isPaused, "Holding still shouldn't cost frames")
+
+        view.setFeedback(false)
+        XCTAssertFalse(view.isPaused)
+        run(0.1)
+        XCTAssertEqual(view.animationState.feedback, 0.55, accuracy: 0.05)
+        run(0.15)
+        XCTAssertEqual(try orange(), 0)
+        XCTAssertTrue(view.isPaused)
+    }
+
+    @MainActor
+    func testSlowSpeakersDontDropHimMidBite() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Requires Metal") }
+        let f = try AppFixture(self, holding: true)
+        defer { f.close() }
+        f.app.reconcileDisplays([FakeScreen(id: 504, frame: CGRect(x: 0, y: 0, width: 1400, height: 900))])
+        let well = try XCTUnwrap(f.app.wells.first)
+        let view = well.view
+        XCTAssertTrue(f.app.mercuryView(view, didReceive: [.png(Data([1]))]))
+        try await f.wait("Upload started") { f.receiver.paths.count == 1 }
+        f.receiver.release()
+        try await f.wait("Upload finished") { well.hud.current?.kind == .success }
+        // Restart the chew here so real frames can't finish it first. Keep the result up.
+        view.setPresentation(visible: true, reduceMotion: false)
+        let sound = FakeChew()
+        view.chewSound = sound
+        view.setUploading(false, progress: 0)
+        view.setUploading(true, progress: 1)
+        sound.state = .waking
+        view.triggerSuccessPulse()
+        for _ in 0..<20 { view.advanceAnimation(by: 0.1) }
+        well.hud.hide(immediate: true)
+        XCTAssertEqual(well.hud.feedback, .none)
+        XCTAssertTrue(view.isChewing)
+        XCTAssertEqual(well.panel.level, .floating, "Let him finish chewing")
+        for _ in 0..<50 { view.advanceAnimation(by: 0.1) }
+        XCTAssertFalse(view.isChewing)
+        try await f.wait("He should settle after the last bite") {
+            well.panel.level.rawValue < NSWindow.Level.normal.rawValue
+        }
+    }
+
+    @MainActor
     func testRejectedSecondDropPreservesUploadFeedback() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Requires Metal") }
         let f = try AppFixture(self, holding: true)

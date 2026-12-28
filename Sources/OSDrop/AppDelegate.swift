@@ -25,8 +25,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private let makeWell: @MainActor (CGDirectDisplayID, NSScreen) -> DisplayWell
     private(set) var wells: [DisplayWell] = []
     private weak var popoverWell: DisplayWell?
-    private weak var uploadWell: DisplayWell?
+    private weak var uploadWell: DisplayWell? {
+        didSet {
+            guard oldValue !== uploadWell else { return }
+            for well in [oldValue, uploadWell].compactMap({ $0 }) { updateWindowLayer(of: well) }
+        }
+    }
+    private weak var pickerWell: DisplayWell?
+    /// A drop can start its upload just after the drag ends. Don't dip behind a window in between.
+    var dropGrace: Duration = .milliseconds(300)
+    private var landing: Task<Void, Never>?
     private var uploadProgress = 0.0
+    private var uploadLabel: String?
     private var popoverAnchorPanel: PopoverAnchorPanel!
     private var statusItem: NSStatusItem?
     var makeChewSound: () -> any ChewSound = { ChompPlayer() }
@@ -230,7 +240,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         for well in wells {
             if previous[well.displayID] == nil {
                 well.view.interactionDelegate = self
-                well.panel.applyWindowLayer(preferences.windowLayer, draggingFiles: isSystemFileDragActive)
+                well.hud.onFeedbackChanged = { [weak self, weak well] in
+                    guard let self, let well else { return }
+                    well.view.setFeedback(well.hud.feedback == .showing)
+                    self.updateWindowLayer(of: well)
+                }
+                well.view.onChewEnd = { [weak self, weak well] in
+                    // This can fire while drawing. Let the frame finish first.
+                    Task { @MainActor in
+                        guard let self, let well else { return }
+                        self.updateWindowLayer(of: well)
+                    }
+                }
+                well.panel.applyWindowLayer(preferences.windowLayer, draggingFiles: needsToFloat(well))
                 well.panel.orderFrontRegardless()
             } else {
                 if well.isDragging {
@@ -242,7 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
         if uploads.busy, uploadWell == nil {
             uploadWell = wells.first
-            uploadWell?.view.setUploading(true, progress: uploadProgress, resuming: true)
+            showUploadProgress(resuming: true)
         }
         syncRendererSettings()
         updateVisibility()
@@ -545,12 +567,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         dismissQuickActions()
         screensAsleep = true
         spaceTransition.cancel()
-        globalDragEnded()
+        globalDragEnded(landing: false)
         updateVisibility()
     }
 
     @objc private func handleWake() {
         screensAsleep = false
+        wells.forEach(updateWindowLayer)
         updateVisibility()
     }
 
@@ -603,13 +626,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func applyWindowLayers() {
-        let mode = preferences.windowLayer
-        let floating = mode.floats(draggingFiles: isSystemFileDragActive)
-        for well in wells {
-            if floating { well.showGlass() }
-            well.panel.applyWindowLayer(mode, draggingFiles: isSystemFileDragActive)
-            if !floating { refreshBackdrop(for: well) }
-        }
+        for well in wells { applyWindowLayer(to: well) }
+    }
+
+    private func applyWindowLayer(to well: DisplayWell) {
+        let needed = needsToFloat(well)
+        let floating = preferences.windowLayer.floats(draggingFiles: needed)
+        if floating { well.showGlass() }
+        well.panel.applyWindowLayer(preferences.windowLayer, draggingFiles: needed)
+        if !floating { refreshBackdrop(for: well) }
+    }
+
+    /// Stay up with the pill until the upload and its result are gone. Slow speakers can
+    /// make him start late, so let him finish chewing too.
+    private func needsToFloat(_ well: DisplayWell) -> Bool {
+        guard !screensAsleep else { return false }
+        return isSystemFileDragActive || landing != nil || pickerWell === well
+            || uploadWell === well || well.hud.feedback != .none || well.view.isChewing
+    }
+
+    private func updateWindowLayer(of well: DisplayWell) {
+        guard wells.contains(where: { $0 === well }) else { return }
+        let floating = preferences.windowLayer.floats(draggingFiles: needsToFloat(well))
+        guard floating != (well.panel.level == .floating) else { return }
+        applyWindowLayer(to: well)
+        if floating { well.panel.orderFrontRegardless() }
     }
 
     // MARK: - Space Gestures & Auto-Float File Drags
@@ -751,10 +792,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func checkForMissedRelease(pressedMouseButtons: Int) {
-        if pressedMouseButtons & 1 == 0 { globalDragEnded() }
+        if pressedMouseButtons & 1 == 0 { globalDragEnded(landing: false) }
     }
 
-    private func globalDragEnded() {
+    private func globalDragEnded(landing expectsDrop: Bool = true) {
         guard isSystemFileDragActive else { return }
         fileDrag = .inactive
         dragReleaseCheck?.cancel()
@@ -764,7 +805,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             well.view.finishFileDrag()
             well.hud.hideHint()
         }
-        if preferences.windowLayer == .autoFloat { applyWindowLayers() }
+        landing?.cancel()
+        landing = nil
+        if expectsDrop { waitForDrop() }
+        if landing == nil, preferences.windowLayer == .autoFloat { applyWindowLayers() }
+    }
+
+    private func waitForDrop() {
+        guard dropGrace > .zero, preferences.windowLayer == .autoFloat else { return }
+        landing?.cancel()
+        landing = Task { [weak self, dropGrace] in
+            do { try await Task.sleep(for: dropGrace) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.landing = nil
+            self.wells.forEach(self.updateWindowLayer)
+        }
     }
 
     // MARK: - Layout & Rendering Sync
@@ -963,21 +1018,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let hudAlpha = well.hud.alphaValue
         well.hud.hideHint(immediate: true)
         well.hud.alphaValue = 0
-        if preferences.windowLayer == .autoFloat {
-            well.showGlass()
-            well.panel.applyWindowLayer(.autoFloat, draggingFiles: true)
-        }
+        pickerWell = well
+        updateWindowLayer(of: well)
         well.view.watchFile(at: CGPoint(x: picker.frame.midX, y: picker.frame.midY))
         defer {
             activePicker = nil
             well.view.finishFileDrag()
             well.hud.alphaValue = hudAlpha
-            if preferences.windowLayer == .autoFloat, wells.contains(where: { $0 === well }) {
-                well.panel.applyWindowLayer(.autoFloat)
-                refreshBackdrop(for: well)
-            }
+            pickerWell = nil
+            updateWindowLayer(of: well)
         }
-        return chooseDestination(picker)
+        let choice = chooseDestination(picker)
+        if choice != nil { waitForDrop() }
+        return choice
     }
 
     func mercuryView(
@@ -1032,15 +1085,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             guard let self else { return }
             self.uploadWell = self.wells.first { $0.displayID == id } ?? self.wells.first
             self.uploadProgress = 0
-            self.uploadWell?.view.setUploading(true, progress: 0)
+            self.uploadLabel = nil
+            self.showUploadProgress()
         }
         uploads.advanced = { [weak self] label, progress in
             self?.uploadProgress = progress
-            self?.uploadWell?.view.setUploading(true, progress: progress)
-            self?.uploadWell?.showHUD(label, meta: "\(Int(round(progress * 100)))%", kind: .uploading)
+            self?.uploadLabel = label
+            self?.showUploadProgress()
         }
         uploads.rejected = { [weak self] error, job in self?.settingsController.reportRejectedUpload(error, job: job) }
         uploads.completed = { [weak self] result in self?.showResult(result) }
+    }
+
+    private func showUploadProgress(resuming: Bool = false) {
+        uploadWell?.view.setUploading(true, progress: uploadProgress, resuming: resuming)
+        guard let uploadLabel else { return }
+        uploadWell?.showHUD(uploadLabel, meta: "\(Int(round(uploadProgress * 100)))%", kind: .uploading)
     }
 
     private func showResult(_ result: UploadQueue.Result) {
