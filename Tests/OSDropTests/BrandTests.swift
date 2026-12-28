@@ -21,15 +21,18 @@ final class BrandTests: XCTestCase {
         defer { view.setPresentation(visible: false, reduceMotion: false) }
         let sound = FakeChew()
         view.chewSound = sound
+        XCTAssertEqual(sound.log, [], "The speakers should sleep until there's a file")
         view.setUploading(true, progress: 0)
-        XCTAssertEqual(sound.log.last, "play")
+        XCTAssertEqual(sound.log, ["wake"])
+        sound.state = .awake
         view.advanceAnimation(by: 0.1)
-        let silent = view.animationState.tuck
-        XCTAssertLessThan(silent, 1, "The first bite shouldn't wait for the speakers")
-        sound.elapsed = 0.02
+        XCTAssertEqual(sound.log, ["wake", "play"])
+        XCTAssertEqual(sound.playedFrom, 0.1, accuracy: 0.001)
+        let started = view.animationState.tuck
+        sound.state = .playing(0.02)
         view.advanceAnimation(by: 0.01)
-        XCTAssertEqual(view.animationState.tuck, silent, "A late start shouldn't take back a bite")
-        sound.elapsed = MercuryWellView.chewDuration / 2
+        XCTAssertEqual(view.animationState.tuck, started, accuracy: 0.001, "A late start shouldn't take back a bite")
+        sound.state = .playing(MercuryWellView.chewDuration / 2)
         view.advanceAnimation(by: 0.01)
         XCTAssertEqual(view.animationState.tuck, 0.5, accuracy: 0.001)
 
@@ -43,13 +46,53 @@ final class BrandTests: XCTestCase {
         view.chewSound = sound
         view.setUploading(true, progress: 0)
         view.triggerErrorFlash()
-        XCTAssertEqual(sound.log.suffix(2), ["play", "stop"])
+        XCTAssertEqual(sound.log, ["stop", "wake", "stop"])
         sound.log = []
         view.setUploading(true, progress: 0.5, resuming: true)
         view.triggerSuccessPulse()
         view.setPresentation(visible: true, reduceMotion: true)
         view.setUploading(true, progress: 0)
-        XCTAssertFalse(sound.log.contains("play"))
+        XCTAssertEqual(sound.log, [])
+    }
+
+    /// Bluetooth headphones can take longer to wake than the whole clip lasts.
+    @MainActor
+    func testFirstBiteWaitsForSlowSpeakers() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Requires Metal") }
+        let view = MercuryWellView(frame: .init(x: 0, y: 0, width: 148, height: 148))
+        view.setPresentation(visible: true, reduceMotion: false)
+        defer { view.setPresentation(visible: false, reduceMotion: false) }
+        let sound = FakeChew()
+        view.chewSound = sound
+        let drag = DropDrag()
+        drag.draggingPasteboard.clearContents()
+        drag.draggingPasteboard.writeObjects([URL(fileURLWithPath: "/tmp/a.pdf") as NSURL])
+        XCTAssertEqual(view.draggingEntered(drag), .copy)
+        XCTAssertEqual(sound.log, ["wake"], "Dragging should wake the speakers before the drop")
+        view.draggingExited(drag)
+        XCTAssertEqual(sound.log, ["wake", "stop"])
+
+        sound.log = []
+        view.setUploading(true, progress: 0)
+        sound.state = .waking
+        for _ in 0..<15 { view.advanceAnimation(by: 0.1) }
+        XCTAssertEqual(view.animationState.tuck, 1 - 0.2 / MercuryWellView.chewDuration, accuracy: 0.001)
+        view.triggerSuccessPulse()
+        sound.state = .awake
+        view.advanceAnimation(by: 0.01)
+        XCTAssertEqual(sound.log, ["wake", "play"])
+        XCTAssertEqual(sound.playedFrom, 0.21, accuracy: 0.001, "He shouldn't miss a bite")
+
+        view.triggerErrorFlash()
+        view.setUploading(true, progress: 0)
+        sound.state = .waking
+        for _ in 0..<45 { view.advanceAnimation(by: 0.1) }
+        XCTAssertEqual(view.animationState.tuck, 0, "He shouldn't wait forever")
+        view.triggerErrorFlash()
+        view.setUploading(true, progress: 0)
+        sound.state = .unavailable
+        for _ in 0..<22 { view.advanceAnimation(by: 0.1) }
+        XCTAssertEqual(view.animationState.tuck, 0, "Without a sound there's nothing to wait for")
     }
 
     @MainActor
@@ -277,7 +320,7 @@ final class BrandTests: XCTestCase {
         let first = view.animationState
         XCTAssertGreaterThan(first.tuck, 0)
         XCTAssertLessThan(first.tuck, 1)
-        XCTAssertEqual(sound.log.last, "play")
+        XCTAssertEqual(sound.log.last, "wake")
         sound.log = []
 
         XCTAssertFalse(f.app.mercuryView(view, didReceive: [.png(Data())]))
@@ -324,8 +367,17 @@ final class BrandTests: XCTestCase {
 
 @MainActor
 private final class FakeChew: ChewSound {
-    var elapsed: Float?
+    var state = ChewSoundState.asleep
     var log: [String] = []
-    func play() { log.append("play") }
-    func stop() { log.append("stop") }
+    var playedFrom: Float = -1
+    func wake() { log.append("wake") }
+    func play(from seconds: Float) {
+        log.append("play")
+        playedFrom = seconds
+        state = .playing(seconds)
+    }
+    func stop() {
+        log.append("stop")
+        state = .asleep
+    }
 }

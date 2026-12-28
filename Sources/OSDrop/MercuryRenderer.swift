@@ -65,12 +65,59 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     static let chewDuration: Float = 2.1
     /// Nil when Chewing Sounds is off. Turning it off also cuts the current bite.
     var chewSound: (any ChewSound)? {
-        didSet { if oldValue !== chewSound { oldValue?.stop() } }
+        didSet {
+            guard oldValue !== chewSound else { return }
+            oldValue?.stop()
+            soundRequested = false
+            updateSound()
+        }
     }
+    private var soundRequested = false
+    /// He can hold the page, mouth open, while slow speakers wake up.
+    private static let firstBite: Float = 0.2
+    private static let longestHold: Float = 2
+    private var holdLeft: Float = 0
 
     private func cancelChew() {
         tuckVal = 0
-        chewSound?.stop()
+        stopSound()
+    }
+
+    private func stopSound() {
+        if soundRequested { chewSound?.stop() }
+        soundRequested = false
+    }
+
+    /// Wake the speakers as soon as a file moves so they're ready by the drop.
+    private func updateSound() {
+        let needed = isPresented && !reduceMotion && (targetWatching > 0 || targetDrag > 0 || tuckVal > 0)
+        if !needed {
+            stopSound()
+        } else if !soundRequested, let chewSound {
+            soundRequested = true
+            chewSound.wake()
+        }
+    }
+
+    private func advanceChew(by dt: Float) {
+        guard tuckVal > 0 else { return }
+        let chewed = (1 - tuckVal) * Self.chewDuration
+        var next = chewed + dt
+        switch chewSound?.state {
+        case .playing(let seconds):
+            // Follow the sound even if frames were skipped, but never take back a bite.
+            next = max(chewed, seconds)
+        case .awake:
+            chewSound?.play(from: next)
+        case .waking where holdLeft > 0 && next > Self.firstBite:
+            holdLeft -= dt
+            next = max(chewed, Self.firstBite)
+        default:
+            break
+        }
+        tuckVal = max(0, 1 - next / Self.chewDuration)
+        // The clip is over. A drag already under way wakes the speakers again.
+        if tuckVal == 0 { stopSound() }
     }
     private var pulseVal: Float = 0
     private var errorVal: Float = 0
@@ -284,7 +331,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
             cancelChew()
             if isPresented && !reduceMotion && !resuming {
                 tuckVal = 1
-                chewSound?.play()
+                holdLeft = Self.longestHold
             }
         } else if !active {
             cancelChew()
@@ -382,6 +429,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
     }
 
     private func updateFrameRateMode() {
+        updateSound()
         guard let desired = animationFrameRate else {
             if !isPaused { isPaused = true }
             if enableSetNeedsDisplay != isPresented { enableSetNeedsDisplay = isPresented }
@@ -646,12 +694,7 @@ final class MercuryWellView: MTKView, MTKViewDelegate {
         let dt: Float = isPaused ? 0 : elapsed
         simClock += dt * ambientSpeed
 
-        if let elapsed = chewSound?.elapsed {
-            // Follow the sound even if frames were skipped, but never take back a bite.
-            tuckVal = min(tuckVal, max(0, 1 - elapsed / Self.chewDuration))
-        } else {
-            tuckVal = max(0, tuckVal - dt / Self.chewDuration)
-        }
+        advanceChew(by: dt)
         if pulseVal > 0 {
             pulseVal = max(0, pulseVal - dt * 1.12)
         }
